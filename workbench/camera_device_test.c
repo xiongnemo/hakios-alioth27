@@ -1576,6 +1576,11 @@ scenario_photo43(void)
 	CHECK(!outstanding, "no allocations left");
 }
 
+void hakios_video_given(uint32_t w, uint32_t h, uint32_t pf, bool gpu, CMTime pts)
+{
+	CHECK((w && h && pf && pts.timescale > 0) || (!w && !h && !pf && !gpu), "primary frame or dropped");
+}
+
 static unsigned trace_given;
 void
 hakios_photo_given(CMTime pts, uint64_t requested)

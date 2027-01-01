@@ -538,6 +538,7 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 
 #ifdef HAKIOS_IOS27
 #include "camera_photo_capture.h"
+#include "camera_video.h"
 #endif
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
@@ -646,6 +647,7 @@ camera_init(void)
 	IMP gnr = (IMP)gnr_render;
 #ifdef HAKIOS_IOS27
 	bool trace_photo = photo_trace_enabled();
+	if (video_trace_enabled()) video_install();
 	if (trace_photo) gnr = (IMP)photo_gnr;
 #endif
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", gnr, NULL);

@@ -59,6 +59,9 @@
 #include "camera_zoom.h"
 #include "camera_gpu_live.h"
 extern void hakios_photo_given(CMTime pts, uint64_t requested);
+#ifdef __APPLE__
+extern void hakios_video_given(uint32_t, uint32_t, uint32_t, bool, CMTime);
+#endif
 #endif
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -524,6 +527,7 @@ struct stream {
 	CFDictionaryRef other_configs;
 	unsigned zoom_mode, zoom_lines, zoom_reads;
 	bool photo_trace;
+	bool video_trace;
 	uint64_t photo_requested;
 #endif
 	CFArrayRef      formats;
@@ -1215,6 +1219,7 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	s->gpu_preview = preview_gpu_mode(args);
 #ifdef HAKIOS_IOS27
 	s->photo_trace = preview_option(args, "cam_photo_trace", 1);
+	s->video_trace = preview_option(args, "cam_video_trace", 1);
 #endif
 	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
 	 * Keep the sensor, cadence and both FES scalers. Give the graph
@@ -1854,6 +1859,10 @@ attach:
 		pthread_mutex_unlock(lock);
 	} else {
 #ifdef HAKIOS_IOS27
+#ifdef __APPLE__
+		if (s->video_trace && out == &s->out[0])
+			hakios_video_given(width, height, pf, preview && preview->paths == ISP_GPU, pts);
+#endif
 		/* The leased still runs under s->lock. Its handler may synchronously enter the graph. */
 		if (job.still && s->photo_requested) {
 			hakios_photo_given(pts, s->photo_requested);
@@ -2530,8 +2539,14 @@ worker(void *context)
 					still = false;
 				}
 			} else {
-				deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE,
+				bool given = deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE,
 				    i == 0 && mapped && s->main_only ? &primary : NULL);
+#if defined(HAKIOS_IOS27) && defined(__APPLE__)
+				if (!given && i == 0 && s->video_trace)
+					hakios_video_given(0, 0, 0, false, (CMTime){0});
+#else
+				(void)given;
+#endif
 			}
 #ifdef HAKIOS_IOS27
 			if (primary.unconfirmed || primary.changed) break;

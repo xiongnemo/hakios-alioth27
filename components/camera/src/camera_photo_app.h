@@ -90,3 +90,43 @@ photo_app_install(void)
 	}
 	say("hakios: photo local persistence timing armed begin=%d\n", begin != NULL);
 }
+
+#ifdef HAKIOS_IOS27
+/* 24B119: CAMCaptureMovieFileOutput forwards this final notification
+ * to its wrapped delegate. Observe just the outer call, once per file.
+ * A completed movie can carry a warning. This says nothing about Photos. */
+typedef void (*video_finish_fn)(id, SEL, id, id, id, id);
+static video_finish_fn video_original_finish;
+
+static void
+video_finished(id self, SEL cmd, id output, id url, id connections, id error)
+{
+	long code = 0;
+	bool ok = !error;
+	if (error) {
+		code = CFErrorGetCode((CFErrorRef)error);
+		CFDictionaryRef info = CFErrorCopyUserInfo((CFErrorRef)error);
+		if (info) {
+			CFTypeRef finished = CFDictionaryGetValue(info, CFSTR("AVErrorRecordingSuccessfullyFinishedKey"));
+			ok = finished && CFEqual(finished, kCFBooleanTrue);
+			CFRelease(info);
+		}
+	}
+	video_original_finish(self, cmd, output, url, connections, error);
+	say("hakios: video app stage=closed ok=%d error=%ld\n", ok, code);
+}
+
+static void
+video_app_install(void)
+{
+	if (video_original_finish) return;
+	Method finish = photo_method(objc_getClass("CAMCaptureMovieFileOutput"),
+	    sel_registerName("captureOutput:didFinishRecordingToOutputFileAtURL:fromConnections:error:"),
+	    "v48@0:8@16@24@32@40");
+	if (!finish || !(video_original_finish = (video_finish_fn)method_getImplementation(finish))) {
+		say("hakios: video app movie completion unavailable\n");
+		return;
+	}
+	method_setImplementation(finish, (IMP)video_finished);
+}
+#endif
