@@ -8,12 +8,21 @@
 #include <time.h>
 
 static unsigned checks, lines, renders, passes, begins, results, node_reads;
-static char line[192];
+static char line[192], file_line[192];
+static unsigned files;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 static void
 say(const char *format, ...)
 {
 	va_list ap;
+	/* The file's own line follows the encoder's. Keep it apart. */
+	if (strstr(format, "stage=file")) {
+		va_start(ap, format);
+		vsnprintf(file_line, sizeof(file_line), format, ap);
+		va_end(ap);
+		files++;
+		return;
+	}
 	va_start(ap, format);
 	vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
@@ -45,8 +54,10 @@ static struct owner encoder = { "BWPhotoEncoderNode", 1, {
 } }, persistence = { "CAMPersistenceController", 2, {
 	{ "stillImageRequest:didCompleteStillImageCaptureWithResult:", "v32@0:8@16@24", (IMP)result },
 	{ "_notifyDelegateOfCompletedStillImageLocalPersistenceForRequest:withResult:", "v32@0:8@16@24", (IMP)result }
-} }, capture = { "CAMStillImageCaptureResult", 1, {
-	{ "error", "@16@0:8", NULL }
+} }, capture = { "CAMStillImageCaptureResult", 2, {
+	{ "error", "@16@0:8", NULL }, { "capturePhoto", "@16@0:8", NULL }
+} }, photograph = { "AVCapturePhoto", 1, {
+	{ "processedFileType", "@16@0:8", NULL }
 } }, local = { "CAMStillImageLocalPersistenceResult", 2, {
 	{ "error", "@16@0:8", NULL }, { "captureResult", "@16@0:8", NULL }
 } };
@@ -58,20 +69,24 @@ static Class objc_getClass(const char *s)
 		if (!strcmp(s, classes[i]->name)) return classes[i];
 	return NULL;
 }
-struct reply { Class cls; id capture, error; };
-static struct reply good = { &capture, NULL, NULL }, failed = { &capture, NULL, &failed },
-    second = { &capture, NULL, NULL }, saved = { &local, &good, NULL },
-    rejected = { &local, &second, &failed }, wrong = { &local, &failed, NULL };
+struct reply { Class cls; id capture, error, photo; };
+/* A file type stands in the photograph's "capture" here. */
+static struct reply picture = { &photograph, (id)"public.jpeg", NULL, NULL };
+static struct reply good = { &capture, NULL, NULL, &picture }, failed = { &capture, NULL, &failed, NULL },
+    second = { &capture, NULL, NULL, NULL }, saved = { &local, &good, NULL, NULL },
+    rejected = { &local, &second, &failed, NULL }, wrong = { &local, &failed, NULL, NULL };
 static Class reply_class(id object)
 {
 	if (object == &good || object == &failed || object == &second || object == &saved ||
-	    object == &rejected || object == &wrong) return ((struct reply *)object)->cls;
+	    object == &rejected || object == &wrong || object == &picture) return ((struct reply *)object)->cls;
 	return object;
 }
 static inline id objc_msgSend(id object, SEL selector)
 {
 	struct reply *r = object;
 	if (!strcmp(selector, "error")) return r->error;
+	if (!strcmp(selector, "capturePhoto") && r->cls == &capture) return r->photo;
+	if (!strcmp(selector, "processedFileType") && r->cls == &photograph) return r->capture;
 	CHECK(!strcmp(selector, "captureResult") && r->cls == &local);
 	return r->capture;
 }
@@ -109,6 +124,51 @@ static uint64_t now_ns;
 #define clock_gettime_nsec_np(which) now_ns
 #define AT(ms) (now_ns = (ms) * UINT64_C(1000000))
 
+/* The attachments of a sample and the surface with the finished file. */
+typedef const void *CFTypeRef;
+typedef const char *CFStringRef;
+typedef const int64_t *CFNumberRef;
+typedef struct surface { uint8_t data[16]; unsigned long size; int locks, fail; } *IOSurfaceRef;
+#ifndef CFSTR
+#define CFSTR(s) (s)
+#endif
+#define kCFStringEncodingUTF8 0
+#define kCFNumberSInt64Type 4
+#define kIOSurfaceLockReadOnly 1
+#define RTLD_DEFAULT NULL
+static int64_t made_codec, made_type, made_bytes;
+static struct surface made;
+static int unit = -1;
+static unsigned units;
+static CFTypeRef CMGetAttachment(void *sample, CFStringRef key, void *mode)
+{
+	CHECK(sample && !mode);
+	if (!strcmp(key, "EncodedImageSurface")) return made.size ? &made : NULL;
+	const int64_t *n = !strcmp(key, "EncodedImageCodecType") ? &made_codec :
+	    !strcmp(key, "EncodedImageFileType") ? &made_type : &made_bytes;
+	CHECK(n != &made_bytes || !strcmp(key, "EncodedImageSurfaceSize"));
+	return *n ? n : NULL;
+}
+static unsigned long CFGetTypeID(CFTypeRef v) { return v == &made ? 2 : 1; }
+static unsigned long CFNumberGetTypeID(void) { return 1; }
+static unsigned long IOSurfaceGetTypeID(void) { return 2; }
+static bool CFNumberGetValue(CFNumberRef v, int type, void *out) { CHECK(type == 4); *(int64_t *)out = *v; return true; }
+static bool CFStringGetCString(CFStringRef v, char *out, long n, unsigned encoding)
+{
+	CHECK(!encoding);
+	return snprintf(out, (size_t)n, "%s", v) < n;
+}
+static int IOSurfaceLock(IOSurfaceRef s, unsigned how, void *seed) { CHECK(how == 1 && !seed); s->locks += !s->fail; return s->fail; }
+static void IOSurfaceUnlock(IOSurfaceRef s, unsigned how, void *seed) { CHECK(how == 1 && !seed && s->locks-- == 1); }
+static void *IOSurfaceGetBaseAddress(IOSurfaceRef s) { CHECK(s->locks == 1); return s->data; }
+static unsigned long IOSurfaceGetAllocSize(IOSurfaceRef s) { return s->size; }
+static bool jpeg_unit(void) { units++; return unit; }
+static void *dlsym(void *in, const char *name)
+{
+	CHECK(!in && !strcmp(name, "CMPhotoUnifiedJPEGEncoderIsHardwareAvailable"));
+	return unit < 0 ? NULL : (void *)jpeg_unit;
+}
+
 #include <sys/resource.h>
 static uint64_t user_us, system_us;
 static unsigned usage_reads;
@@ -130,8 +190,104 @@ static int mock_usage(int who, struct rusage *out)
 #undef getrusage
 #include "../components/camera/src/camera_photo_app.h"
 
+/* What the encoder node made, by its attachments and the file itself. */
+static void
+file_test(void)
+{
+	static const uint8_t jfif[] = { 0xff, 0xd8, 0xff, 0xe0 }, heic[] = { 0, 0, 0, 36, 'f', 't', 'y', 'p' };
+	int sample;
+	photo_file_report(1, &sample);
+	CHECK(files == 1 && !strcmp(file_line, "hakios: photo service=1 stage=file codec=- type=- head=none bytes=0 hardware=-1\n"));
+	made = (struct surface){ .size = 4096 };
+	memcpy(made.data, jfif, sizeof(jfif));
+	made_codec = 0x6a706567;
+	made_type = 0x6a666966;
+	made_bytes = 4000;
+	unit = 0;
+	photo_file_report(2, &sample);
+	CHECK(!strcmp(file_line, "hakios: photo service=2 stage=file codec=jpeg type=jfif head=jpeg bytes=4000 hardware=0\n") &&
+	    units == 1 && !made.locks);
+	unit = 1;
+	photo_file_report(2, &sample);
+	CHECK(strstr(file_line, "hardware=1"));
+	unit = -1;
+	photo_file_report(2, &sample);
+	CHECK(strstr(file_line, "head=jpeg") && strstr(file_line, "hardware=-1"));
+	/* The name alone must not pass for the contents. */
+	memcpy(made.data, heic, sizeof(heic));
+	photo_file_report(3, &sample);
+	CHECK(strstr(file_line, "codec=jpeg type=jfif head=heif"));
+	made_codec = 0x68766331;
+	made_type = 0x68656963;
+	unit = 0;
+	units = 0;
+	photo_file_report(3, &sample);
+	CHECK(strstr(file_line, "codec=hvc1 type=heic head=heif bytes=4000 hardware=-1") && !units);
+	made.data[4] = 'x';
+	photo_file_report(3, &sample);
+	CHECK(strstr(file_line, "head=other"));
+	made_bytes = 4097;
+	photo_file_report(3, &sample);
+	CHECK(strstr(file_line, "head=none bytes=4097"));
+	made_bytes = 11;
+	photo_file_report(3, &sample);
+	CHECK(strstr(file_line, "head=none bytes=11") && !made.locks);
+	made_bytes = 4000;
+	made.fail = -1;
+	photo_file_report(3, &sample);
+	CHECK(strstr(file_line, "head=none") && !made.locks);
+	made_codec = made_type = made_bytes = made.size = 0;
+	files = 0;
+}
+
+/* The getter CameraUI asks for a photograph's codec: 0 JPEG, 1 HEVC, 2 RAW. */
+static long codec_answer;
+static unsigned codec_asked;
+static long
+native_codec(id self, SEL cmd)
+{
+	CHECK(self == &controller && !strcmp(cmd, "photoEncodingBehavior"));
+	++codec_asked;
+	return codec_answer;
+}
+
+static void
+jpeg_test(void)
+{
+	struct owner was = controller;
+	controller = (struct owner){ "CAMUserPreferences", 2, {
+		{ "photoEncodingBehavior", "i16@0:8", (IMP)native_codec },
+		{ "_preferHEVCWhenAvailable", "B16@0:8", (IMP)begin }
+	} };
+	Method m = controller.methods;
+	photo_jpeg_install();
+	CHECK(m->fn == (IMP)native_codec && strstr(line, "jpeg preference unavailable"));
+	m->abi = "q16@0:8";
+	inherited = true;
+	photo_jpeg_install();
+	CHECK(m->fn == (IMP)native_codec);
+	inherited = false;
+	photo_jpeg_install();
+	CHECK(m->fn == (IMP)photo_codec && strstr(line, "jpeg armed=1"));
+	photo_jpeg_install();
+	CHECK(photo_original_codec == native_codec && m[1].fn == (IMP)begin);
+	unsigned before = lines;
+	long (*ask)(id, SEL) = (long (*)(id, SEL))m->fn;
+	/* Most Compatible already, and nothing we know: pass them on. */
+	for (codec_answer = -1; codec_answer < 5; ++codec_answer)
+		if (codec_answer != 1) CHECK(ask(&controller, m->sel) == codec_answer);
+	CHECK(lines == before);
+	codec_answer = 1;
+	CHECK(ask(&controller, m->sel) == 0 && ask(&controller, m->sel) == 0);
+	CHECK(lines == before + 1 && !strcmp(line, "hakios: photo app jpeg behavior=1->0\n") && codec_asked == 7);
+	controller = was;
+	lines = 0;
+}
+
 int main(void)
 {
+	file_test();
+	jpeg_test();
 	const char *off[] = { "", "cam=5", "cam_photo_trace=0", "cam_photo_trace=2", "xcam_photo_trace=1",
 	    "cam_photo_trace=11", "cam_photo_trace=1 cam_photo_trace=1", "cam_photo_trace cam_photo_trace=1",
 	    "cam_photo_trace=1 cam_photo_trace=0", "cam_photo_trace=1x" };
@@ -203,7 +359,13 @@ int main(void)
 	AT(800);
 	user_us += 270000;
 	system_us += 50000;
+	made = (struct surface){ .data = { 0xff, 0xd8, 0xff }, .size = 64 };
+	made_codec = 0x6a706567;
+	made_type = 0x6a666966;
+	made_bytes = 64;
+	unit = 0;
 	photo_emit(&encoder, &b);
+	CHECK(files == 1 && !strcmp(file_line, "hakios: photo service=2 stage=file codec=jpeg type=jfif head=jpeg bytes=64 hardware=0\n"));
 	CHECK(lines == 4 && strstr(line, "service=2 stage=encode ms=80.0 "));
 	CHECK(strstr(line, "proc_ms=320.0 cores=4.00 overlap=1"));
 	AT(900);
@@ -216,7 +378,7 @@ int main(void)
 	CHECK(lines == 5 && node_reads == reads);
 	unsigned used = usage_reads;
 	photo_emit(&encoder, &a);
-	CHECK(used == usage_reads);
+	CHECK(used == usage_reads && files == 2);
 
 	/* The host includes both headers in one process, so the app starts at ordinal 3 here. */
 	int req, other_req;
@@ -226,12 +388,12 @@ int main(void)
 	CHECK(lines == 5);
 	AT(1200);
 	deliver(0, &req, &good);
-	CHECK(lines == 6 && strstr(line, "app=3 stage=capture ok=1"));
+	CHECK(lines == 6 && !strcmp(line, "hakios: photo app=3 stage=capture ok=1 type=public.jpeg\n"));
 	/* Capture and local persistence need no viewfinder or early begin.
 	 * Interleaved shutters must match both request and capture result. */
 	AT(1210);
 	deliver(0, &other_req, &second);
-	CHECK(lines == 7 && strstr(line, "app=4 stage=capture ok=1"));
+	CHECK(lines == 7 && !strcmp(line, "hakios: photo app=4 stage=capture ok=1 type=-\n"));
 	deliver(1, &other_req, &saved);
 	deliver(1, &req, &rejected);
 	deliver(1, &req, NULL);
@@ -247,7 +409,7 @@ int main(void)
 	    !strcmp(line, "hakios: photo app=3 stage=saved ms=50.0 from=capture total_ms=250.0 local=1 ok=1\n"));
 	deliver(0, &req, &failed);
 	deliver(1, &req, &wrong);
-	CHECK(lines == 10 && strstr(line, "stage=capture ok=0"));
+	CHECK(lines == 10 && strstr(line, "stage=capture ok=0 type=-\n"));
 	deliver(0, &req, NULL);
 	deliver(1, &req, &saved);
 	CHECK(lines == 11 && strstr(line, "stage=capture ok=0"));

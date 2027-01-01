@@ -77,6 +77,58 @@ photo_encode_report(struct photo_time t, uint64_t now)
 	    t.number, wall, photo_ms(now, t.start), cpu, cpu / wall, t.overlap);
 }
 
+static uint32_t
+photo_number(void *sample, CFStringRef key)
+{
+	CFTypeRef value = CMGetAttachment(sample, key, NULL);
+	int64_t n = 0;
+	if (!value || CFGetTypeID(value) != CFNumberGetTypeID() ||
+	    !CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &n) || n < 0 || n > UINT32_MAX) return 0;
+	return (uint32_t)n;
+}
+
+static const char *
+photo_code(uint32_t code, char out[5])
+{
+	for (unsigned i = 0; i < 4; ++i) {
+		char c = (char)(code >> (24 - 8 * i));
+		out[i] = c > ' ' && c < 127 ? c : '?';
+	}
+	out[4] = 0;
+	return code ? out : "-";
+}
+
+/* 24B119 attaches the finished file to the sample that leaves the node.
+ * Name the codec and the container it was made with, and look at the
+ * file's own first bytes too: a log of what was asked for would prove
+ * nothing. CMPhoto has asked for the JPEG unit already when a JPEG
+ * arrives here; its answer stands for the process. -1 is "not asked". */
+static void
+photo_file_report(unsigned number, void *sample)
+{
+	uint32_t codec = photo_number(sample, CFSTR("EncodedImageCodecType"));
+	uint32_t type = photo_number(sample, CFSTR("EncodedImageFileType"));
+	uint32_t bytes = photo_number(sample, CFSTR("EncodedImageSurfaceSize"));
+	CFTypeRef file = CMGetAttachment(sample, CFSTR("EncodedImageSurface"), NULL);
+	const char *head = "none";
+	char a[5], b[5];
+	int hardware = -1;
+	if (file && CFGetTypeID(file) == IOSurfaceGetTypeID() &&
+	    !IOSurfaceLock((IOSurfaceRef)file, kIOSurfaceLockReadOnly, NULL)) {
+		const uint8_t *p = IOSurfaceGetBaseAddress((IOSurfaceRef)file);
+		if (p && bytes >= 12 && IOSurfaceGetAllocSize((IOSurfaceRef)file) >= bytes)
+			head = p[0] == 0xff && p[1] == 0xd8 && p[2] == 0xff ? "jpeg" :
+			    !memcmp(p + 4, "ftyp", 4) ? "heif" : "other";
+		IOSurfaceUnlock((IOSurfaceRef)file, kIOSurfaceLockReadOnly, NULL);
+	}
+	if (codec == 0x6a706567) { /* jpeg */
+		bool (*unit)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "CMPhotoUnifiedJPEGEncoderIsHardwareAvailable");
+		if (unit) hardware = unit();
+	}
+	say("hakios: photo service=%u stage=file codec=%s type=%s head=%s bytes=%u hardware=%d\n",
+	    number, photo_code(codec, a), photo_code(type, b), head, bytes, hardware);
+}
+
 /* Use the encoder's first matching output, including asynchronous ones.
  * No pixel/image-buffer requirement on a compressed sample. Limit extra
  * node lookups even if an encoder never produces its output. */
@@ -88,7 +140,9 @@ photo_emit(id output, void *sample)
 	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 	if (now > until || object_getClass(graph_object(output, "node")) != photo_encoder) return;
 	struct photo_time t = photo_mark(PHOTO_ENCODED, photo_key(CMSampleBufferGetPresentationTimeStamp(sample)), now);
-	if (t.number) photo_encode_report(t, now);
+	if (!t.number) return;
+	photo_encode_report(t, now);
+	photo_file_report(t.number, sample);
 }
 
 static void
