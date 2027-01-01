@@ -1564,8 +1564,11 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		 * Let stop and reconfiguration detach their graph while we wait.
 		 * Retain both references so pointer reuse cannot pass this check. */
 		CFTypeRef config = CFRetain(out->config), handler = CFRetain(out->handler);
+		/* Match draw_card even after a CPU still, dropped frames or warmup.
+		 * Zero means off, otherwise one plus the bar's first column. */
+		int card = test_card ? 1 + (int)(out->delivered * 48 % width) : 0;
 		pthread_mutex_unlock(&s->lock);
-		enum cam_result result = cam_gpu_run(preview->fd, preview->loan, isp, pb, &why);
+		enum cam_result result = cam_gpu_run(preview->fd, preview->loan, isp, pb, card, &why);
 		pthread_mutex_lock(&s->lock);
 		preview->changed = !s->graph_running || config != out->config || handler != out->handler;
 		CFRelease(config);

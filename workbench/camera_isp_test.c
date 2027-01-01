@@ -558,6 +558,31 @@ scenario_gpu(void)
 				isp_gpu_pair(raw,params,x,row,gpu,gpu+yn,pitch);
 		CHECK(!memcmp(cpu,gpu,total), "RAW10 and both plane pitches, case %d", j);
 	}
+	/* Match draw_card after a real preview conversion, including the short
+	 * bar at frame 31, wrap at 32, both crops and untouched row padding. */
+	const unsigned frames[] = { 0, 1, 31, 32, 94 };
+	for (unsigned j = 0; j < sizeof(frames)/sizeof(*frames); ++j) {
+		unsigned bar = frames[j] * 48 % CAM_W;
+		isp.zoom = j & 1 ? 2 : 1;
+		memset(cpu, 0xc2, total);
+		memset(gpu, 0xc2, total);
+		params[11] = 123;
+		CHECK(isp_gpu_params(params, &isp, &f) && params[11] == 0, "no stale bar");
+		params[11] = (int)bar + 1;
+		for (unsigned row = 0; row < CAM_H; ++row) {
+			for (unsigned x = 0; x < CAM_W; x += 64) {
+				unsigned run = CAM_W-x < 64 ? CAM_W-x : 64;
+				memset(cpu + row*pitch+x, 90+8*((x/64+5*(row/64))%16), run);
+			}
+			memset(cpu+row*pitch+bar, 250, CAM_W-bar < 48 ? CAM_W-bar : 48);
+		}
+		for (int row = 0; row < CAM_H/2; ++row)
+			memset(cpu+yn+row*pitch, 128, CAM_W);
+		for (int row = 0; row < CAM_H; row += 2)
+			for (int x = 0; x < CAM_W; x += 2)
+				isp_gpu_pair(raw,params,x,row,gpu,gpu+yn,pitch);
+		CHECK(!memcmp(cpu,gpu,total), "grey card with frame %u, both planes and row padding", frames[j]);
+	}
 	isp.zoom = 1.75f;
 	CHECK(!isp_gpu_params(params, &isp, &f), "intermediate zoom");
 	isp.zoom = 1;

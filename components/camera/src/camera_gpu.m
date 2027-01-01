@@ -113,7 +113,7 @@ render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, co
 }
 
 enum cam_result
-cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp *isp, CVPixelBufferRef pb, const char **why)
+cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp *isp, CVPixelBufferRef pb, int card, const char **why)
 {
 	int state = __atomic_load_n(&ready, __ATOMIC_ACQUIRE);
 	if (state == 0) return CAM_PREPARING;
@@ -128,6 +128,7 @@ cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp
 		@autoreleasepool {
 			*why = "parameters";
 			if (!isp_gpu_params(params.contents, isp, &loan->frame)) return CAM_FALLBACK;
+			((int *)params.contents)[11] = card;
 			*why = "planes";
 			IOSurfaceRef s = CVPixelBufferGetIOSurface(pb);
 			if (!s || IOSurfaceGetPlaneCount(s) != 2) return CAM_FALLBACK;

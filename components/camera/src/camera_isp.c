@@ -1584,6 +1584,7 @@ isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *
 	}
 	p[9] = f->bayer;
 	p[10] = bilinear;
+	p[11] = 0; /* Reused table. Only the live caller can enable the test card. */
 	for (int i = 0; i < 4096; ++i) p[CAM_GAMMA + i] = isp->gamma[i];
 
 	for (unsigned a = 0; a < 2; ++a) {

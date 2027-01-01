@@ -880,12 +880,15 @@ static enum cam_result gpu_result;
 static bool gpu_late;
 static unsigned gpu_calls, gpu_warms;
 void cam_gpu_warm(void) { ++gpu_warms; }
-enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const struct isp *isp, CVPixelBufferRef pb, const char **why)
+enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const struct isp *isp, CVPixelBufferRef pb, int card, const char **why)
 {
 	(void)isp;
 	if (fd != CAMERA_FD || !l || !loan_token || l->token != loan_token || l->address != raw_address ||
 	    !pb || pb->width != CAM_W || pb->height != CAM_H) ++bad_loan;
 	*why = "mock";
+	/* First preview was on CPU with the photograph, followed by two GPU frames. */
+	if (card != (strstr(camera_args, "camera_card=1") ? 1 + (int)((gpu_calls+1)*48 % CAM_W) : 0))
+		++bad_loan;
 	++gpu_calls;
 	if (gpu_late) mock_delay += 1000000000u;
 	return gpu_result;
@@ -1628,6 +1631,12 @@ scenario_imx582(void)
 	munmap(p, bytes);
 }
 
+static void scenario_gpu_card(void)
+{
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 camera_card=1 cam_gpu=1";
+	gpu_result = CAM_RENDERED;
+	scenario_imx582();
+}
 static void scenario_gpu_trace(void)
 {
 	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_photo_trace=1 cam_gpu=1";
@@ -1946,6 +1955,7 @@ static const struct {
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },
+	{ "gpu_card", scenario_gpu_card },
 	{ "gpu_trace", scenario_gpu_trace },
 	{ "gpu_success", scenario_gpu_success },
 	{ "gpu_refusal", scenario_gpu_refusal },
