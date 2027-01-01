@@ -1115,6 +1115,8 @@ struct hakios_motion_ring {
 	} sample[MOTION_SENSORS][MOTION_RING];
 };
 
+#include "motion_fake.h"
+
 extern IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(CFAllocatorRef allocator, uint64_t time, uint32_t usage,
     uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(CFAllocatorRef allocator, uint64_t time, uint32_t page, uint32_t usage,
@@ -1413,6 +1415,12 @@ motion_tick(void)
 			double x = float_of(v[0]), y = float_of(v[1]), z = float_of(v[2]);
 			IOHIDEventRef event;
 
+			if (motion_fake) {
+				static mach_timebase_info_data_t unit;
+				if (unit.denom == 0) mach_timebase_info(&unit);
+				motion_made_up_at(s, (double)time * unit.numer / unit.denom / 1e9, &x, &y, &z);
+			}
+
 			if (heading_trace)
 				heading_received(&heading_window, s, time, r.sample[s][(c - 1) % MOTION_RING].accuracy);
 			if (s == 0) {
@@ -1502,6 +1510,8 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 		return;
 	}
 	heading_trace = heading_enabled(arguments);
+	motion_fake = strstr(arguments, "motion_fake=1") != NULL;
+	if (motion_fake) say("hakios: motion: motion_fake=1: made-up samples, the phone turning to the left at half a radian a second\n");
 	if (strstr(arguments, "motion_force=") != NULL) {
 		motion.forced = atoi(strstr(arguments, "motion_force=") + strlen("motion_force="));
 		motion.forced = motion.forced >= 1 && motion.forced <= 6 ? motion.forced : 0;

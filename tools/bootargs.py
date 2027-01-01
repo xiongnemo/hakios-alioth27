@@ -214,6 +214,7 @@ def render(found):
         '| `location_on=0` | on | In the first start of a fresh data area Location Services are put on once, as the Setup Assistant would. Each application still asks. With `location_on=0` the switch stays as it is. |',
         '| `app_motion=1` | off | With `sensors=1`, applications get `CMDeviceMotion` (attitude, gravity, rotation, calibrated field), fused on the application processor as for a phone without a motion coprocessor. Without it they get none, and Compass has no heading of its own. Build 24B119 only. The home screen is left out. |',
         '| `mag_dial=1` | off | With `slpi_mag=1` on alioth only, Compass can show an approximate magnetic bearing from fresh foreground CoreMotion samples after 0.5 s without device motion. Aim with the top edge when flat or the back when upright. The direction blends from 40 to 60 degrees of tilt. No true north or calibration. |',
+        '| `motion_fake=1` | off | Test only. With `sensors=1` iOS gets made-up accelerometer, gyroscope and magnetometer samples of a phone that turns to the left at half a radian a second and nods. A heading that follows falls by 28.6 degrees a second. |',
         '| `mag_trace=1` | off | With `slpi_mag=1`, print aggregate `mag:` diagnostics for HID, locationd and the Compass app. No positions, headings or raw magnetic field values. |', '',
         '## Single rear camera (user space)',
         '',

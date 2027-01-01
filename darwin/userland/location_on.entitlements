@@ -6,5 +6,8 @@
 	<true/>
 	<key>com.apple.locationd.status</key>
 	<true/>
+	<!-- iOS 27 takes the switch only from a program that may also give applications their permission -->
+	<key>com.apple.locationd.authorizeapplications</key>
+	<true/>
 </dict>
 </plist>
