@@ -48,6 +48,10 @@ void	 lx_os_unlock(void);
 int	 lx_os_sleep(const void *address, unsigned long long nanoseconds);
 void	 lx_os_wakeup(const void *address);			/* everyone asleep on it */
 
+/* Lock-free hints for an empty work queue. No option parsing under the lock. */
+int	 lx_os_panel_dark(void);
+void	 lx_os_wq_return(int timed_out);
+
 /* ---- the rest of the machine ---- */
 void	 lx_os_random(void *buffer, unsigned long size);	/* bytes nobody can guess */
 /* a number given to the kernel when it was started ("wifi_lx=2"); 0 if it was not */

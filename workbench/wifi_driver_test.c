@@ -704,6 +704,29 @@ workqueue_idle_option(void)
 }
 
 static void
+workqueue_dark_option(void)
+{
+	board = "alioth";
+	whole = true;
+	const char *off[] = { "wifi=1", "wifi=1 wifi_wq_dark=0", "wifi=1 wifi_wq_dark=2", "wifi=1 wifi_wq_idle=100" };
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_args = off[i];
+		CHECK(!hakios_wifi_option("wifi_wq_dark"), "requires explicit opt-in");
+	}
+	boot_args = "wifi=1 wifi_wq_dark=1";
+	CHECK(hakios_wifi_option("wifi_wq_dark") == 1, "the worker gets a policy even when lit");
+	CHECK(!hakios_wifi_option("wifi_wq_idle") && !panel_checks, "no global switch or cached darkness");
+	struct hakios_board other = *hakios_board();
+	other.name = "other";
+	CHECK(!alioth_station_option(&other, "wifi_wq_dark"), "only on alioth");
+	other = *hakios_board();
+	other.wifi.radio_model = LX_RADIO_WCN6750;
+	CHECK(!alioth_station_option(&other, "wifi_wq_dark"), "only on QCA6390");
+	whole = false;
+	CHECK(!hakios_wifi_option("wifi_wq_dark"), "not a diagnostic step");
+}
+
+static void
 ticker_idle_option(void)
 {
 	board = "alioth";
@@ -830,6 +853,7 @@ static const struct {
 	{ "dsp_text_filtered", dsp_text_filtered },
 	{ "dsp_gives_up", dsp_gives_up },
 	{ "workqueue_idle_option", workqueue_idle_option },
+	{ "workqueue_dark_option", workqueue_dark_option },
 	{ "ticker_idle_option", ticker_idle_option },
 	{ "station_panel_option", station_panel_option },
 	{ "second_bus", second_bus },

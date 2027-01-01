@@ -348,8 +348,11 @@ rest_counts(void)
 	for (unsigned i = 0; i < 2; i++) rest_count(REST_ADSP_LOOK);
 	for (unsigned i = 0; i < 3; i++) rest_count(REST_SLPI_LOOK);
 	for (unsigned i = 0; i < 4; i++) rest_count(REST_MHI_LOOK);
+	rest_count(REST_WQ_TIMEOUT);
+	rest_count(REST_WQ_TIMEOUT);
+	rest_count(REST_WQ_OTHER);
 	rest_sample(60000000000ull, true, 0, 1, 1);
-	CHECK(logged("power-polls: seq=2 ms=30000 cpu=1 adsp=2 slpi=3 mhi=4"), "delta through counter wrap");
+	CHECK(logged("power-polls: seq=2 ms=30000 cpu=1 adsp=2 slpi=3 mhi=4 wq_timeout=2 wq_other=1 end"), "delta through counter wrap");
 	CHECK(logged("usb=2 charging=2"), "source change still marked");
 	rest_sample(90000000000ull, true, 0, 1, 1);
 	CHECK(logged("power-polls: seq=3 ms=30000 cpu=0 adsp=0 slpi=0 mhi=0"), "no double counting");

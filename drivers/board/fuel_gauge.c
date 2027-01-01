@@ -212,8 +212,9 @@ rest_sample(uint64_t now, bool valid, int ua, int usb, int charger)
 		uint32_t delta[REST_COUNTERS];
 
 		for (unsigned i = 0; i < REST_COUNTERS; i++) delta[i] = e.polls[i] - s->polls[i];
-		say("power-polls: seq=%u ms=%u cpu=%u adsp=%u slpi=%u mhi=%u end\n", meter.seq, span,
-		    delta[REST_CPU_LOOK], delta[REST_ADSP_LOOK], delta[REST_SLPI_LOOK], delta[REST_MHI_LOOK]);
+		say("power-polls: seq=%u ms=%u cpu=%u adsp=%u slpi=%u mhi=%u wq_timeout=%u wq_other=%u end\n",
+		    meter.seq, span, delta[REST_CPU_LOOK], delta[REST_ADSP_LOOK], delta[REST_SLPI_LOOK],
+		    delta[REST_MHI_LOOK], delta[REST_WQ_TIMEOUT], delta[REST_WQ_OTHER]);
 	}
 	*s = e;
 	meter.sum = meter.good = meter.bad = 0;

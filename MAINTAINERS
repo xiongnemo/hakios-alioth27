@@ -669,6 +669,7 @@ F:	drivers/iokit/MiniIONetworkStack.cpp
 F:	include/board/lx.h
 F:	include/board/net.h
 F:	include/board/sta.h
+F:	kernel/lx/src/lx_base.c
 F:	kernel/lx/src/lx_80211.c
 F:	kernel/lx/src/lx_ht.h
 F:	kernel/lx/src/lx_early.h
@@ -686,4 +687,4 @@ T:	workbench/lx_early_test.c
 T:	workbench/lx_prefer_test.c
 T:	workbench/lx_wpa_test.c
 D:	Documentation/drivers.md
-K:	wifi-wcn6750; wifi-qca6390; wifi=; wifi_step=
+K:	wifi-wcn6750; wifi-qca6390; wifi=; wifi_step=; wifi_wq_dark=

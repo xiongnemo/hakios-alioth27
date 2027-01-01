@@ -16,7 +16,8 @@ extern bool hakios_rest_enabled;
 /* Driver loop iterations, not hardware interrupts or time spent running.
  * An unsigned difference covers wrap within a single gauge interval. */
 enum rest_counter {
-	REST_CPU_LOOK, REST_ADSP_LOOK, REST_SLPI_LOOK, REST_MHI_LOOK, REST_COUNTERS
+	REST_CPU_LOOK, REST_ADSP_LOOK, REST_SLPI_LOOK, REST_MHI_LOOK,
+	REST_WQ_TIMEOUT, REST_WQ_OTHER, REST_COUNTERS
 };
 extern bool hakios_polls_enabled;
 extern uint32_t hakios_polls[REST_COUNTERS];

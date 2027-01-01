@@ -119,7 +119,11 @@ thread_read_times(thread_t t, time_value_t *user, time_value_t *system, time_val
 #define os_atomic_or(p, v, order)       __atomic_fetch_or((p), (v), __ATOMIC_SEQ_CST)
 #define os_atomic_xchg(p, v, order)     __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
 #define panic(...)                      abort()
+static bool panel_dark;
+bool hakios_alioth_dark(void) { return panel_dark; }
 #include "board/lx.c"
+bool hakios_polls_enabled;
+uint32_t hakios_polls[REST_COUNTERS];
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -199,6 +203,22 @@ attached_once(void)
 }
 
 static void
+queue_accounting(void)
+{
+	CHECK(!lx_os_panel_dark(), "lit");
+	panel_dark = true;
+	CHECK(lx_os_panel_dark(), "dark");
+	lx_os_wq_return(1);
+	CHECK(!hakios_polls[REST_WQ_TIMEOUT], "accounting defaults off");
+	hakios_polls_enabled = true;
+	lx_os_wq_return(1);
+	lx_os_wq_return(1);
+	lx_os_wq_return(0);
+	CHECK(hakios_polls[REST_WQ_TIMEOUT] == 2 && hakios_polls[REST_WQ_OTHER] == 1,
+	    "separate timeout and wake returns");
+}
+
+static void
 irq_accounting(void)
 {
 	struct hakios_lx_irq_stats s;
@@ -225,6 +245,7 @@ static const struct {
 	{ "refused_then_attached", refused_then_attached },
 	{ "attached_once", attached_once },
 	{ "irq_accounting", irq_accounting },
+	{ "queue_accounting", queue_accounting },
 };
 
 int

@@ -254,7 +254,12 @@ void lx_os_unlock(void) { pthread_mutex_unlock(&os_lock); }
 /* Observe waits under os_lock, without relying on the host scheduler's timing.
  * A broadcast for some other address must not count as the queue's wakeup.
  */
-static unsigned wq_idle, timer_idle;
+static unsigned wq_idle, timer_idle, wq_dark;
+static bool panel_dark;
+static unsigned panel_checks, queue_returns, queue_timeouts;
+
+int lx_os_panel_dark(void) { panel_checks++; return panel_dark; }
+void lx_os_wq_return(int timed_out) { queue_returns++; queue_timeouts += !!timed_out; }
 static const void *watch;
 static unsigned long long watched_ns;
 static unsigned watched_wakes;
@@ -288,6 +293,7 @@ unsigned
 lx_os_option(const char *name)
 {
 	if (!strcmp(name, "wifi_wq_idle")) return wq_idle;
+	if (!strcmp(name, "wifi_wq_dark")) return wq_dark;
 	if (!strcmp(name, "wifi_timer_idle")) return timer_idle;
 	return 0;
 }
@@ -428,6 +434,7 @@ check_empty_queue(unsigned idle_ms, unsigned expected_ms)
 	CHECK(observed == expected_ms * 1000000ull, "empty wait %llu ns, expected %u ms", observed, expected_ms);
 	CHECK(linux_queue_work_on(0, wq, &counted.dwork.work), "one piece queued");
 	lx_os_lock();
+	CHECK(!panel_checks, "no panel reads outside the dark-only policy");
 	CHECK(watched_wakes == 1, "enqueue woke the worker on the queue address %u times", watched_wakes);
 	lx_os_unlock();
 	linux_destroy_workqueue(wq);
@@ -436,6 +443,43 @@ check_empty_queue(unsigned idle_ms, unsigned expected_ms)
 
 static void empty_queue_default(void) { check_empty_queue(0, 5); }
 static void empty_queue_idle(void) { check_empty_queue(100, 100); }
+static void empty_queue_both(void) { wq_dark = 1; check_empty_queue(100, 100); }
+
+/* Start lit. Change the screen with the worker already running. A
+ * broadcast in the model just forces one new empty-queue decision. */
+static void
+empty_queue_dark(void)
+{
+	wq_dark = 1;
+	linux_init_delayed_work(&counted.dwork, counted_runs);
+	lx_os_lock();
+	struct workqueue_struct *wq = linux_create_workqueue_common("dark-test", 1);
+	CHECK(wq != NULL, "a queue is made");
+	if (wq) watch = __containerof(wq, struct lx_workqueue, shown);
+	lx_os_unlock();
+	if (!wq) return;
+	CHECK(first_wait() == 5000000ull, "normal when lit");
+	lx_os_lock();
+	panel_dark = true;
+	watched_ns = 0;
+	pthread_cond_broadcast(&os_woken);
+	lx_os_unlock();
+	CHECK(first_wait() == 100000000ull, "only an empty dark queue waits longer");
+
+	CHECK(linux_queue_work_on(0, wq, &counted.dwork.work), "work queued in the dark");
+	linux_destroy_workqueue(wq);
+	lx_os_lock();
+	CHECK(watched_wakes == 1 && counted.runs == 1, "enqueue wakes its own queue and drains once");
+	CHECK(queue_returns >= 2 && queue_returns >= queue_timeouts, "empty sleeps accounted");
+	panel_dark = false;
+	watched_ns = 0;
+	pthread_cond_broadcast(&os_woken);
+	lx_os_unlock();
+	CHECK(first_wait() == 5000000ull, "normal on the next idle wait after relight");
+	lx_os_lock();
+	CHECK(panel_checks >= 3, "resample at the wait, not only at creation");
+	lx_os_unlock();
+}
 
 static unsigned timer_runs;
 
@@ -481,6 +525,7 @@ check_ticker(unsigned on)
 
 static void ticker_default(void) { check_ticker(0); }
 static void ticker_idle_enabled(void) { check_ticker(1); }
+static void ticker_queue_dark(void) { wq_dark = 1; panel_dark = true; check_ticker(0); }
 
 /* No worker threads here: fixed tick values include an unsigned wrap. */
 static void
@@ -581,6 +626,9 @@ static const struct {
 	{ "delayed_pending_waiting", delayed_pending_waiting },
 	{ "empty_queue_default", empty_queue_default },
 	{ "empty_queue_idle", empty_queue_idle },
+	{ "empty_queue_dark", empty_queue_dark },
+	{ "empty_queue_both", empty_queue_both },
+	{ "ticker_queue_dark", ticker_queue_dark },
 	{ "ticker_default", ticker_default },
 	{ "ticker_idle_enabled", ticker_idle_enabled },
 	{ "ticker_deadlines", ticker_deadlines },
