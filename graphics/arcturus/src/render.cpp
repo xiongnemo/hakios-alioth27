@@ -904,7 +904,14 @@ bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::ve
         }
         const Binding& x = b.buffers[u];
         // a multiple of 4, Metal's rule for a constant buffer's offset on iOS: probe 9o2 measured the ldc reading from
-        // the descriptor's address as given at offsets 4, 8 and 120, not rounded to a vec4
+        // the descriptor's address as given at offsets 4, 8 and 120, not rounded to a vec4. What another program left at an
+        // index below the highest may be a narrow device buffer at an odd offset: a constant buffer this stage reads is
+        // pushed, and refused there, or the highest
+        if (x.offset % 4 != 0 && u + 1 != s.k.numUbos) {
+            out->push_back(0);
+            out->push_back(0);
+            continue;
+        }
         if (x.offset % 4 != 0 || x.offset > x.buffer->length()) {
             return refuse(why, name() + ": buffer " + n(u) + ": offset " + n(x.offset) + " is not a multiple of 4 inside it");
         }
@@ -939,13 +946,17 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
             const uint32_t slot = tableSlot - base;
             // Sparse DS/FS bindings may have constants or control streams
             // in the holes. They are never device buffer descriptors.
-            if (patch && s != &vs && (s->k.ssboUndeclared & (1u << slot))) {
+            // In a plain draw nothing may be bound there, or what another program left,
+            // at an offset or an end this stage could not take.
+            const bool bound = slot < b->buffers.size() && b->buffers[slot].buffer != nullptr;
+            const bool usable = bound && deviceOffsetServed(s->k, slot, b->buffers[slot].offset) && b->buffers[slot].offset < b->buffers[slot].buffer->length();
+            if (slot < 32 && (s->k.ssboUndeclared >> slot & 1) && (patch ? s != &vs : !usable)) {
                 auto hole = bufferIbo(table + kTableHoleAt, 1);
-                std::memcpy(out->words[tableSlot], hole.dword, sizeof hole.dword);
+                if (chosen[tableSlot] == nullptr) std::memcpy(out->words[tableSlot], hole.dword, sizeof hole.dword);
                 out->count = std::max(out->count, tableSlot + 1);
                 continue;
             }
-            if (slot >= b->buffers.size() || b->buffers[slot].buffer == nullptr) {
+            if (!bound) {
                 if (patch) return refuse(why, std::string(stageName(*s)) + ": no device buffer at index " + n(slot));
                 if (chosen[tableSlot] == nullptr) std::memset(out->words[tableSlot], 0, sizeof(out->words[tableSlot]));
                 out->count = std::max(out->count, tableSlot + 1);

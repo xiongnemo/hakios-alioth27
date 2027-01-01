@@ -226,7 +226,14 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             continue;
         }
         const Binding& x = buffers[u];
-        // (a multiple of 4, as a draw's: render.cpp's uboDescriptors and probe 9o2)
+        // (a multiple of 4, as a draw's: render.cpp's uboDescriptors and probe 9o2. What another kernel left at an index
+        // below the highest may be a narrow device buffer at an odd offset: a constant buffer this one reads is pushed, and
+        // refused below, or the highest)
+        if (x.offset % 4 != 0 && u + 1 != k.numUbos) {
+            ubos.push_back(0);
+            ubos.push_back(0);
+            continue;
+        }
         if (x.offset % 4 != 0 || x.offset > x.buffer->length()) {
             return refuse(why, std::string(k.name) + ": buffer " + n(u) + ": offset " + n(x.offset) + " is not a multiple of 4 inside it");
         }
@@ -302,7 +309,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     for (uint32_t slot = 0; slot < nibo; slot++) {
         TexConst d{};
         if (k.numBufs == 0 && slot < k.numSsbos && slot < 32 && (k.ssboUndeclared >> slot & 1) &&
-            (slot >= buffers.size() || buffers[slot].buffer == nullptr)) {
+            (slot >= buffers.size() || buffers[slot].buffer == nullptr || !deviceOffsetServed(k, slot, buffers[slot].offset) ||
+             buffers[slot].offset > buffers[slot].buffer->length())) {
             // a device-buffer slot nothing is bound at, under which the kernel declares no device buffer: ir3 counts
             // SSBOs up to the highest index, so an index below it may be none of them -- compute_average_luma has its constants at
             // [[buffer(0)]] and its result at [[buffer(2)]], and binds nothing at 1; refused, the dispatch was dropped
@@ -387,9 +395,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 auto* src = tableCpu + kTableIbosAt + 64 * slot;
                 uint32_t elements;
                 memcpy(&elements, src + 4, sizeof elements);
-                if (!elements || elements > (1u << 27))
-                    return refuse(why, "ISAM buffer length outside 1..2^27 words");
-                memcpy(tableCpu + kTableTexConstAt + 64 * t, src, 64);
+                if (elements > (1u << 27))
+                    return refuse(why, "ISAM buffer longer than 2^27 words");
+                // (bound at its very end: the zero descriptor there already, every read of it zero, as LDIB has it)
+                if (elements) memcpy(tableCpu + kTableTexConstAt + 64 * t, src, 64);
                 bufferSampling = true;
                 continue;
             }

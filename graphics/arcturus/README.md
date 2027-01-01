@@ -1215,7 +1215,9 @@ A device writer anywhere in the stage, ambiguous or computed bindings, ordered o
 Byte loads stay on LDIB. The subword lowering reads a word and selects a half, so both widths use the same R32_UINT descriptor.
 The IBO and each extra slot assigned by ir3 share the 64-byte aligned base, starting texel and count of complete words.
 Offsets 4 through 60 work without a copy. A buffer that ends inside a word counts that word.
-Encoding rejects sampled views outside 1 through 2^27 words or a writable compute image whose backing may overlap the input.
+Loads of three or four components stay on LDIB: this GPU samples a buffer one component at a time. So does a whole stage that
+would spill otherwise, whose slots a render target's fetch needs, or that does not fit the 31 shared buffer slots.
+Encoding rejects sampled views of more than 2^27 words. A view of no words reads zeros.
 Unbound sparse graphics slots retain the existing null descriptor.
 
 Compute invalidates before sampling even when the optional invalidation is off. Render buffer barriers and encoder boundaries

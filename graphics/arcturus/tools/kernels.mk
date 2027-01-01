@@ -130,6 +130,7 @@ DRIVER_LL       += tools/kernels/gpu_icb_index16.ll tools/kernels/gpu_icb_index3
 DRIVER_LL       += tools/kernels/gpu_icb_slots.ll tools/kernels/gpu_icb_stride.ll
 DRIVER_LL       += tools/kernels/tri_over83_fs.ll
 DRIVER_LL       += tools/kernels/isam_read.ll tools/kernels/isam_ordered.ll tools/kernels/isam_full.ll
+DRIVER_LL       += $(addprefix tools/kernels/,buf_wide_bytes.ll buf_gap.ll buf_vs20.ll buf_fs15.ll buf_four.ll buf_many_fs.ll buf_pick_fs.ll)
 KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(DRIVER_LL),$(KERNEL_LL)))
 
 out/host/ir3-dump/ir3_cmdline.c: tools/mesa/ir3-dump.patch $(IR3_CMDLINE_C)

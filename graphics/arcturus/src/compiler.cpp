@@ -1766,7 +1766,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
         const uint32_t tex = map.tex_base + j;
         const uint32_t slot = map.tex_to_image[j] & ~IBO_SSBO;
         if (!(map.tex_to_image[j] & IBO_SSBO) || slot >= k.numSsbos || tex < k.numTextureSlots ||
-            k.textures[tex].kind == kTexSampled || tex >= k.numSamp)
+            k.textures[tex].kind == kTexSampled || t.fbTargets[tex] || tex >= k.numSamp)   // (a target's fetch, which textures[] does not name yet)
             return refuse(why, "ir3 ISAM descriptor does not fit the stage");
         k.isamBuffer[tex] = uint8_t(slot + 1);
         k.numTextureSlots = tex + 1;
@@ -2559,6 +2559,11 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
 
+static bool samplesBuffers(const Kernel& k) {
+    for (uint8_t b : k.isamBuffer) if (b) return true;
+    return false;
+}
+
 static bool cachedBufferSlots(const Kernel& k) {
     for (unsigned i = 0; i < kMaxTextureSlots; ++i) {
         if (!k.isamBuffer[i]) continue;
@@ -3110,17 +3115,21 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledStage> with = compileStageOnce(timer, bitcode, size, why, constants, iboBase, known, fbSamples, nullptr, fetchFormat);
-    const bool tryWithoutPreamble = with != nullptr && with->stage.k.pvtmemSize != 0 && theCompiler()->has_preamble;
-    std::unique_ptr<CompiledStage> chosen;
-    if (!tryWithoutPreamble) {
-        chosen = std::move(with);
-    } else {
+    auto compiled = [&](bool sampleBuffers, std::string* reason) {
+        std::unique_ptr<CompiledStage> with = compileStageOnce(timer, bitcode, size, reason, constants, iboBase, known, fbSamples, nullptr, fetchFormat, nullptr, sampleBuffers);
+        if (with == nullptr || with->stage.k.pvtmemSize == 0 || !theCompiler()->has_preamble) return with;
         theCompiler()->has_preamble = false;
         std::string whyNot;
-        std::unique_ptr<CompiledStage> without = compileStageOnce(timer, bitcode, size, &whyNot, constants, iboBase, known, fbSamples, nullptr, fetchFormat);
+        std::unique_ptr<CompiledStage> without = compileStageOnce(timer, bitcode, size, &whyNot, constants, iboBase, known, fbSamples, nullptr, fetchFormat, nullptr, sampleBuffers);
         theCompiler()->has_preamble = true;
-        chosen = without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
+        return without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
+    };
+    std::unique_ptr<CompiledStage> chosen = compiled(true, why);
+    // buffers sampled at the price of private memory are no gain: LDIB, if that spills less
+    if (chosen != nullptr && chosen->stage.k.pvtmemSize != 0 && samplesBuffers(chosen->stage.k)) {
+        std::string whyNot;
+        std::unique_ptr<CompiledStage> plain = compiled(false, &whyNot);
+        if (plain != nullptr && plain->stage.k.pvtmemSize < chosen->stage.k.pvtmemSize) chosen = std::move(plain);
     }
     if (chosen && cacheReadOnly.load() && !name.empty()) {
         StageMemCache& c = stageMemCache();
@@ -3464,6 +3473,11 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     } guard{name, enteredInFlight};
 
     std::unique_ptr<CompiledKernel> out = compileAirOnce(timer, bitcode, size, why, constants, splitGrid);
+    if (out != nullptr && out->kernel.pvtmemSize != 0 && samplesBuffers(out->kernel)) {   // (as a stage's: compileStage)
+        std::string whyNot;
+        std::unique_ptr<CompiledKernel> plain = compileAirOnce(timer, bitcode, size, &whyNot, constants, splitGrid, nullptr, false);
+        if (plain != nullptr && plain->kernel.pvtmemSize < out->kernel.pvtmemSize) out = std::move(plain);
+    }
     if (out != nullptr) {
         const std::string cached = stageCacheLocalPath(name);
         if (!cached.empty() && !cacheReadOnly.load()) {
@@ -3621,10 +3635,13 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     if (iboBase != 0 && (domain || t.nir->info.stage == MESA_SHADER_FRAGMENT) && t.nir->info.num_ssbos != 0) {
         // A patch puts the generated VS and HS first, then the domain,
         // then the FS. Retain the original Metal indices in reflection.
-        if ((domain || compilerIsamSsboEnabled()) &&
-            (iboBase > kMaxVertexBuffers || t.nir->info.num_ssbos > kMaxVertexBuffers - iboBase)) {
-            refuse(why, "the shared graphics device buffer table exceeds 31 descriptors");
-            return nullptr;
+        if (iboBase > kMaxVertexBuffers || t.nir->info.num_ssbos > kMaxVertexBuffers - iboBase) {
+            if (domain) {
+                refuse(why, "the shared graphics device buffer table exceeds 31 descriptors");
+                return nullptr;
+            }
+            // ir3's map of buffers to texture slots has no room for these either: LDIB for all of them, and a pipeline as before
+            if (t.sampleBuffers) return compileStageOnce(timer, bitcode, size, why, constants, iboBase, known, fbSamples, domain, fetchFormat, xr, false);
         }
         nir_shader_intrinsics_pass(t.nir, shiftSsbo, nir_metadata_control_flow, &iboBase);
         t.nir->info.num_ssbos += iboBase;

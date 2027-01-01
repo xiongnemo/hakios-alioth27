@@ -10364,8 +10364,7 @@ add_byte_offset(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
    const struct air_shader_info *info = ((const struct byte_offsets *)data)->info;
    const bool store = in->intrinsic == nir_intrinsic_store_ssbo;
-   const bool load = in->intrinsic == nir_intrinsic_load_ssbo;
-   if (!store && !load && in->intrinsic != nir_intrinsic_ssbo_atomic &&
+   if (!store && in->intrinsic != nir_intrinsic_load_ssbo && in->intrinsic != nir_intrinsic_ssbo_atomic &&
        in->intrinsic != nir_intrinsic_ssbo_atomic_swap)
       return false;
    nir_src *binding = &in->src[store ? 1 : 0], *offset = &in->src[store ? 2 : 1];
@@ -10381,16 +10380,9 @@ add_byte_offset(nir_builder *b, nir_intrinsic_instr *in, void *data)
                                 nir_imm_int(b, at), .align_mul = 4, .align_offset = 0,
                                 .range_base = at, .range = 4);
    nir_def *low = nir_iand_imm(b, nir_ushr_imm(b, word, 2 * (slot % 16)), 3);
+   /* AIR's alignment is the final address's, which is what the sum is now: a word read through a byte pointer stays one
+    * load, and a word stored through one a single store. */
    nir_src_rewrite(offset, nir_iadd(b, offset->ssa, low));
-   if (store || load) {
-      /* what the access said of its offset holds only up to the type's own alignment now */
-      unsigned align = 1;
-      for (unsigned i = 0; i < info->num_resources; i++)
-         if (info->resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER && info->resources[i].index == slot)
-            align = MAX2(info->resources[i].align, 1);
-      if (nir_intrinsic_align_mul(in) > align)
-         nir_intrinsic_set_align(in, align, nir_intrinsic_align_offset(in) % align);
-   }
    return true;
 }
 
@@ -10496,6 +10488,9 @@ allow_buffer_sampling(struct air_ctx *c)
             nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
             if (ld->intrinsic != nir_intrinsic_load_ssbo ||
                 (ld->def.bit_size != 32 && ld->def.bit_size != 16) ||
+                /* The a650 samples a buffer one component at a time (no isam.v): three or four are as dear as the one ldib
+                 * they replace, and hold four times the registers, enough to make a long shader spill. */
+                ld->def.num_components > 2 ||
                 !nir_src_is_const(ld->src[0]) ||
                 (nir_intrinsic_access(ld) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
                continue;
