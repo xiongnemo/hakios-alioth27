@@ -2,7 +2,7 @@
  * The video unit of the SM8250 on alioth (Qualcomm's "Venus", here the IRIS2; qcom,vidc@aa00000), which encodes and decodes
  * H.264 and HEVC: powered, its firmware started and spoken to, in steps. Nothing of the system uses it yet.
  *
- * Boot-arg venus=1 requests the video unit on alioth. Off by default.
+ * Boot-arg venus=1 requests the video unit on alioth, 2 offers its encoder to programs (board/venus_service.h). Off by default.
  * Boot-arg venus_step=N performs the steps up to N, each run one more than the run before it proved. Missing or unsupported steps do nothing.
  *
  *   1  powers   the unit: bus votes, its two power domains, its clock controller's PLL, its clocks; reads its version
@@ -76,7 +76,8 @@ static uint32_t last_step, pause_ms = 2200;
 static uint32_t step;                           /* the one being performed */
 static bool leaving;                            /* on a panic's way back: no lock is taken, nothing sleeps, nothing is freed */
 static volatile bool ending;                    /* the run ends: the steps stop where they are */
-static volatile bool steps_run;                 /* their thread */
+static volatile bool steps_run;                 /* their thread, or the one of venus=2 */
+static bool for_programs, service_on;           /* venus=2 (board/venus_service.h), and the unit is on for it */
 static const char *why = "";                    /* what stopped a step */
 
 HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
@@ -848,6 +849,7 @@ static const uint16_t space_regs[8] = {
 static bool
 space_forget(void)
 {
+	hakios_barrier();
 	wr(space.bank + SMMU_CB_TLBIASID, space.context);
 	wr(space.bank + SMMU_CB_TLBSYNC, 1);
 	hakios_barrier();
@@ -881,28 +883,36 @@ space_tables(uint32_t bytes)
 		second[first + t] = kvtophys((vm_offset_t)(second + 512 * (1 + t))) | 3;
 	}
 	space.bytes = thirds << 21;
+	hakios_cache_flush(space.tables, space.tables + space.tables_bytes);
 	return true;
 }
 
-/* `bytes' of ours shown to the unit at `offset' into its addresses. */
+/* `bytes' of ours written into its tables at `offset' into its addresses; `from' 0: nothing there any more. */
 static bool
-space_show(uint32_t offset, vm_offset_t from, uint32_t bytes)
+space_enter(uint32_t offset, vm_offset_t from, uint32_t bytes)
 {
 	uint64_t *thirds = (uint64_t *)(space.tables + 2 * SPACE_PAGE);
 
-	if ((offset | bytes | (uint32_t)from) & (SPACE_PAGE - 1) || bytes > space.bytes || offset > space.bytes - bytes) {
+	if ((offset | bytes | (uint32_t)from) & (SPACE_PAGE - 1) || bytes == 0 || bytes > space.bytes || offset > space.bytes - bytes) {
 		return no("a place outside the unit's addresses");
 	}
 	for (uint32_t at = 0; at < bytes; at += SPACE_PAGE) {
-		const uint64_t page = kvtophys(from + at);
+		const uint64_t page = from != 0 ? kvtophys(from + at) : 0;
 
-		if (page == 0 || page >> 36 != 0) {
+		if (from != 0 && (page == 0 || page >> 36 != 0)) {
 			return no("a page the SMMU cannot reach");
 		}
-		thirds[(offset + at) / SPACE_PAGE] = page | SPACE_PTE;
+		thirds[(offset + at) / SPACE_PAGE] = from != 0 ? page | SPACE_PTE : 0;
 	}
-	hakios_cache_flush(space.tables, space.tables + space.tables_bytes);
-	return !space.on || space_forget() || no("the SMMU does not forget");
+	hakios_cache_flush((uintptr_t)&thirds[offset / SPACE_PAGE], (uintptr_t)&thirds[(offset + bytes) / SPACE_PAGE]);
+	return true;
+}
+
+/* ... and the SMMU told, which may have kept what was there before. */
+static bool
+space_show(uint32_t offset, vm_offset_t from, uint32_t bytes)
+{
+	return space_enter(offset, from, bytes) && (!space.on || space_forget() || no("the SMMU does not forget"));
 }
 
 /* A free match register and a free context; only reads. With hakios_smmu_lock held. */
@@ -1398,6 +1408,10 @@ steps_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/* ---- for programs ---- */
+
+#include "venus_service.h"
+
 /* When the run ends in order: the steps end where they are, and their thread puts everything back. */
 void
 hakios_venus_stop(void)
@@ -1406,6 +1420,7 @@ hakios_venus_stop(void)
 		return;
 	}
 	ending = true;
+	wakeup((void *)(uintptr_t)&steps_run);
 	for (unsigned ms = 0; ms < 15000 && steps_run; ms++) {
 		sleep_ms(1);
 	}
@@ -1418,7 +1433,7 @@ hakios_venus_stop(void)
 void
 hakios_venus_quiesce(void)
 {
-	if (!steps_run) {
+	if (!steps_run || (for_programs && !service_on)) {
 		return;
 	}
 	leaving = true;
@@ -1432,8 +1447,13 @@ hakios_venus_init(void)
 	uint32_t enable = 0, wanted = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("venus", &enable, sizeof(enable)) || enable != 1 ||
-	    !PE_parse_boot_argn("venus_step", &wanted, sizeof(wanted)) || wanted < 1 || wanted > VENUS_LAST_STEP) {
+	if (!PE_parse_boot_argn("venus", &enable, sizeof(enable)) || enable < 1 || enable > 2) {
+		return;
+	}
+	for_programs = enable == 2;
+	if (for_programs) {
+		wanted = 3;                             /* (what it takes: board/venus_service.h) */
+	} else if (!PE_parse_boot_argn("venus_step", &wanted, sizeof(wanted)) || wanted < 1 || wanted > VENUS_LAST_STEP) {
 		return;
 	}
 	PE_parse_boot_argn("venus_pause", &pause_ms, sizeof(pause_ms));
@@ -1463,6 +1483,12 @@ hakios_venus_init(void)
 		return;
 	}
 	last_step = wanted;
+	if (for_programs) {
+		if (!service_init()) {
+			say("venus: not for programs: %s\n", why);
+		}
+		return;
+	}
 	region.space = wanted >= 5 ? ENCODE_SPACE : (uint32_t)round_page(HFI_REGION_BYTES);
 	steps_run = true;
 	if (kernel_thread_start(steps_thread, NULL, &thread) != KERN_SUCCESS) {

@@ -296,7 +296,8 @@ config QCOM_VENUS
 	help
 	  The hardware that encodes and decodes H.264 and HEVC on alioth, in steps (venus=1 venus_step=N, board/venus.c, the
 	  board's "venus"). 1 switches it on, reads its version and switches it off; 2 has TrustZone check and start its
-	  firmware; 3 speaks to that; 4 reads what it can do. Without the arguments nothing is touched. No program of the
+	  firmware; 3 speaks to that; 4 reads what it can do; 5 encodes one picture. venus=2 offers the encoder to programs
+	  as /dev/hakios-video0 and 1 (board/venus_service.h). Without the arguments nothing is touched. No program of the
 	  system's uses it yet.
 
 config SPEAKER_AMPS

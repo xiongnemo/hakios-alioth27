@@ -143,8 +143,8 @@
 		memory-size = <0x02f00000>;
 	};
 
-	// The video unit's firmware (pil_video_region@86e00000, qcom,venus@aab0000). Off unless venus=1 venus_step=N asks
-	// (board/venus.c); never run on the phone. Its venus.mdt and parts are the phone's own, in the small image's fw/ (never
+	// The video unit's firmware (pil_video_region@86e00000, qcom,venus@aab0000). Off unless venus=1 venus_step=N or
+	// venus=2 asks (board/venus.c). Its venus.mdt and parts are the phone's own, in the small image's fw/ (never
 	// published).
 	venus {
 		firmware = "fw";

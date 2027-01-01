@@ -263,6 +263,7 @@ hfi_sys_debug(struct hfi_packet *p, uint32_t level)
 #define HFI_PARAM_HEADER_SIZE           0x100du         /* {bytes} */
 #define HFI_PARAM_CODEC_MASK            0x100eu         /* {codecs, 1 encoder 2 decoder}: what follows is theirs */
 #define HFI_PARAM_MAX_SESSIONS          0x1010u         /* {sessions} */
+#define HFI_PARAM_TME_VERSION           0x1016u         /* {version}: of the codec 0x8000, which finds motion and no more; neither is used */
 #define HFI_PARAM_ALLOCATION            0x20100bu       /* {buffer, n, n of them} */
 
 #define HFI_ENCODER                     1u
@@ -297,6 +298,7 @@ hfi_property_words(const uint32_t *p, uint32_t left)
 	case HFI_PARAM_NAL_FORMATS:
 	case HFI_PARAM_HEADER_SIZE:
 	case HFI_PARAM_MAX_SESSIONS:
+	case HFI_PARAM_TME_VERSION:
 		n = 2;
 		break;
 	case HFI_PARAM_CODECS:

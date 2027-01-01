@@ -71,16 +71,18 @@ static int test_contig(void *map, vm_offset_t *address, vm_size_t size, vm_offse
 #define hakios_scm_call4 test_scm
 #define kmem_alloc_contig test_contig
 #include "board/cache.h"
-static void test_barrier(void), test_flush(uintptr_t start, uintptr_t end), test_invalidate(uintptr_t start, uintptr_t end);
+static void test_barrier(void), test_flush(uintptr_t start, uintptr_t end), test_invalidate(uintptr_t start, uintptr_t end), test_clean(uintptr_t start, uintptr_t end);
 #define hakios_barrier test_barrier
 #define hakios_cache_flush test_flush
 #define hakios_cache_invalidate test_invalidate
+#define hakios_cache_clean test_clean
 #include "board/venus.c"
 #undef hakios_scm_call4
 #undef kmem_alloc_contig
 #undef hakios_barrier
 #undef hakios_cache_flush
 #undef hakios_cache_invalidate
+#undef hakios_cache_clean
 
 /* ---- what this scenario's hardware is like ---------------------------------------------------------------- */
 
@@ -102,11 +104,13 @@ static pthread_mutex_t model = PTHREAD_MUTEX_INITIALIZER;
  * Twice: as our processors see it through their caches, and as it is, which is what the unit, the SMMU, TrustZone and an
  * uncached mapping of ours have. Nothing gets from the one to the other but by a flush or an invalidate.
  */
+#ifndef ARENA
 #define ARENA           (96u << 20)
+#endif
 #define ARENA_PHYS      0x100000000ull
 static uint8_t *arena, *beneath;
 static size_t arena_used;
-static struct { vm_offset_t at; size_t size; bool given, flushed; } blocks[64];
+static struct { vm_offset_t at; size_t size; bool given, flushed; } blocks[256];
 static unsigned block_count;
 static unsigned maps, unmaps;
 static uint8_t *image_bytes, *db_bytes;         /* the unit's reserved memory, and RPMh's database */
@@ -115,6 +119,9 @@ static bool image_mapped;
 #define IMAGE_BYTES     0x00500000u
 
 static bool firmware_can_write(void);
+#ifdef VENUS_FOR_PROGRAMS
+static bool unit_has(vm_offset_t address, vm_size_t size);
+#endif
 
 static int
 test_contig(void *map __unused, vm_offset_t *address, vm_size_t size, vm_offset_t mask __unused, int max __unused, int pnum __unused,
@@ -122,7 +129,7 @@ test_contig(void *map __unused, vm_offset_t *address, vm_size_t size, vm_offset_
 {
 	CHECK(!in_quiesce, "no memory is asked for on a panic's way");
 	size = round_page(size);
-	if (as.no_memory || arena_used + size > ARENA || block_count == 64) {
+	if (as.no_memory || arena_used + size > ARENA || block_count == 256) {
 		return KERN_FAILURE;
 	}
 	*address = (vm_offset_t)arena + arena_used;
@@ -145,7 +152,11 @@ void
 kmem_free(void *map __unused, vm_offset_t address, vm_size_t size)
 {
 	CHECK(!in_quiesce, "no memory is given back on a panic's way");
+#ifdef VENUS_FOR_PROGRAMS
+	CHECK(!firmware_can_write() || !unit_has(address, size), "memory given back while the unit could still write to it");
+#else
 	CHECK(!firmware_can_write(), "memory given back while the unit could still write to it");
+#endif
 	for (unsigned i = 0; i < block_count; i++) {
 		if (blocks[i].at == address) {
 			CHECK(blocks[i].given && blocks[i].size == round_page(size), "given back once, and whole");
@@ -183,6 +194,12 @@ test_flush(uintptr_t start, uintptr_t end)
 	for (unsigned i = 0; i < block_count; i++) {
 		blocks[i].flushed = blocks[i].flushed || (start <= blocks[i].at && end >= blocks[i].at + blocks[i].size);
 	}
+}
+
+static void
+test_clean(uintptr_t start, uintptr_t end)
+{
+	test_flush(start, end);
 }
 
 static void
@@ -370,6 +387,8 @@ static unsigned cc_writes, unit_touches;
 static bool was_reset, rested, used_unit, preset;       /* since the unit's domain came on */
 static unsigned resets;
 static bool tbu_vote_of_another;                /* ... which keeps the domain on */
+static uint32_t unit_words[0x40000];            /* the unit's registers */
+static bool bell_on;
 #define OFF             (1u << 31)
 
 enum { FW_NONE, FW_HEADER, FW_PLACED, FW_WAITS, FW_RUNS };
@@ -515,6 +534,10 @@ cc_write(uint32_t at, uint32_t value)
 			CHECK(!cc_branch(at == 0xbf8 ? 0xc34 : 0xd34), "the domain %#x collapsed under its clock", at);
 			CHECK(at != 0xbf8 || !used_unit || rested, "the unit's domain collapsed before its bus has come to rest");
 			CHECK(fw_state < FW_WAITS, "the domain taken from a firmware that runs");
+			if (at == 0xbf8) {
+				memset(unit_words, 0, sizeof(unit_words));      /* (and with it what its registers held) */
+				bell_on = false;
+			}
 		}
 		break;
 	case 0xc34:
@@ -771,10 +794,9 @@ test_scm(uint64_t function, uint64_t arguments, uint64_t a, uint64_t b, uint64_t
 
 /* ---- the firmware ------------------------------------------------------------------------------------------------ */
 
-static uint32_t unit_words[0x40000];
 static uint32_t region_at;
 static unsigned bells, answered;
-static bool bell_on, a_message;
+static bool a_message;
 
 static uint32_t
 fw_word(uint32_t address)
@@ -817,7 +839,7 @@ fw_says(unsigned q, const uint32_t *packet, uint32_t words)
 }
 
 static const uint32_t its_properties[] = {
-	0x1009, 0x7012, 0x3002, 0x1010, 16, 0x100e, 0x2002, 1, 0x1007, 4, 1, 128, 8192, 1, 2, 128, 8192, 1, 3, 64, 138240, 1, 4, 64, 7833600, 1,
+	0x1009, 0x7012, 0x3002, 0x1010, 16, 0x100e, 0x2002, 1, 0x1007, 4, 1, 128, 8192, 1, 2, 128, 8192, 1, 3, 64, 138240, 1, 4, 64, 7833600, 1, 0x1016, 1,
 };
 
 /* ---- its encoder: a session goes through these, and no command is taken out of turn ---- */
@@ -1027,6 +1049,10 @@ session_told(const uint32_t *p, uint32_t words)
 	}
 }
 
+#ifdef VENUS_FOR_PROGRAMS
+static void programs_told(const uint32_t *p, uint32_t words);
+#endif
+
 static void
 fw_answers(const uint32_t *p, uint32_t words)
 {
@@ -1096,7 +1122,11 @@ fw_answers(const uint32_t *p, uint32_t words)
 		    "the debug level, or the codec's power");
 		break;
 	default:
+#ifdef VENUS_FOR_PROGRAMS
+		programs_told(p, words);
+#else
 		session_told(p, words);
+#endif
 	}
 }
 
@@ -1454,7 +1484,7 @@ step3(void)
 	run("venus=1 venus_step=3 venus_pause=0");
 	CHECK(!strcmp(scm_calls, "?hpsvx"), "the calls: %s", scm_calls);
 	CHECK(logged("the firmware begins after") && logged("status 0x40000001"), "it begins");
-	CHECK(logged("7 properties in 26 words; it is \"14:VIDEO.VPU.1.0-00099-PROD-1 :PROD\""), "it answers");
+	CHECK(logged("7 properties in 28 words; it is \"14:VIDEO.VPU.1.0-00099-PROD-1 :PROD\""), "it answers");
 	CHECK(logged("venus: its debug 0x8: hello from it"), "its text");
 	CHECK(logged("venus: step=3 ok") && logged("3 of 3 done") && answered == 3, "done: %u commands", answered);
 	CHECK(smmu_forgets >= 2, "the SMMU told to forget, before and after");
@@ -1465,7 +1495,7 @@ static void
 step4(void)
 {
 	run("venus=1 venus_step=4 venus_pause=0");
-	CHECK(logged("decodes 0x7012 and encodes 0x3002, 16 sessions, by 4 properties"), "what it can do");
+	CHECK(logged("decodes 0x7012 and encodes 0x3002, 16 sessions, by 5 properties"), "what it can do");
 	CHECK(logged("HEVC encoder: at most 8192 wide, 8192 high, 138240 macroblocks a picture, 7833600 a second"), "its most");
 	CHECK(logged("venus: step=4 ok") && logged("4 of 4 done"), "done");
 	as_found();
@@ -1799,6 +1829,12 @@ panicked(void)
 	CHECK(!strcmp(scm_calls, "?hpsvx") && logged("cut off: put back"), "%s", scm_calls);
 	as_found();
 }
+
+/* (the steps know no surface: workbench/venus_service_test.c has them) */
+#ifndef VENUS_FOR_PROGRAMS
+void *hakios_video_hold(uint32_t sid, struct hakios_video_shape *to) { CHECK(false, "a surface %u asked for: %p", sid, (void *)to); return NULL; }
+void hakios_video_drop(void *held) { CHECK(false, "a surface let go: %p", held); }
+#endif
 
 int
 main(int argc, char **argv)

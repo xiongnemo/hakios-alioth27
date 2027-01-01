@@ -598,9 +598,13 @@ THE VIDEO UNIT
 F:	drivers/board/venus.c
 F:	drivers/board/venus_hfi.h
 F:	drivers/board/venus_encode.h
+F:	drivers/board/venus_service.h
+F:	drivers/iokit/BoardVideo.cpp
+F:	include/board/video.h
 F:	tools/venus-stream.py
 T:	workbench/venus_hfi_test.c
 T:	workbench/venus_driver_test.c
+T:	workbench/venus_service_test.c
 T:	workbench/tools_test.py
 K:	venus; venus=, venus_step=
 
