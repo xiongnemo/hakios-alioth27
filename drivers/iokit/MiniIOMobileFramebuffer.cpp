@@ -44,6 +44,12 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 #include "MiniIOMobileFramebuffer.h"
 #include "MiniIOUbwc.h"
+#include "MiniIOHealth.h"
+#include <sys/board/cpu_mhz.h>
+extern "C" bool hakios_alioth_dark(void);
+extern "C" void hakios_health_cpu(struct hakios_cpu_mhz_v1 *);
+extern "C" uint32_t hakios_health_gpu(void);
+extern "C" uint32_t hakios_health_ddr(void);
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -332,6 +338,8 @@ static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
 /* Boot-arg fb_vsync_lock=1 gives backboardd confirmed Presentation_time samples on verified
  * alioth 120 Hz and times subscribed refresh callbacks from the panel. Nominal Hz is unchanged. */
 static TUNABLE(uint32_t, gVsyncLock, "fb_vsync_lock", 0);
+/* Boot-arg fb_health=1 (K40, off by default) counts DPU underruns, clearing only TOP0 bit 26, and compares existing one-frame MISR signatures between flips. */
+static TUNABLE(uint32_t, gFbHealth, "fb_health", 0);
 static uint32_t gTimeInfo;
 /* Boot-arg fb_color_trace=1 on alioth logs backboardd colour request shapes and changes without programming the display. */
 static TUNABLE(uint32_t, gFBColorTrace, "fb_color_trace", 0);
@@ -695,6 +703,14 @@ public:
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys;
 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	struct fb_flush fFlush;
+	struct fb_health fHealth;
+	volatile uint32_t *fHealthTop, *fHealthIntf, *fHealthLm;
+	thread_call_t fHealthCall;
+	uint64_t fHealthNext;
+	bool fHealthStop;
+	void healthStart(void);
+	void healthTick(void);
+	static void healthFired(thread_call_param_t self, thread_call_param_t unused);
 	bool            fAliothLatched;
 	uint32_t        fAliothExpected, fAliothLatches, fAliothDirect;
 	uint32_t        fAliothLastFrame;
@@ -1253,6 +1269,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gHwc && fFlush.alioth && !gUbwc) hwcStart();
 	setName("disp0");
 	startReporting();
+	healthStart();
 	registerService();
 	return true;
 }
@@ -1623,6 +1640,102 @@ aliothDisplayClock(void)
 {
 	uint32_t frame, line;
 	return hakios_display_scan(&frame, &line);
+}
+
+/* Independent of CA's subscription. Watch the command panel's transfer
+ * counter, not the number of swaps the compositor submitted. fFlipLock
+ * protects the front reference and the accepted swap as one snapshot. */
+void
+IOMobileFramebuffer::healthStart(void)
+{
+	if (gFbHealth != 1 || !fFlush.alioth || !fFlipCount || !fFlipLock || !aliothDisplayClock()) return;
+	/* fb_flush_for_board verified the SM8250 addresses. INTF1 is the
+	 * upper half of this 4K region, NOT the DPU7 interrupt block. */
+	fHealthTop = (volatile uint32_t *)mapPhysical(FB_HWC_TOP, 0x1000, kIOMapInhibitCache);
+	fHealthLm = (volatile uint32_t *)mapPhysical(FB_HWC_LM, 0x1000, kIOMapInhibitCache);
+	volatile uint32_t *page = (volatile uint32_t *)mapPhysical(fIntfPhys & ~0xfffu, 0x1000, kIOMapInhibitCache);
+	if (!page || !fHealthLm || !fHealthTop) {
+		IOLog("fb-health: unavailable mapping\n");
+		return;
+	}
+	fHealthIntf = page + (fIntfPhys & 0xfff) / 4;
+	fHealthCall = thread_call_allocate_with_options(&IOMobileFramebuffer::healthFired, this,
+	    THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+	if (!fHealthCall) {
+		IOLog("fb-health: unavailable timer\n");
+		return;
+	}
+	/* Permanent board service, like gFlipping. Stop rearming on shutdown. */
+	fHealthNext = micros(mach_absolute_time()) + 5000000;
+	IOLog("fb-health: armed hz=%u TOP0.26 W1C only, MISR passive\n", refreshHz());
+	thread_call_enter_delayed(fHealthCall, mach_absolute_time() + usToAbs(8000));
+}
+
+void
+IOMobileFramebuffer::healthFired(thread_call_param_t self, thread_call_param_t unused __unused)
+{
+	((IOMobileFramebuffer *)self)->healthTick();
+}
+
+void
+IOMobileFramebuffer::healthTick(void)
+{
+	if (__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE)) return;
+	struct fb_health &h = fHealth;
+	uint32_t frame = 0, line = 0, pending = 0;
+	unsigned events = 0;
+	unsigned delay = 1000;
+	bool compressed = false;
+	const uint64_t now = micros(mach_absolute_time());
+	struct fb_health_key k = {};
+	if (hakios_alioth_dark()) {
+		h.active = false;
+		delay = 100000;
+	} else if (IOLockTryLock(fFlipLock)) {
+		if (!fFlipQuiescing && fFlipCount && !__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE) &&
+		    hakios_display_scan(&frame, &line)) {
+			if (!h.active || h.frame != frame) {
+				MiniIOSurface *front = fFrontSurface;
+				k.latch = fAliothLatches;
+				k.swap = fPanelSwap;
+				bool quiet = front && !fFrontUpper && fPending == FLIP_NONE && !fPendingSurface &&
+				    !fPendingUpper && !(fCtlRegs[CTL_FLUSH / 4] & fFlush.pipe);
+				if (front) {
+					k.sid = front->sid;
+					k.writer = __atomic_load_n(&front->drawn, __ATOMIC_ACQUIRE);
+					k.seed = __atomic_load_n(&front->shared()->seed, __ATOMIC_ACQUIRE);
+					if (!k.writer || __atomic_load_n(&front->writers, __ATOMIC_ACQUIRE)) quiet = false;
+					compressed = front->ubwcOwner != 0;
+				}
+				pending = (fPending != FLIP_NONE || fPendingSurface) ? fPendingSwap : 0;
+				events = fb_health_sample(&h, fHealthTop, fHealthIntf, fHealthLm, frame, k, quiet);
+				/* Check a little early, then only the transfer counter
+				 * until it advances. Never sample TOP0 twice per frame. */
+				delay = refreshHz() >= 100 ? 7000 : 14000;
+			}
+		} else {
+			h.active = false;
+			delay = 100000;
+		}
+		IOLockUnlock(fFlipLock);
+	}
+	if (__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE)) return;
+	if (((events & FB_HEALTH_UNDER) && h.under <= 4) || ((events & FB_HEALTH_CHANGE) && h.changed <= 4)) {
+		struct hakios_cpu_mhz_v1 cpu = {};
+		hakios_health_cpu(&cpu);
+		IOLog("fb-health: first t_us=%llu events=%u under=%u change=%u frame=%u line=%u latch=%u swap=%u pending=%u sid=%u fence=%u ubwc=%u src=%u ddr=%u gpu_mhz=%u cpu_asked=%u/%u/%u limit=%u/%u/%u\n",
+		    now, events, h.under, h.changed, frame, line, k.latch, k.swap, pending, k.sid, k.writer, (unsigned)compressed,
+		    h.source, hakios_health_ddr(), hakios_health_gpu(), cpu.asked[0], cpu.asked[1], cpu.asked[2],
+		    cpu.limit[0], cpu.limit[1], cpu.limit[2]);
+	}
+	if (now >= fHealthNext) {
+		fHealthNext = now + 5000000;
+		IOLog("fb-health: samples=%u missed=%u prior=%u under=%u irq_en=%u intf=%u lm=%u unavailable=%u compared=%u change=%u race=%u invalid=%u ctrl=%#x/%#x\n",
+		    h.polls, h.missed, h.previous, h.under, h.irq_enabled, h.intf_frames, h.lm_frames, h.unavailable,
+		    h.compared, h.changed, h.raced, h.invalid, h.intf_mode, h.lm_mode);
+	}
+	if (!__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE))
+		thread_call_enter_delayed(fHealthCall, mach_absolute_time() + usToAbs(delay));
 }
 
 void
@@ -2200,6 +2313,8 @@ MiniDisplayShot(int pid, uint32_t *writer)
 void
 IOMobileFramebuffer::flipQuiesce(void)
 {
+	/* May be called on panic. No wait for a timer or a stopped CPU. */
+	__atomic_store_n(&fHealthStop, true, __ATOMIC_RELEASE);
 	MiniIOSurface * surface;
 	unsigned shown;
 	const bool audit = fHwc.audited;
