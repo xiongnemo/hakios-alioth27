@@ -1,5 +1,5 @@
 /* Bounded photo timings. The service keys events by sample time and
- * CameraUI by its request. Neither value is retained as an object, sent to
+ * CameraUI by request and capture result. No key is retained as an object, sent to
  * the other process or logged. Each process has its own ordinal numbers. */
 #ifndef HAKIOS_CAMERA_PHOTO_H
 #define HAKIOS_CAMERA_PHOTO_H
@@ -46,6 +46,7 @@ photo_trace_enabled(void)
 enum photo_event { PHOTO_BEGIN, PHOTO_GNR, PHOTO_ENCODE, PHOTO_ENCODED, PHOTO_CAPTURED, PHOTO_LOCAL, PHOTO_CANCEL };
 struct photo_time {
 	uint64_t key, start, middle;
+	uintptr_t capture;
 	unsigned number;
 	bool gnr;
 };
@@ -53,7 +54,7 @@ struct photo_time {
 static uint64_t photo_until;
 
 static struct photo_time
-photo_mark(enum photo_event event, uint64_t key, uint64_t now)
+photo_record(enum photo_event event, uint64_t key, uint64_t now, uintptr_t capture)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	static struct photo_time shots[8];
@@ -63,24 +64,31 @@ photo_mark(enum photo_event event, uint64_t key, uint64_t now)
 	pthread_mutex_lock(&lock);
 	unsigned i = 0;
 	while (i < count && shots[i].key != key) i++;
-	if (event == PHOTO_BEGIN && i == count && count < sizeof(shots) / sizeof(*shots)) {
-		shots[i] = (struct photo_time){ .key = key, .start = now, .number = ++count };
+	/* The controller can receive a capture without the optional early notification. */
+	if (i == count && count < sizeof(shots) / sizeof(*shots) &&
+	    (event == PHOTO_BEGIN || event == PHOTO_CAPTURED || event == PHOTO_CANCEL)) {
+		shots[i] = (struct photo_time){ .key = event == PHOTO_CANCEL ? 0 : key, .number = ++count,
+		    .start = event == PHOTO_BEGIN ? now : 0, .middle = event == PHOTO_CAPTURED ? now : 0,
+		    .capture = capture };
 		result = shots[i];
 	} else if (i < count) {
 		struct photo_time *s = &shots[i];
 		if (now >= s->start && now >= s->middle) {
 			if (event == PHOTO_CANCEL || event == PHOTO_BEGIN) {
 				/* A failed capture or a reused request address cannot yield a reliable save time. */
-				s->key = 0;
+				if (event == PHOTO_CANCEL) result = *s;
+				s->key = s->capture = 0;
 			} else if (event == PHOTO_GNR && !s->gnr && !s->middle) {
 				s->gnr = true;
 				result = *s;
 			} else if ((event == PHOTO_ENCODE || event == PHOTO_CAPTURED) && !s->middle) {
 				s->middle = now;
+				s->capture = capture;
 				result = *s;
-			} else if ((event == PHOTO_ENCODED && s->middle) || event == PHOTO_LOCAL) {
+			} else if ((event == PHOTO_ENCODED && s->middle) ||
+			    (event == PHOTO_LOCAL && capture && capture == s->capture)) {
 				result = *s;
-				s->key = 0;
+				s->key = s->capture = 0;
 			}
 		}
 	}
@@ -92,6 +100,12 @@ photo_mark(enum photo_event event, uint64_t key, uint64_t now)
 	}
 	pthread_mutex_unlock(&lock);
 	return result;
+}
+
+static inline struct photo_time
+photo_mark(enum photo_event event, uint64_t key, uint64_t now)
+{
+	return photo_record(event, key, now, 0);
 }
 
 static inline double

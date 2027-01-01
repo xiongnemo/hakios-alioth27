@@ -28,18 +28,62 @@ typedef struct owner { const char *name; unsigned count; struct method methods[3
 static void render(id a, SEL b, void *c, id d) { (void)a; (void)b; (void)c; (void)d; renders++; }
 static void gnr_render(id a, SEL b, void *c, id d) { (void)a; (void)b; (void)c; (void)d; passes++; }
 static void begin(id a, SEL b, id c) { (void)a; (void)b; (void)c; begins++; }
-static void result(id a, SEL b, id c, id d, id e) { (void)a; (void)b; (void)c; (void)d; (void)e; results++; }
+typedef void (*completion)(id, SEL, id, id);
+static id last_request, last_result;
+static void result(id a, SEL b, id c, id d)
+{
+	(void)a;
+	(void)b;
+	last_request = c;
+	last_result = d;
+	results++;
+}
 static struct owner encoder = { "BWPhotoEncoderNode", 1, {
 	{ "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)render }
-} }, view = { "CAMViewfinderViewController", 3, {
-	{ "stillImageRequestDidBeginCaptureBeforeResolvingSettings:", "v24@0:8@16", (IMP)begin },
-	{ "stillImageRequestDidCompleteStillImageCapture:withResponse:error:", "v40@0:8@16@24@32", (IMP)result },
-	{ "stillImageRequestDidCompleteStillImageLocalPersistence:withResponse:error:", "v40@0:8@16@24@32", (IMP)result }
+} }, controller = { "CUCaptureController", 1, {
+	{ "stillImageRequestDidBeginCaptureBeforeResolvingSettings:", "v24@0:8@16", (IMP)begin }
+} }, persistence = { "CAMPersistenceController", 2, {
+	{ "stillImageRequest:didCompleteStillImageCaptureWithResult:", "v32@0:8@16@24", (IMP)result },
+	{ "_notifyDelegateOfCompletedStillImageLocalPersistenceForRequest:withResult:", "v32@0:8@16@24", (IMP)result }
+} }, capture = { "CAMStillImageCaptureResult", 1, {
+	{ "error", "@16@0:8", NULL }
+} }, local = { "CAMStillImageLocalPersistenceResult", 2, {
+	{ "error", "@16@0:8", NULL }, { "captureResult", "@16@0:8", NULL }
 } };
 static bool inherited;
-static Class objc_getClass(const char *s) { return !strcmp(s, encoder.name) ? &encoder : !strcmp(s, view.name) ? &view : NULL; }
+static Class objc_getClass(const char *s)
+{
+	Class classes[] = { &encoder, &controller, &persistence, &capture, &local };
+	for (unsigned i = 0; i < sizeof(classes) / sizeof(*classes); i++)
+		if (!strcmp(s, classes[i]->name)) return classes[i];
+	return NULL;
+}
+struct reply { Class cls; id capture, error; };
+static struct reply good = { &capture, NULL, NULL }, failed = { &capture, NULL, &failed },
+    second = { &capture, NULL, NULL }, saved = { &local, &good, NULL },
+    rejected = { &local, &second, &failed }, wrong = { &local, &failed, NULL };
+static Class reply_class(id object)
+{
+	if (object == &good || object == &failed || object == &second || object == &saved ||
+	    object == &rejected || object == &wrong) return ((struct reply *)object)->cls;
+	return object;
+}
+static inline id objc_msgSend(id object, SEL selector)
+{
+	struct reply *r = object;
+	if (!strcmp(selector, "error")) return r->error;
+	CHECK(!strcmp(selector, "captureResult") && r->cls == &local);
+	return r->capture;
+}
+static void deliver(unsigned i, id request, id reply)
+{
+	Method m = persistence.methods + i;
+	unsigned before = results;
+	((completion)m->fn)(&persistence, m->sel, request, reply);
+	CHECK(results == before + 1 && last_request == request && last_result == reply);
+}
 static Class class_getSuperclass(Class c) { return inherited ? c : NULL; }
-static Class object_getClass(id object) { return object; }
+static Class object_getClass(id object) { return reply_class(object); }
 static id graph_object(id object, const char *getter) { CHECK(!strcmp(getter, "node")); node_reads++; return object; }
 static SEL sel_registerName(const char *name) { return name; }
 static Method class_getInstanceMethod(Class c, SEL s)
@@ -78,20 +122,36 @@ int main(void)
 	inherited = true;
 	photo_encoder_install();
 	photo_app_install();
-	CHECK(!photo_encoder && view.methods[0].fn == (IMP)begin);
+	CHECK(!photo_encoder && controller.methods[0].fn == (IMP)begin);
 	inherited = false;
 	encoder.methods[0].abi = "v@:@";
 	photo_encoder_install();
 	CHECK(!photo_encoder && encoder.methods[0].fn == (IMP)render);
 	encoder.methods[0].abi = "v@:^{}@";
-	view.methods[2].abi = "v24@0:8@16";
+	persistence.methods[1].abi = "v40@0:8@16@24@32";
 	photo_app_install();
-	CHECK(view.methods[0].fn == (IMP)begin && view.methods[1].fn == (IMP)result);
-	view.methods[2].abi = "v40@0:8@16@24@32";
+	CHECK(controller.methods[0].fn == (IMP)begin && persistence.methods[0].fn == (IMP)result);
+	persistence.methods[1].abi = "v32@0:8@16@24";
+	local.methods[0].abi = "B16@0:8";
+	photo_app_install();
+	CHECK(controller.methods[0].fn == (IMP)begin && persistence.methods[0].fn == (IMP)result);
+	local.methods[0].abi = "@16@0:8";
+	local.methods[1].abi = "q16@0:8";
+	photo_app_install();
+	CHECK(controller.methods[0].fn == (IMP)begin && persistence.methods[1].fn == (IMP)result);
+	local.methods[1].abi = "@16@0:8";
+	/* A missing early notification must not disable both persistence callbacks. */
+	controller.count = 0;
+	photo_app_install();
+	CHECK(persistence.methods[0].fn != (IMP)result && persistence.methods[1].fn != (IMP)result &&
+	    strstr(line, "armed begin=0"));
+	persistence.methods[0].fn = persistence.methods[1].fn = (IMP)result;
+	controller.count = 1;
 	photo_encoder_install();
 	photo_app_install();
 	CHECK(photo_encoder == &encoder && encoder.methods[0].fn == (IMP)photo_render);
-	CHECK(view.methods[0].fn == (IMP)photo_begin && view.methods[2].fn == (IMP)photo_local);
+	CHECK(controller.methods[0].fn != (IMP)begin && persistence.methods[0].fn != (IMP)result &&
+	    persistence.methods[1].fn != (IMP)result && strstr(line, "armed begin=1"));
 	lines = 0;
 
 	CMTime a = { 1, 2, 0 }, rescaled = { 500, 1000, 0 }, b = { 2, 3, 0 }, other = { 1, 3, 0 };
@@ -113,7 +173,7 @@ int main(void)
 	photo_render(NULL, NULL, &a, NULL);
 	AT(720);
 	photo_render(NULL, NULL, &a, NULL);
-	photo_emit(&view, &a);
+	photo_emit(&controller, &a);
 	photo_emit(&encoder, &b);
 	CHECK(lines == 2 && renders == 2);
 	hakios_photo_given(b, now_ns - 1000);
@@ -131,34 +191,49 @@ int main(void)
 	/* The host includes both headers in one process, so the app starts at ordinal 3 here. */
 	int req, other_req;
 	AT(1000);
-	photo_begin(NULL, NULL, &req);
+	((void (*)(id, SEL, id))controller.methods[0].fn)(&controller, controller.methods[0].sel, &req);
+	deliver(1, &req, &saved);
+	CHECK(lines == 5);
 	AT(1200);
-	photo_captured(NULL, NULL, &req, &req, NULL);
-	photo_local(NULL, NULL, &other_req, &req, NULL);
+	deliver(0, &req, &good);
+	CHECK(lines == 6 && strstr(line, "app=3 stage=capture ok=1"));
+	/* Capture and local persistence need no viewfinder or early begin.
+	 * Interleaved shutters must match both request and capture result. */
+	AT(1210);
+	deliver(0, &other_req, &second);
+	CHECK(lines == 7 && strstr(line, "app=4 stage=capture ok=1"));
+	deliver(1, &other_req, &saved);
+	deliver(1, &req, &rejected);
+	deliver(1, &req, NULL);
+	deliver(1, &req, &good);
+	CHECK(lines == 7);
+	AT(1240);
+	deliver(1, &other_req, &rejected);
+	CHECK(lines == 8 && !strcmp(line, "hakios: photo app=4 stage=saved ms=30.0 from=capture local=1 ok=0\n"));
 	AT(1250);
-	photo_local(NULL, NULL, &req, &req, NULL);
-	photo_local(NULL, NULL, &req, &req, NULL);
-	CHECK(lines == 6 && begins == 1 && results == 4 &&
+	deliver(1, &req, &saved);
+	deliver(1, &req, &saved);
+	CHECK(lines == 9 && begins == 1 &&
 	    !strcmp(line, "hakios: photo app=3 stage=saved ms=50.0 from=capture total_ms=250.0 local=1 ok=1\n"));
-	photo_begin(NULL, NULL, &req);
-	AT(1300);
-	photo_local(NULL, NULL, &req, NULL, &other_req);
-	CHECK(lines == 7 && strstr(line, "ms=50.0 from=begin total_ms=50.0 local=1 ok=0"));
-	photo_begin(NULL, NULL, &req);
-	photo_captured(NULL, NULL, &req, NULL, &other_req);
-	photo_local(NULL, NULL, &req, &req, NULL);
-	CHECK(lines == 7 && begins == 3 && results == 7);
+	deliver(0, &req, &failed);
+	deliver(1, &req, &wrong);
+	CHECK(lines == 10 && strstr(line, "stage=capture ok=0"));
+	deliver(0, &req, NULL);
+	deliver(1, &req, &saved);
+	CHECK(lines == 11 && strstr(line, "stage=capture ok=0"));
 	/* Stop extra node lookups after a missing encoder output. */
 	hakios_photo_given(other, now_ns - 1000);
 	photo_render(NULL, NULL, &other, NULL);
 	AT(32000);
 	photo_emit(&encoder, &other);
-	CHECK(lines == 8 && node_reads == reads);
+	CHECK(lines == 12 && node_reads == reads);
 	for (unsigned i = 0; i < 10; i++) {
-		photo_begin(NULL, NULL, &other_req);
-		photo_local(NULL, NULL, &other_req, &req, NULL);
+		AT(32100);
+		deliver(0, &other_req, &good);
+		AT(32140);
+		deliver(1, &other_req, &saved);
 	}
-	CHECK(lines == 10 && begins == 13 && results == 17);
+	CHECK(lines == 14 && !strcmp(line, "hakios: photo app=8 stage=saved ms=40.0 from=capture local=1 ok=1\n"));
 	printf("camera_photo: %u checks passed\n", checks);
 	return 0;
 }
