@@ -1176,8 +1176,9 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
                                    ": 2D (2), 2D multisample (4), a 2D array's layer (3), a cube's or cube array's face (5, 6) and a 3D texture's plane (7) are served");
         }
         // a slice of a 2D array, a cube (array) or a 3D texture (Texture::depth() counts them all: layers, faces, planes)
-        const uint32_t slices = (t.type() == TextureType::k2DArray || t.type() == TextureType::kCube || t.type() == TextureType::kCubeArray ||
-                                 t.type() == TextureType::k3D) ? t.depth() : 1;
+        // -- of the level drawn into: a volume has half as many planes at each
+        const uint32_t slices = t.type() == TextureType::k3D ? std::max(1u, t.depth() >> std::min(a.level, 31u))
+                                : (t.type() == TextureType::k2DArray || t.type() == TextureType::kCube || t.type() == TextureType::kCubeArray) ? t.depth() : 1;
         if (a.slice >= slices) {
             return refuse(why, at() + "slice " + n(a.slice) + " of a texture of " + n(slices));
         }
@@ -3496,6 +3497,18 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: ifmt = R2D_FLOAT32; break;
     case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: ifmt = R2D_INT32; break;
     default: {
+        // A scaled or filtered copy works on values, through the intermediate format Mesa's fd6_ifmt gives (fd6_blitter.cc:
+        // the unorm8 one "also covers the signed case", a float holds a 16-bit norm). Pixel for pixel the bits move, below.
+        if ((scaled || linear) && src.samples() == 1 && sf.fmt6 == df.fmt6) {
+            bool known = true;
+            switch (df.fmt6) {
+            case FMT6_8_SNORM: case FMT6_8_8_SNORM: case FMT6_8_8_8_8_SNORM: ifmt = R2D_UNORM8; break;
+            case FMT6_16_UNORM: case FMT6_16_SNORM: case FMT6_16_16_UNORM: case FMT6_16_16_SNORM: case FMT6_16_16_16_16_UNORM:
+            case FMT6_16_16_16_16_SNORM: ifmt = R2D_FLOAT32; break;
+            default: known = false; break;
+            }
+            if (known) break;
+        }
         const uint32_t bpp = df.bytesPerPixel;
         if (scaled || linear || src.samples() != 1 || sf.bytesPerPixel != bpp || df.blockW != 1 || sf.blockW != 1 ||
             (bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 && bpp != 16)) {
@@ -6230,7 +6243,7 @@ bool CommandBuffer::generateVolumeLevels(const Texture& t, const render::Options
         d.format = t.format();
         d.width = w;
         d.height = h;
-        d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        d.usage = kTextureUsageRead;   // (the 2D engine's rows: what it can scale is encodeBlit's to say)
         std::shared_ptr<Texture> made = Texture::overBuffer(buffer, offset, pitch, d, &why);
         if (made != nullptr) keepAlive(made);
         return made;
@@ -6247,16 +6260,16 @@ bool CommandBuffer::generateVolumeLevels(const Texture& t, const render::Options
         for (uint32_t z = 0; z < to; z++) {
             const render::BlitRect whole{0, 0, a.width, a.height}, half{0, 0, b.width, b.height};
             auto target = rows(t.buffer(), base + b.offset + uint64_t(z) * t.sliceBytes(l), b.pitch, b.width, b.height);
-            if (target == nullptr) return fail("a volume's level " + std::to_string(l) + ": " + why);
+            if (target == nullptr) return refuseWork("a volume's level " + std::to_string(l) + ": " + why);
             for (uint32_t k = 0; k < (from > 1 ? 2u : 1u); k++) {
                 auto plane = rows(t.buffer(), base + a.offset + uint64_t(std::min(2 * z + k, from - 1)) * t.sliceBytes(l - 1), a.pitch, a.width, a.height);
                 auto into = from > 1 ? rows(pair, k * b.pitch, 2 * b.pitch, b.width, b.height) : target;
-                if (plane == nullptr || into == nullptr) return fail("a volume's level " + std::to_string(l) + ": " + why);
+                if (plane == nullptr || into == nullptr) return refuseWork("a volume's level " + std::to_string(l) + ": " + why);
                 if (!blit(*plane, 0, whole, *into, 0, half, true, options)) return false;
             }
             if (from > 1) {
                 auto both = rows(pair, 0, b.pitch, b.width, 2 * b.height);
-                if (both == nullptr) return fail("a volume's level " + std::to_string(l) + ": " + why);
+                if (both == nullptr) return refuseWork("a volume's level " + std::to_string(l) + ": " + why);
                 if (!blit(*both, 0, render::BlitRect{0, 0, b.width, 2 * b.height}, *target, 0, half, true, options)) return false;
             }
         }

@@ -1482,7 +1482,8 @@ a6xx::TexConst Texture::storageDescriptor(uint32_t l) const {
                                info_->swap, info_->hasAlpha, info_->srgb);
     if (layers) {
         // the level's own planes: a volume has half as many of them at each level, a slice of that level apart; an array
-        // has all its layers, each the whole chain apart
+        // has all its layers, each the whole chain apart. (No kernel comes here yet: the front end and bindSlots take a
+        // run-time level of a 2D image alone.)
         const bool is3d = desc_.type == TextureType::k3D;
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(is3d ? A6XX_TEX_3D : A6XX_TEX_2D);
         d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sliceBytes(l))) | (is3d ? A6XX_TEX_CONST_3_MIN_LAYERSZ(uint32_t(sliceBytes(l))) : 0u);
@@ -1902,7 +1903,8 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         return adopt(new Texture(p.buffer_, d, info, first.pitch, start, p.pitchAlign_));
     }
     // every level from 0, the slices all there, the type the parent's: the same layout, its first LEVELS levels
-    if (type == p.type() && baseLevel == 0 && baseSlice == 0 && slices == parentSlices) {
+    if (type == p.type() && baseLevel == 0 && baseSlice == 0 && slices == parentSlices &&
+        !(type == TextureType::k3D && levels == 1 && p.levels() > 1)) {
         d.mipLevels = levels;
         // The last mip of a volume pads its block rows to four. A prefix
         // can therefore imply a different Z stride from the parent's.
@@ -1915,6 +1917,20 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         }
         std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_, p.pitchAlign_));
         t->layerPitch_ = p.layerPitch_ != 0 ? p.layerPitch_ : (layered ? p.sliceBytes() : 0);
+        return t;
+    }
+    // one level of a volume as a volume: that level's planes, a slice of that level apart -- how a kernel fills a chain of
+    // levels, each through a view of its own
+    if (type == TextureType::k3D && p.type() == TextureType::k3D && levels == 1 && baseSlice == 0 && slices == 1) {
+        const TextureLevel L = p.level(baseLevel);
+        d.width = L.width;
+        d.height = L.height;
+        d.depth = std::max(1u, p.depth() >> baseLevel);
+        d.mipLevels = 1;
+        uint32_t pitchAlign = 0;
+        while (pitchAlign < log2u(info->bytesPerPixel) && L.pitch % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
+        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, L.pitch, p.offset_ + L.offset, pitchAlign));
+        t->layerPitch_ = p.sliceBytes(baseLevel);
         return t;
     }
     // one level as a 2D texture: level L's rows, at its pitch, are a one-level 2D layout of their own (the TP reads a

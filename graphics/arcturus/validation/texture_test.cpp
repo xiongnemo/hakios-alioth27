@@ -855,12 +855,13 @@ TEST(a_compressed_volume_is_mip_major_with_a_minimum_slice_pitch) {
     CHECK(!Texture::make(r.gpu, d, &why));
     d.compressed = false;
     CHECK(Texture::view(t, d.format, d.type, 0, 2, 0, 1, &why) != nullptr);
-    d.height = 4;   // the parent's first mip is 4 KiB per plane, a one-level alias would use 8 KiB
+    d.height = 4;   // the parent's first mip is 4 KiB per plane, a one-level texture of its own would use 8 KiB
     t = Texture::make(r.gpu, d, &why);
     CHECK(t != nullptr);
     if (!t) return;
     CHECK_EQ(t->sliceBytes(), 4096u);
-    CHECK(Texture::view(t, d.format, d.type, 0, 1, 0, 1, &why) == nullptr);
+    auto first = Texture::view(t, d.format, d.type, 0, 1, 0, 1, &why);   // keeps the parent's
+    CHECK(first != nullptr && first->sliceBytes() == 4096u && first->levels() == 1);
     d.format = PixelFormat::kASTC_4x4_HDR;
     CHECK(!Texture::make(r.gpu, d, &why));
     d.format = PixelFormat::kETC2_RGB8;
@@ -1009,7 +1010,25 @@ TEST(a_plain_volume_has_levels) {
     CHECK_EQ((c.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK) >> A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT, 8u);
     CHECK_EQ((c.dword[3] & A6XX_TEX_CONST_3_MIN_LAYERSZ__MASK) >> A6XX_TEX_CONST_3_MIN_LAYERSZ__SHIFT, 1u);
     CHECK_EQ((c.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 8u);
-    // a kernel's store into level 1: that level's memory, size and planes (level 0's until 2027-01-01)
+    // one level as a volume of its own, which is how a kernel fills it: every level, and the planes where level() says
+    for (uint32_t l = 0; l < 3; l++) {
+        auto v = Texture::view(t, d.format, TextureType::k3D, l, 1, 0, 1, &why);
+        CHECK(v != nullptr);
+        if (!v) continue;
+        CHECK_EQ(v->gpuAddress(), t->gpuAddress() + t->level(l).offset);
+        CHECK_EQ(v->width(), 128u >> l);
+        CHECK_EQ(v->height(), 64u >> l);
+        CHECK_EQ(v->depth(), 8u >> l);
+        CHECK_EQ(v->levels(), 1u);
+        CHECK_EQ(v->bytesPerRow(), t->level(l).pitch);
+        CHECK_EQ(v->sliceBytes(), t->sliceBytes(l));
+        const TexConst s = v->storageDescriptor();
+        CHECK_EQ((s.dword[1] & A6XX_TEX_CONST_1_WIDTH__MASK) >> A6XX_TEX_CONST_1_WIDTH__SHIFT, 128u >> l);
+        CHECK_EQ((s.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK) >> A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT, uint32_t(t->sliceBytes(l) >> 12));
+        CHECK_EQ((s.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 8u >> l);
+    }
+    CHECK(Texture::view(t, d.format, TextureType::k3D, 3, 1, 0, 1, &why) == nullptr);
+    // the descriptor of a store into a run-time level, for when a kernel's image may name one of a volume
     const TexConst i = t->storageDescriptor(1);
     CHECK_EQ(i.dword[4] | uint64_t(i.dword[5] & 0x1ffff) << 32, t->gpuAddress() + 8 * 32768u);
     CHECK_EQ((i.dword[1] & A6XX_TEX_CONST_1_WIDTH__MASK) >> A6XX_TEX_CONST_1_WIDTH__SHIFT, 64u);

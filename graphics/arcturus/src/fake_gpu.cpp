@@ -1038,6 +1038,10 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         want = R2D_FLOAT16;
         break;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: want = R2D_FLOAT32; break;
+    // (the signed 8-bit norms and the 16-bit ones as Gallium's fd6_ifmt has them, fd6_blitter.cc)
+    case FMT6_8_SNORM: case FMT6_8_8_SNORM: case FMT6_8_8_8_8_SNORM: want = R2D_UNORM8; break;
+    case FMT6_16_UNORM: case FMT6_16_SNORM: case FMT6_16_16_UNORM: case FMT6_16_16_SNORM: case FMT6_16_16_16_16_UNORM:
+    case FMT6_16_16_16_16_SNORM: want = R2D_FLOAT32; break;
     case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: case FMT6_32_32_32_32_SINT: want = R2D_INT32; break;
     case FMT6_8_UINT: want = R2D_INT8; break;
     default: break;
@@ -1258,12 +1262,33 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
                 memcpy(out, texel(int64_t(std::floor(u + 0.5)), int64_t(std::floor(v + 0.5))), bpp);
                 continue;
             }
-            if (ifmt != R2D_UNORM8) {
-                fault("a filtered scale of a format other than 8-bit unorm: not modelled");
+            // (8-bit channels through the unorm8 intermediate, signed ones too; 16-bit norms through 32-bit floats)
+            const bool wide = fmt == FMT6_16_UNORM || fmt == FMT6_16_SNORM || fmt == FMT6_16_16_UNORM || fmt == FMT6_16_16_SNORM ||
+                              fmt == FMT6_16_16_16_16_UNORM || fmt == FMT6_16_16_16_16_SNORM;
+            const bool isSigned = fmt == FMT6_8_SNORM || fmt == FMT6_8_8_SNORM || fmt == FMT6_8_8_8_8_SNORM || fmt == FMT6_16_SNORM ||
+                                  fmt == FMT6_16_16_SNORM || fmt == FMT6_16_16_16_16_SNORM;
+            if (ifmt != (wide ? R2D_FLOAT32 : R2D_UNORM8)) {
+                fault("a filtered scale of a format other than an 8-bit or a 16-bit norm through its intermediate: not modelled");
                 return false;
             }
             const int64_t ix = int64_t(std::floor(u)), iy = int64_t(std::floor(v));
             const double fx = u - ix, fy = v - iy;
+            if (wide || isSigned) {
+                const uint32_t step = wide ? 2 : 1;
+                auto value = [&](const uint8_t* px, uint32_t c) -> double {
+                    if (!wide) return int8_t(px[c]);
+                    uint16_t w;
+                    memcpy(&w, px + 2 * c, 2);
+                    return isSigned ? double(int16_t(w)) : double(w);
+                };
+                for (uint32_t c = 0; c < bpp / step; c++) {
+                    const double t = value(texel(ix, iy), c) * (1 - fx) * (1 - fy) + value(texel(ix + 1, iy), c) * fx * (1 - fy) +
+                                     value(texel(ix, iy + 1), c) * (1 - fx) * fy + value(texel(ix + 1, iy + 1), c) * fx * fy;
+                    const int64_t n = std::llround(t);
+                    memcpy(out + step * c, &n, step);
+                }
+                continue;
+            }
             for (uint32_t c = 0; c < bpp; c++) {
                 const double t = texel(ix, iy)[c] * (1 - fx) * (1 - fy) + texel(ix + 1, iy)[c] * fx * (1 - fy) + texel(ix, iy + 1)[c] * (1 - fx) * fy +
                                  texel(ix + 1, iy + 1)[c] * fx * fy;

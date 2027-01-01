@@ -5567,7 +5567,8 @@ hm_print_callers(const char *what)
 		const NSUInteger levels = MAX([descriptor mipmapLevelCount], (NSUInteger)1);
 		NSUInteger offset, row, rows;
 
-		if ([descriptor textureType] == MTLTextureType3D && bw > 1) {
+		/* (one image a level is what the layout describes: an array's other slices or a volume's planes have no place) */
+		if ([descriptor textureType] != MTLTextureType1D && [descriptor textureType] != MTLTextureType2D) {
 			hm_print("refused: no-copy layout is only defined for 1D and 2D textures\n");
 			[texture release];
 			return nil;

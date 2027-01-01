@@ -7770,6 +7770,68 @@ TEST(generate_mipmaps_of_a_volume_averages_its_planes) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// The same of a signed and of a 16-bit format, of a plane past the level's, and of a format the 2D engine does not scale:
+// the last is left out, and the rest of the command buffer is done.
+TEST(volume_levels_of_norm_formats_and_the_planes_of_a_level) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.type = TextureType::k3D;
+    d.width = d.height = 8;
+    d.depth = 2;
+    d.mipLevels = 2;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    d.format = PixelFormat::kR8Snorm;
+    auto s8 = Texture::make(*r.gpu, d, &why);
+    d.format = PixelFormat::kR16Unorm;
+    auto u16 = Texture::make(*r.gpu, d, &why);
+    CHECK(s8 != nullptr && u16 != nullptr);
+    if (!s8 || !u16) return;
+    for (uint32_t z = 0; z < 2; z++) {
+        const std::vector<int8_t> a(64, z ? int8_t(-100) : int8_t(20));
+        const std::vector<uint16_t> b(64, z ? 50000 : 10000);
+        CHECK(s8->replaceSlices(0, 0, 0, z, 8, 8, 1, a.data(), 8, 0, &why));
+        CHECK(u16->replaceSlices(0, 0, 0, z, 8, 8, 1, b.data(), 16, 0, &why));
+    }
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->generateMipmaps(*s8));
+    CHECK(cb->generateMipmaps(*u16));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    std::vector<int8_t> a(16, 0);
+    std::vector<uint16_t> b(16, 0);
+    CHECK(s8->readSlices(1, 0, 0, 0, 4, 4, 1, a.data(), 4, 0, &why));
+    CHECK(u16->readSlices(1, 0, 0, 0, 4, 4, 1, b.data(), 8, 0, &why));
+    bool good = true;
+    for (int8_t v : a) good = good && v == -40;
+    for (uint16_t v : b) good = good && v == 30000;
+    CHECK(good);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+
+    d.format = PixelFormat::kRGB9E5Float;
+    auto shared = Texture::make(*r.gpu, d, &why);
+    if (!shared) {
+        d.usage = kTextureUsageRead;
+        shared = Texture::make(*r.gpu, d, &why);
+    }
+    CHECK(shared != nullptr);
+    if (!shared) return;
+    std::shared_ptr<Buffer> data = newBuffer(*r.gpu, 256, &why);
+    CHECK(data != nullptr);
+    if (!data) return;
+    memset(data->contents(), 0, 256);
+    auto other = r.queue->commandBuffer();
+    other->setSkipRefused(true);
+    CHECK(!other->generateMipmaps(*shared));
+    CHECK(other->fill(*data, 0, 256, 0x5a));
+    other->commit();
+    other->waitUntilCompleted();
+    CHECK(other->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(static_cast<uint8_t*>(data->contents())[255], 0x5a);
+}
+
 // RGB10A2Unorm, Resident Evil 4's main colour target: FMT 10_10_10_2_UNORM to the TP and 10_10_10_2_UNORM_DEST to the
 // RB (fd6_format_table.c's colour column) -- a draw into it names the second in RB_MRT_BUF_INFO, and a 2D copy reads
 // the first and writes the second, giving the words back as they were. The twin: RGBA8, whose two columns are one.
