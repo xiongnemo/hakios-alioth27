@@ -24,6 +24,20 @@ empty_snapshot(int services, unsigned valid, int64_t mode, int64_t revision, int
 	    (slots == 1 || slots == 2) && present == 0;
 }
 
+/* One look at the registry. 1: the snapshot is there and is the one we want.
+ * 0: nothing matches yet, look again. -1: an answer that waiting cannot make right.
+ * While no service matches, XNU answers success and gives no iterator at all
+ * (IOUserIterator::withIterator(NULL)): that is not an error. BoardBaseband
+ * sets the four properties before it registers the node, so a node without
+ * them is not ours. */
+static int
+look(int asked, int iterator, int valid, int services, int verified)
+{
+	if (!asked || (iterator && !valid)) return -1;
+	if (!iterator || !services) return 0;
+	return verified ? 1 : -1;
+}
+
 /* bindfs may report the covered path or the backing vnode of the RAM image. */
 static int
 cc_path(const char *path)
@@ -81,13 +95,19 @@ int main(void)
 	assert(!empty_snapshot(1, 15, 1, 1, 3, 0));
 	assert(!empty_snapshot(1, 15, 1, 1, 2, 1));
 	assert(!empty_snapshot(1, 15, 1, 1, 2, (int64_t)1 << 32));
+	assert(look(1, 0, 0, 0, 0) == 0); /* no service matches yet */
+	assert(look(1, 1, 1, 0, 0) == 0);
+	assert(look(1, 1, 1, 1, 1) == 1);
+	assert(look(1, 1, 1, 1, 0) == -1 && look(1, 1, 1, 2, 0) == -1);
+	assert(look(0, 0, 0, 0, 0) == -1 && look(0, 1, 1, 1, 1) == -1);
+	assert(look(1, 1, 0, 0, 0) == -1 && look(1, 1, 0, 1, 1) == -1);
 	assert(observe(&w, 0, 0) == WAITING && observe(&w, 0, 120) == MISSING);
 	assert(observe(&w, 21, 7) == FIRST);
 	assert(observe(&w, 21, 66) == WAITING);
 	assert(observe(&w, 0, 67) == LOST && observe(&w, 22, 67) == REPLACED);
 	assert(observe(&w, -1, 67) == AMBIGUOUS);
 	assert(observe(&w, 21, 67) == STABLE);
-	puts("cc_watch: 16 boot lines, 26 snapshots, 4 paths and 8 observations OK");
+	puts("cc_watch: 16 boot lines, 26 snapshots, 9 looks, 4 paths and 8 observations OK");
 }
 #else
 #include <mach/mach.h>
@@ -140,13 +160,14 @@ snapshot(void)
 {
 	io_iterator_t it = 0;
 	CFMutableDictionaryRef match = IOServiceMatching("AppleBaseband");
-	if (!match || IOServiceGetMatchingServices(0, match, &it) != KERN_SUCCESS || !it) return -1;
+	int asked = match && IOServiceGetMatchingServices(0, match, &it) == KERN_SUCCESS;
+	if (!asked || !it) return look(asked, 0, 0, 0, 0);
 	io_service_t service = IOIteratorNext(it);
 	io_service_t second = service ? IOIteratorNext(it) : 0;
 	int valid = IOIteratorIsValid(it);
 	IOObjectRelease(it);
 	if (second) IOObjectRelease(second);
-	if (!service) return valid ? 0 : -1;
+	if (!service) return look(1, 1, valid, 0, 0);
 	int64_t values[4] = {0};
 	unsigned fields = 0;
 	const CFStringRef keys[] = {CFSTR("x55-probe-mode"), CFSTR("x55-probe-revision-present"),
@@ -159,7 +180,9 @@ snapshot(void)
 		CFRelease(v);
 	}
 	IOObjectRelease(service);
-	return valid && empty_snapshot(second ? 2 : 1, fields, values[0], values[1], values[2], values[3]) ? 1 : -1;
+	int services = second ? 2 : 1;
+	return look(1, 1, valid, services,
+	    empty_snapshot(services, fields, values[0], values[1], values[2], values[3]));
 }
 
 int main(int argc, char **argv)
@@ -175,7 +198,7 @@ int main(int argc, char **argv)
 		for (unsigned tick = 0; tick < 200; tick++) {
 			int result = snapshot();
 			if (result > 0) {
-				puts("cc-watch: verified mode=1 revision=1 slots=valid present=0");
+				printf("cc-watch: verified mode=1 revision=1 slots=valid present=0, look %u\n", tick + 1);
 				return CC_INVENTORY_OK;
 			}
 			if (result < 0) {
