@@ -685,6 +685,7 @@ static uintptr_t raw_address;
 static uint64_t loan_token;
 static unsigned returned, bad_loan;
 static bool front_capable, reject_select, selected, wrong_header, wrong_lease, force_pipe;
+static unsigned absent;                 /* the modules the kernel has not, or refuses for the rest of its run: a bit each */
 static unsigned torch_tries, torch_zero, front_given;
 #define TORCH_FD 901
 
@@ -836,8 +837,8 @@ test_write(int fd, const void *buffer, size_t bytes)
 			returned++;
 		} else if (front_capable && c->command == HAKIOS_CAMERA_SENSOR) {
 			if (selected || c->a > 1 || c->b != ~0u || c->c || c->d || c->bytes) ++bad_loan;
-			if (reject_select) {
-				errno = EBUSY;
+			if (reject_select || (absent >> c->a & 1)) {
+				errno = reject_select ? EBUSY : ENXIO;
 				return -1;
 			}
 			selected = true;
@@ -1844,6 +1845,65 @@ end:
 	munmap(p, bytes);
 }
 
+static bool
+more_from(CMBaseObjectRef st, unsigned n)
+{
+	aim = __atomic_load_n(&front_given, __ATOMIC_ACQUIRE) + n;
+	return wait_for(delivered, 2000) && stream_of(st)->graph_running && !__atomic_load_n(&stream_of(st)->worker_done, __ATOMIC_ACQUIRE);
+}
+
+/* A port that is only reserved, whoever asks and whether or not it is given back, takes nothing from the one that runs: the change is at its
+ * start. And one the kernel refuses for good is told so before the running one is stopped for it. */
+static void
+scenario_reserved(void)
+{
+	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
+	void *p = mmap(NULL, bytes, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+
+	CHECK(p != MAP_FAILED, "one RAW ring");
+	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1 cam_gpu=0";
+	front_capable = true;
+	device_make();
+	CMBaseObjectRef front = all_streams[1];
+	CFArrayRef one[2] = { CFArrayCreate(NULL, (const void *[]){ stream_back }, 1, &kCFTypeArrayCallBacks),
+		CFArrayCreate(NULL, (const void *[]){ front }, 1, &kCFTypeArrayCallBacks) };
+
+	preview_configure(front);
+	preview_configure(stream_back);
+	/* the service reserves every port in turn when it is made: one session, the first one's */
+	kernel.opens = kernel.closes = 0;
+	CHECK(!device_request_streams(device_made, one[0], NULL) && !device_request_streams(device_made, one[1], NULL), "both taken");
+	CHECK(!stream_start(stream_back) && more_from(stream_back, 2), "the rear one runs");
+	CHECK(kernel.opens == 1 && !stream_of(front)->worker_started, "%u sessions for a reservation of each", kernel.opens);
+	for (int i = 0; i < 2; i++) {
+		CMBaseObjectRef runs = i ? front : stream_back, idle = i ? stream_back : front;
+		unsigned opens = kernel.opens;
+
+		for (int n = 0; n < 4; n++) {
+			CHECK(!device_request_streams(device_made, one[!i], NULL), "reserved");
+			CHECK(!device_relinquish_streams(device_made, one[!i], NULL) && more_from(runs, 1), "the running one goes on, %d", n);
+		}
+		CHECK(kernel.opens == opens && !stream_of(idle)->graph_running, "%u sessions more for a reservation", kernel.opens - opens);
+		CHECK(!device_request_streams(device_made, one[!i], NULL) && !stream_start(idle) && more_from(idle, 2) && kernel.opens == opens + 1 &&
+		    !stream_of(runs)->graph_running && stream_of(runs)->worker_done, "changed at the start");
+	}
+	/* the kernel refuses the front module from now on, as it does one that failed for good */
+	absent = 2;
+	CHECK(!stream_start(front) && wait_for(front_ended, 2000), "asked once");
+	CHECK(!stream_start(stream_back) && more_from(stream_back, 2), "the rear one runs again");
+	unsigned opens = kernel.opens;
+
+	CHECK(device_request_streams(device_made, one[1], NULL) == ERR_NOT_AVAILABLE && stream_start(front) == ERR_NOT_AVAILABLE, "not told");
+	CHECK(more_from(stream_back, 2) && kernel.opens == opens && !kernel_fault, "the rear one stopped for a module that is gone");
+	CHECK(!stream_stop(stream_back) && !stream_stop(front) && !bad_loan && !loan_token, "both stopped");
+	CFRelease(one[0]);
+	CFRelease(one[1]);
+	device_end();
+	CHECK(!outstanding, "released all workers' allocations");
+	munmap(p, bytes);
+}
+
 static void scenario_gpu_card(void)
 {
 	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 camera_card=1 cam_gpu=1";
@@ -2235,6 +2295,7 @@ static const struct {
 	void (*run)(void);
 } scenarios[] = {
 	{ "front", scenario_front },
+	{ "reserved", scenario_reserved },
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },

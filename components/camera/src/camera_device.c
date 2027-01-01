@@ -558,6 +558,7 @@ struct stream {
 	bool            running;        /* the worker is to go on: false asks it to end */
 	bool            worker_started; /* there is a worker to be joined */
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
+	bool            refused;        /* the kernel has no such module in this run (K40: ENXIO): no worker is made for it again */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
 	uint64_t        frames, stills_given;
@@ -2284,7 +2285,10 @@ worker(void *context)
 	if (s->switchable) {
 		struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = expected, .b = ~0u };
 		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
-			say("camera %u selection refused before first read", expected);
+			int why = errno;
+
+			say("camera %u selection refused before first read (%s)", expected, strerror(why));
+			if (why == ENXIO) __atomic_store_n(&s->refused, true, __ATOMIC_RELEASE);
 			close(device);
 			worker_finished(s);
 			return NULL;
@@ -2634,7 +2638,9 @@ worker(void *context)
  * Reading frames from the kernel and giving them to the graph are two things: the first begins when
  * the capture graph reserves the stream (`graph` false, from the device's RequestStreams: the sensor
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
- * stream itself (`graph` true, the FigCaptureStream start method).
+ * stream itself (`graph` true, the FigCaptureStream start method). On the K40 a stream reserved while
+ * another's frames run begins with its start: the service reserves each port in turn when it is made,
+ * and a graph may reserve one and give it back, and nothing would begin the other's frames again.
  */
 static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
 /*
@@ -2680,11 +2686,24 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		pthread_mutex_unlock(&run_lock);
 		return ERR_NOT_AVAILABLE;
 	}
+	if (__atomic_load_n(&s->refused, __ATOMIC_ACQUIRE)) {
+		/* (this module alone is gone: said so before the one that runs is stopped for it) */
+		say("stream: the %s is refused by the kernel for the rest of the run", s->camera->name);
+		pthread_mutex_unlock(&run_lock);
+		return ERR_NOT_AVAILABLE;
+	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
 	for (int i = 0; i < 2; i++) {
 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
 
 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
+			if (!graph && s->switchable) {
+				static unsigned reserved;
+
+				if (reserved++ < 3) say("stream: the %s reserved, the %s's frames go on until it is started", s->camera->name, other->camera->name);
+				pthread_mutex_unlock(&run_lock);
+				return 0;
+			}
 			say("stream: the %s's frames stop for the %s's", other->camera->name, s->camera->name);
 			stream_stop_locked(all_streams[i]);
 		}
@@ -2981,6 +3000,7 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 	 * streams through here, but it never calls the FigCaptureStream start method, so start the stream's
 	 * frame worker from the reservation. stream_start is idempotent (it no-ops when already running),
 	 * and relinquish does not stop the worker, so the reservation thrash does not tear it down.
+	 * (iOS 27's graph starts its streams: a K40 port reserved while another runs waits for that.)
 	 */
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
