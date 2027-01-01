@@ -27,11 +27,12 @@ def require(ok, why):
 def add_profile(parser):
     parser.add_argument('--apple3', choices=('0', '1'), help='override the worker Apple3 setting')
     parser.add_argument('--icb-gpu', choices=('0', '1'), help='override the worker GPU ICB setting')
+    parser.add_argument('--isam-ssbo', choices=('0', '1'), help='override the worker read-only buffer setting')
 
 
 def worker(args):
     cmd = [args.host]
-    for key, value in (('--apple3', args.apple3), ('--icb-gpu', args.icb_gpu)):
+    for key, value in (('--apple3', args.apple3), ('--icb-gpu', args.icb_gpu), ('--isam-ssbo', args.isam_ssbo)):
         if value is not None:
             cmd.extend([key, value])
     return cmd

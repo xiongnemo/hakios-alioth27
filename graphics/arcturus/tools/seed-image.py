@@ -54,6 +54,19 @@ def build(tmp, rev, engine):
     return out/'seed-host'
 
 
+def as_captured(host, generation):
+    """The capture's compiler as that phone had it set. Read-only buffers through the texture cache are a setting with a
+    generation of its own, and the default since 2c09552c: a capture is of one or of the other."""
+    for switches in ([], ['--isam-ssbo','1']):
+        try:
+            found = R['run']([host,*switches],'info').split()[0]
+        except subprocess.CalledProcessError:
+            continue   # (an engine from before the setting has no such switch)
+        if found == generation:
+            return [host,*switches]
+    raise Refusal('the capture is not of this engine: generation '+generation)
+
+
 def entries(path, generation):
     records = {}
     for item in sorted(path.iterdir()):
@@ -126,14 +139,16 @@ def make(a, tmp, target, rev, engine):
         source, binary = resolve(a.from_engine,a.builds)
         if source != rev:
             original = build(tmp,source,binary)
-    layouts = (R['worker_layout'](R['run']([original],'info').split()), R['worker_layout'](info))
+    captured, _ = runpy.run_path(str(HERE/'seed-capture.py'))['log_facts'](a.private/a.log)
+    original = as_captured(original,captured)
+    layouts = (R['worker_layout'](R['run'](original,'info').split()), R['worker_layout'](info))
     print('layout Stage/Kernel %d/%d -> %d/%d' % (*layouts[0],*layouts[1]), flush=True)
     ref = tmp/'reference'
     capture = [sys.executable,'-IB',HERE/'seed-capture.py',a.private/'raw.bin',
-               a.private/a.log,ref,'--host',original,'--private-air']
+               a.private/a.log,ref,'--private-air','--host',*original]
     subprocess.run(capture, check=True, stdout=subprocess.DEVNULL)
     request = tmp/'requests.json'
-    cmd = [sys.executable,'-IB',HERE/'seed-replay.py','recover','--host',original,
+    cmd = [sys.executable,'-IB',HERE/'seed-replay.py','recover','--host',*original,
            '--private-air','--embedded-air','--root',a.root,'--libraries',a.libraries,
            '--reference',ref,'--recipe',request]
     result = subprocess.run(cmd,stdout=subprocess.PIPE,check=False)

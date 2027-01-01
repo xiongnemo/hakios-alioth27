@@ -590,12 +590,19 @@ reference before publishing. An unresolvable input stays out. A generation
 mismatch or divergent output stops publication. This comparison does
 not prove which stages a later device run will request.
 
+Read-only buffers through the texture cache are a setting with a
+generation of its own (`metal_isam_ssbo`, on by default). Pass
+`--isam-ssbo` for a target with the setting on. For the capture
+seed-image.py finds the setting from the generation in its log. With
+seed-capture.py and seed-replay.py give `--isam-ssbo 1` after
+`--host WORKER` yourself.
+
 For a private RAM test only, pass the verified image-$sha/share/arcturus-engine-cache
 directory as ARCTURUS_CACHE_SEED. Keep manifest.json outside the seed. Do
 not distribute the cache or include the private capture in a build log.
 
-The two fixture inputs are chain_fs.bc and thread_grid.bc from the existing
-host test build. The test captures plain, folded, mask-only and compute
+The fixture inputs are chain_fs.bc, thread_grid.bc and isam_read.bc from
+the existing host test build. The test captures plain, folded, mask-only and compute
 requests. It checks a private sidecar, masked bytes, the original filename
 and every byte on replay. Changing the library or a descriptor while leaving
 the instruction stream intact must prevent admission.

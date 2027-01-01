@@ -2,6 +2,7 @@
 """A cold request, the removable private sidecars and a second build. Only the project's own AIR fixtures."""
 from pathlib import Path
 import argparse
+import os
 import runpy
 import json
 import struct
@@ -66,6 +67,53 @@ def layouts_with(added):
     assert compare(b'x', b'y', 'x-fold-1.stage', (1656, 8), layout) == 'fold_diff'
 
 
+def transcript(gen, files, size):
+    return (f'ArcturusEngine[backboardd 1]: cache: chip=0x06050002 generation={gen}\n'
+            'ArcturusEngine[backboardd 1]: metal-recipe: private R1 sidecars for backboardd (cold writes only)\n'
+            f'to_bench: /private/var/db/arcturus-engine-cache: so far {files} files, {size} bytes\n')
+
+
+def system_of(tmp, fixtures, names, stages):
+    """A system tree with one library a program, and the list of them."""
+    root, libs = tmp/'system', tmp/'list'
+    root.mkdir(mode=0o700)
+    libs.write_text(''.join(n+'.metallib\n' for n in names))
+    for name, stage in zip(names, stages):
+        (root/(name+'.metallib')).write_bytes(library(name, stage, (fixtures/(name+'.bc')).read_bytes()))
+    return root, libs
+
+
+def test_capture_setting(host, fixtures, tmp):
+    """A capture taken with read-only buffers through the texture cache belongs to a worker with that setting on."""
+    image = runpy.run_path(str(TOOL.with_name('seed-image.py')))
+    root, libs = system_of(tmp, fixtures, ['isam_read'], [2])
+    plain, fast = (call(host, '--isam-ssbo', i, 'info').split() for i in '01')
+    assert image['as_captured'](host, plain[0]) == [host]
+    assert image['as_captured'](host, fast[0]) == [host, '--isam-ssbo', '1']
+    try:
+        image['as_captured'](host, '01234567')
+    except image['Refusal']:
+        pass
+    else:
+        raise AssertionError('another engine\'s capture passed')
+    late = tmp/'late'
+    late.mkdir()
+    p = fixtures/'isam_read.bc'
+    call(host, '--isam-ssbo', '1', 'capture-test', late, data=f'K 0 {p.stat().st_size} {p}\n0 0 1 0')
+    body = b''.join(b'RWF1'+struct.pack('<IQ',len(f.name),f.stat().st_size)+f.name.encode()+f.read_bytes() for f in late.iterdir())
+    raw, log = tmp/'late.bin', tmp/'late.log'
+    raw.write_bytes(b'RWOUT001'+body)
+    log.write_text(transcript(fast[0], 2, len(body)))
+    capture = [sys.executable, '-IB', TOOL.with_name('seed-capture.py'), raw, log, tmp/'late-ref', '--host', host]
+    call(*capture, code=1)
+    call(*capture, '--isam-ssbo', '0', code=1)
+    call(*capture, '--isam-ssbo', '1')
+    call(sys.executable, '-IB', TOOL, 'recover', '--host', host, '--isam-ssbo', '1', '--root', root, '--libraries', libs,
+         '--reference', tmp/'late-ref', '--recipe', tmp/'late-recipe')
+    assert json.loads(call(sys.executable, '-IB', TOOL, 'replay', '--host', host, '--isam-ssbo', '1', '--root', root,
+                           '--reference', tmp/'late-ref', '--recipe', tmp/'late-recipe', '--out', tmp/'late-out')) == {'identical': 1}
+
+
 def main():
     test_layouts()
     host, fixtures = map(Path, sys.argv[1:])
@@ -85,6 +133,10 @@ def main():
         assert int(default, 16) ^ int(fast, 16) == 0x80000000
         call(host, '--isam-ssbo', '2', 'info', code=2)
         call(host, '--isam-ssbo', '0', '--isam-ssbo', '1', 'info', code=2)
+    with tempfile.TemporaryDirectory() as tmp:
+        mask = os.umask(0o077)
+        test_capture_setting(host, fixtures, Path(tmp))
+        os.umask(mask)
     profile = next((a,i) for (a,i), g in profiles.items() if g != default)
     switches = ['--apple3', profile[0], '--icb-gpu', profile[1]]
     with tempfile.TemporaryDirectory() as tmp:

@@ -69,7 +69,7 @@ def main():
     parser.add_argument('--private-air', action='store_true', help='accept private A1 inputs and owner tags')
     REPLAY['add_profile'](parser)
     args = parser.parse_args()
-    if not args.host and (args.apple3 is not None or args.icb_gpu is not None):
+    if not args.host and any(x is not None for x in (args.apple3, args.icb_gpu, args.isam_ssbo)):
         parser.error('profile check needs --host')
     os.umask(0o077)
     check(not os.path.lexists(args.out), 'output must be new')
