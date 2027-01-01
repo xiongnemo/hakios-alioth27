@@ -275,6 +275,18 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
             }
             continue;
         }
+        if (k.byteOffsetsUbo != 0 && r.block == k.byteOffsetsUbo - 1) {
+            // the device buffers' low bits (kernel.hpp, byteSlots)
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, name() + ": its buffers' low bits at vec4 " + n(r.offsetVec4) + " run past its constlen of " + n(k.constlen));
+            }
+            PushedRange& p = nextSlot(r.offsetVec4, r.sizeDwords / 4, 0);
+            p.words.assign(r.sizeDwords, 0u);
+            uint32_t low[2];
+            byteOffsetWords(k, b.buffers, low);
+            for (uint32_t d = 0; d < r.sizeDwords && r.startDword + d < 2; d++) p.words[d] = low[r.startDword + d];
+            continue;
+        }
         if (r.block >= b.buffers.size() || b.buffers[r.block].buffer == nullptr) {
             return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer)");
         }
@@ -867,6 +879,13 @@ bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::ve
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     out->clear();
     for (uint32_t u = 0; u < s.k.numUbos; u++) {
+        if ((s.k.byteOffsetsUbo != 0 && u == s.k.byteOffsetsUbo - 1) || (u < 32 && (s.k.byteSlots >> u & 1))) {
+            // pushed (pushedRanges); not pushed, every word of it reads zero. Or the index of such a narrow device
+            // buffer, no constant buffer, whose offset need not be a constant's
+            out->push_back(0);
+            out->push_back(0);
+            continue;
+        }
         if (s.k.constantDataUbo != 0 && u == s.k.constantDataUbo - 1) {
             // the constant data, where the program's words were uploaded (they carry it at constantDataOffset)
             uint32_t d[2];
@@ -933,7 +952,7 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
                 continue;
             }
             const Binding& x = b->buffers[slot];
-            if (x.offset % 4 != 0 || x.offset >= x.buffer->length()) {
+            if (!deviceOffsetServed(s->k, slot, x.offset) || x.offset >= x.buffer->length()) {
                 return refuse(why, std::string(stageName(*s)) + ": buffer " + n(slot) + ": offset " + n(x.offset) + " is not a multiple of 4 inside it");
             }
             if (chosen[tableSlot] != nullptr && (chosen[tableSlot]->buffer != x.buffer || chosen[tableSlot]->offset != x.offset)) {
@@ -942,19 +961,15 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
             }
             if (chosen[tableSlot] == nullptr) {
                 chosen[tableSlot] = &x;
-                const uint64_t bytes = x.buffer->length() - x.offset;
-                uint64_t elements = bytes / 4;
+                const uint64_t bytes = x.buffer->length() - x.offset, elements = deviceWords(x.buffer->length(), x.buffer->bo().size(), x.offset);
                 // An indexed patch can end at the low half of a word. The VS bounds
                 // its loads to complete control points, never to this padding.
-                if (halfIndex && tableSlot + 1 == s->k.numSsbos && (bytes & 2)) {
-                    if (x.buffer->bo().size() < x.offset || (x.buffer->bo().size() - x.offset) / 4 <= elements)
-                        return refuse(why, "short final patch index word");
-                    ++elements;
-                }
+                if (halfIndex && tableSlot + 1 == s->k.numSsbos && (bytes & 2) && elements <= bytes / 4)
+                    return refuse(why, "short final patch index word");
                 if (elements >= (1ull << 30)) {
                     return refuse(why, "buffer " + n(slot) + " is longer than a descriptor counts");
                 }
-                TexConst d = bufferIbo(x.buffer->gpuAddress() + x.offset, uint32_t(elements));
+                TexConst d = bufferIbo((x.buffer->gpuAddress() + x.offset) & ~uint64_t(3), uint32_t(elements));
                 memcpy(out->words[tableSlot], d.dword, sizeof d.dword);
             }
             out->count = std::max(out->count, tableSlot + 1);

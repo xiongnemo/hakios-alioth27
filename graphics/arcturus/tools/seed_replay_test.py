@@ -32,6 +32,11 @@ def library(name, stage, raw):
 
 
 def test_layouts():
+    for added in (32, 40):
+        layouts_with(added)
+
+
+def layouts_with(added):
     replay = runpy.run_path(str(TOOL))
     compare = replay['compare']
     for magic in (b'HMCK', b'HMCS', b'HFB1'):
@@ -42,15 +47,15 @@ def test_layouts():
         key = 'test.kernel' if compute else 'test.stage'
         old = magic + bytes(size - 4) + struct.pack('<4I', 3, 4, 5, 6)
         old = old[:at-1] + b'X' + old[at:]
-        new = old[:at] + bytes(32) + old[at:]
+        new = old[:at] + bytes(added) + old[at:]
         if not compute:
-            insert = 1656 + fetch + 32
+            insert = 1656 + fetch + added
             new = new[:insert] + bytes(8) + new[insert:]
-        layout = ((1656, 1056), (1696, 1088))
+        layout = ((1656, 1056), (1664 + added, 1056 + added))
         def verdict(blob):
             return compare(old, blob, key, (1656, 8), layout)
         assert verdict(new) == 'identical'
-        for bad in (at-1, at, at+31, len(new)-1):
+        for bad in (at-1, at, at+added-1, len(new)-1):
             assert verdict(new[:bad]+b'Z'+new[bad+1:]) != 'identical'
         try:
             verdict(new[:-1])

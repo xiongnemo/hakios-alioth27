@@ -1214,10 +1214,22 @@ With `metal_isam_ssbo=1`, AIR may mark 16- and 32-bit device loads reorderable w
 A device writer anywhere in the stage, ambiguous or computed bindings, ordered or volatile accesses, fetch and oversized tables keep the original path.
 Byte loads stay on LDIB. The subword lowering reads a word and selects a half, so both widths use the same R32_UINT descriptor.
 The IBO and each extra slot assigned by ir3 share the 64-byte aligned base, starting texel and count of complete words.
-Offsets 4 through 60 work without a copy. A partial trailing word does not extend the bound.
+Offsets 4 through 60 work without a copy. A buffer that ends inside a word counts that word.
 Encoding rejects sampled views outside 1 through 2^27 words or a writable compute image whose backing may overlap the input.
 Unbound sparse graphics slots retain the existing null descriptor.
 
 Compute invalidates before sampling even when the optional invalidation is off. Render buffer barriers and encoder boundaries
 order prior writes independently of the Apple3 switch. Rebuild AIR with the engine. The descriptor map changes the binary
 cache layout even with the switch off. Generate separate seeds for the two settings.
+
+### Device buffers of bytes and halves
+
+Metal asks that the offset of a `device` buffer be a multiple of its type's alignment: two for `ushort`, one for `uchar`.
+A descriptor here begins at a word. The front end therefore reads `air.arg_type_align_size` of each device argument and
+argument-buffer member. Below four, the shader adds the two lost bits to every offset into that buffer. They come from a
+constant buffer no binding has (`Kernel::byteOffsetsUbo`), which each draw and dispatch pushes: two words, two bits a buffer.
+Buffers of words pay nothing. If ir3 has no room to push it, or all 31 indices are taken, an offset off a word is refused as
+before. Indirect command buffers and tessellation control points still ask for a multiple of four.
+
+The descriptor counts the word a buffer ends in, where the object's pages have it: the last `ushort` of 510 bytes is readable.
+Narrow stores change their own bytes only (a pair of atomics on the word).

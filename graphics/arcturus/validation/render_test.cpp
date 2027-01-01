@@ -6055,6 +6055,48 @@ TEST(a_pulling_isam_mirrors_the_vertex_ibo_without_changing_the_offset_or_null_v
     CHECK(none.ok);
 }
 
+TEST(a_draw_takes_a_narrow_device_buffer_at_any_offset_and_counts_its_last_word) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    const uint32_t data[64] = {};
+    Program p{kernels::tri_dpos_vs_air, kernels::tri_flat_fs_air, Linkage{}, "narrow"};
+    for (unsigned length : {190u, 191u, 192u, 193u}) {
+        auto pos = bufferWith(r, data, length);
+        for (unsigned offset = 0; offset < 8; ++offset) {
+            Bindings vsb;
+            vsb.buffers = {Binding{pos.get(), offset}};
+            p.vs.k.byteSlots = p.vs.k.byteOffsetsUbo = 0;
+            Encoded before(r, p, pass, wholeDraw(6), render::Options{}, vsb);
+            CHECK_EQ(before.ok, offset % 4 == 0);
+            // as the compiler leaves it: the bits' constant buffer pushed past the stage's own constants
+            Program q = p;
+            q.vs.k.byteSlots = 1;
+            q.vs.k.byteOffsetsUbo = 2;
+            q.vs.k.numUbos = std::max(q.vs.k.numUbos, 2u);
+            const uint32_t at = q.vs.k.constlen;
+            q.vs.k.constlen += 4;
+            q.vs.k.uboRanges[q.vs.k.numUboRanges++] = KernelUboRange{1, at, 0, 4};
+            Encoded e(r, q, pass, wholeDraw(6), render::Options{}, vsb);
+            CHECK(e.ok);
+            if (!e.ok) { std::fprintf(stderr, "       %s\n", e.error.c_str()); return; }
+            const auto want = bufferIbo(pos->gpuAddress() + (offset & ~3u), (length + 3) / 4 - offset / 4);
+            CHECK(!memcmp(e.tableWords() + render::kTableVsAt / 4, want.dword, sizeof want.dword));
+            unsigned pushed = 0;
+            const auto& w = e.stream.words();
+            for (size_t i = 0; i < w.size();) {
+                const auto head = pm4::decode(w[i]);
+                if (head.kind == pm4::Header::kCommand && head.opcode == CP_LOAD_STATE6_GEOM && head.count == 7 && (w[i + 1] & 0x3fff) == at &&
+                    (w[i + 1] >> 14 & 3) == ST6_CONSTANTS && (w[i + 1] >> 16 & 3) == SS6_DIRECT && w[i + 4] == (offset & 3)) pushed++;
+                i += head.count + 1;
+            }
+            CHECK_EQ(pushed, 1u);
+        }
+    }
+}
+
 TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
     using namespace a6xx;
     Rig r;

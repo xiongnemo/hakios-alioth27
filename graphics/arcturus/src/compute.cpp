@@ -201,6 +201,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             ubos.push_back(0);
             continue;
         }
+        if ((k.byteOffsetsUbo != 0 && u == k.byteOffsetsUbo - 1) || (u < 32 && (k.byteSlots >> u & 1))) {
+            // the device buffers' low bits: pushed below. Not pushed, every one of them reads zero (fillKernel: no byteSlots
+            // then). Or the index of such a buffer itself, no constant buffer, whose offset need not be a constant's
+            ubos.push_back(0);
+            ubos.push_back(0);
+            continue;
+        }
         if (k.constantDataUbo != 0 && u == k.constantDataUbo - 1) {
             // the constant data (a module's constant table) where the program's words were uploaded (render.cpp's way)
             uint32_t d[2];
@@ -241,12 +248,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     // bytes: what the program bound (its length past the offset); mapped: what the GPU can read there without a
     // fault (the object's pages past the offset; the object is whole pages, so it is never less)
-    auto bound = [&](uint32_t slot, uint64_t* address, uint64_t* bytes, uint64_t* mapped = nullptr) -> bool {
+    auto bound = [&](uint32_t slot, uint64_t* address, uint64_t* bytes, uint64_t* mapped = nullptr, bool device = false) -> bool {
         if (slot >= buffers.size() || buffers[slot].buffer == nullptr) {
             return refuse(why, std::string(k.name) + ": no buffer bound at index " + n(slot));
         }
         const Binding& b = buffers[slot];
-        if (b.offset % 4 != 0 || b.offset > b.buffer->length()) {
+        if (!(device ? deviceOffsetServed(k, slot, b.offset) : b.offset % 4 == 0) || b.offset > b.buffer->length()) {
             return refuse(why, "buffer " + n(slot) + ": offset " + n(b.offset) + " is not a multiple of 4 inside it");
         }
         *address = b.buffer->gpuAddress() + b.offset;
@@ -305,7 +312,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         } else if (k.numBufs != 0 || slot < k.numSsbos) {
             // a text kernel's @buf, or a device buffer (an SSBO) of an AIR kernel: Metal's [[buffer(slot)]]
             uint64_t address = 0, bytes = 0;
-            if (!bound(slot, &address, &bytes)) {
+            if (!bound(slot, &address, &bytes, nullptr, k.numBufs == 0)) {
                 return false;
             }
             if (slot < k.numBufs) {
@@ -315,10 +322,11 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 }
                 bytes = k.bufs[slot].sizeBytes;   // the descriptor covers what the kernel declared, not what lies beyond
             }
-            if (bytes / 4 >= (1ull << 30)) {
+            const uint64_t elements = k.numBufs != 0 ? bytes / 4 : deviceWords(buffers[slot].buffer->length(), buffers[slot].buffer->bo().size(), buffers[slot].offset);
+            if (elements >= (1ull << 30)) {
                 return refuse(why, "buffer " + n(slot) + " is longer than a descriptor counts");
             }
-            d = bufferIbo(address, uint32_t(bytes / 4));
+            d = bufferIbo(address & ~uint64_t(3), uint32_t(elements));
         } else {
             // an image slot: Metal's [[texture(i)]] declared write or read_write lands at IBO numSsbos + i (ir3_image.c:50-52).
             // An index in that range the kernel does not store through (tex_copy: in at texture 1 is sampled, out at 0 is
@@ -474,6 +482,18 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             }
             ranges.push_back(std::move(g));
             basesPushed = true;
+            continue;
+        }
+        if (k.byteOffsetsUbo != 0 && r.block == k.byteOffsetsUbo - 1) {
+            // the device buffers' low bits (kernel.hpp, byteSlots)
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, std::string(k.name) + ": its buffers' low bits run past its constlen");
+            }
+            Range g{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+            uint32_t low[2];
+            byteOffsetWords(k, buffers, low);
+            for (uint32_t d = 0; d < r.sizeDwords && r.startDword + d < 2; d++) g.words[d] = low[r.startDword + d];
+            ranges.push_back(std::move(g));
             continue;
         }
         if (k.constantDataUbo != 0 && r.block == k.constantDataUbo - 1) {

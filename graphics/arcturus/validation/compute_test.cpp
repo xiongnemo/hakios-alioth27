@@ -1248,6 +1248,61 @@ TEST(isam_falls_back_to_ldib_for_ordered_image_writes_or_a_full_sampler_table) {
     compilerSetIsamSsbo(saved);
 }
 
+TEST(device_buffer_short_views_bind_at_byte_and_half_offsets_on_both_compute_paths) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    auto words = buffer(r, 256, 0x12345678);
+    auto out = texture(r, PixelFormat::kRGBA32Uint, 64, 32, kTextureUsageWrite);
+    for (bool fast : {false,true}) {
+        auto saved = compilerSetIsamSsbo(fast);
+        auto on = compiledKernel("isam_read");
+        compilerSetIsamSsbo(saved);
+        if (!on) return;
+        // the ushort and the uchar buffer, not the uint one
+        CHECK_EQ(on->kernel.byteSlots, 6u);
+        CHECK(on->kernel.byteOffsetsUbo > 3 && on->kernel.byteOffsetsUbo <= 31);
+        {
+            auto w = buffer(r, 64, 1);
+            Encoded odd(r, on->kernel, kGroups8x4, kLocal8x8, bind({{words.get(),2},{w.get(),0},{w.get(),0}}, {out.get()}));
+            CHECK(!odd.ok && odd.error.find("offset 2 is not a multiple of 4") != std::string::npos);
+        }
+        for (unsigned length : {1u,2u,3u,4u,5u,6u,7u,8u,9u,510u}) {
+            for (unsigned off=0; off<8; ++off) {
+                auto bytes = buffer(r, off + length, 0xaabbccdd);
+                const uint32_t h = off & ~1u;
+                auto halves = buffer(r, h + length, 0xaabbccdd);
+                const auto input = bind({{words.get(),0},{halves.get(),h},{bytes.get(),off}}, {out.get()});
+                Encoded e(r, on->kernel, kGroups8x4, kLocal8x8, input);
+                CHECK(e.ok);
+                if (!e.ok) continue;
+                // the bits the descriptors lose, in the constants the shader adds them from
+                const uint32_t low = (h & 3) << 2 | (off & 3) << 4;
+                unsigned pushed = 0;
+                for (uint32_t i = 0; i < on->kernel.numUboRanges; i++) {
+                    const auto& range = on->kernel.uboRanges[i];
+                    if (range.block != on->kernel.byteOffsetsUbo - 1) continue;
+                    CHECK_EQ(range.startDword, 0u);
+                    const auto& w = e.stream.words();
+                    for (size_t at = 0; at < w.size();) {
+                        const auto head = pm4::decode(w[at]);
+                        if (head.kind == pm4::Header::kCommand && head.opcode == a6xx::CP_LOAD_STATE6_FRAG && head.count >= 3 + range.sizeDwords &&
+                            (w[at + 1] & 0x3fff) == range.offsetVec4 && (w[at + 1] >> 14 & 3) == a6xx::ST6_CONSTANTS &&
+                            (w[at + 1] >> 16 & 3) == a6xx::SS6_DIRECT && w[at + 4] == low && w[at + 5] == 0) pushed++;
+                        at += head.count + 1;
+                    }
+                }
+                CHECK_EQ(pushed, 1u);
+                for (unsigned slot : {1u,2u}) {
+                    unsigned base = slot == 1 ? h : off;
+                    const auto& src = *input.buffers[slot].buffer;
+                    const auto expect = a6xx::bufferIbo(src.gpuAddress() + (base & ~3u), ((base & 3u) + length + 3) / 4);
+                    CHECK(!memcmp(e.tableWords() + 16*slot, expect.dword, sizeof(expect.dword)));
+                }
+            }
+        }
+    }
+}
+
 TEST(isam_compute_reads_words_and_halves_after_a_buffer_writer_but_leaves_bytes_on_ldib) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     const bool saved = compilerSetIsamSsbo(false);

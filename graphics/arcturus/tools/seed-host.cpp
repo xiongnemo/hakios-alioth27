@@ -232,6 +232,7 @@ int main(int argc,char** argv) {
     bool isam = false, seenS = false;
     static_assert(offsetof(arcturus::engine::Kernel, isamBuffer) == 1056 &&
                   sizeof(arcturus::engine::Kernel::isamBuffer) == 32 &&
+                  offsetof(arcturus::engine::Kernel, byteSlots) == 1088 && sizeof(arcturus::engine::Kernel) == 1096 &&
                   offsetof(arcturus::engine::Stage, k) == 0, "check the replay descriptor span");
 #endif
     while (argc > 1 && !strncmp(argv[1], "--", 2)) {

@@ -2361,6 +2361,9 @@ add_resource(struct air_ctx *c, enum air_resource_kind kind, unsigned index, uns
       /* a direct argument: Metal names it by .index and there is no set */
       .argbuf_set = ~0u, .argbuf_id = ~0u,
    };
+   uint64_t align = 0;
+   if (kind == AIR_RESOURCE_DEVICE_BUFFER && node && md_key_int(node, "air.arg_type_align_size", &align))
+      info->resources[info->num_resources].align = (unsigned)align;
    return &info->resources[info->num_resources++];
 }
 
@@ -10349,6 +10352,87 @@ run_static_initializers(struct air_ctx *c)
    }
 }
 
+/* A descriptor of a device buffer begins at a word. A Metal offset need not,
+ * where the buffer's type is narrower: the two bits it loses are added here
+ * to every offset into such a buffer. */
+struct byte_offsets {
+   const struct air_shader_info *info;
+};
+
+static bool
+add_byte_offset(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct air_shader_info *info = ((const struct byte_offsets *)data)->info;
+   const bool store = in->intrinsic == nir_intrinsic_store_ssbo;
+   const bool load = in->intrinsic == nir_intrinsic_load_ssbo;
+   if (!store && !load && in->intrinsic != nir_intrinsic_ssbo_atomic &&
+       in->intrinsic != nir_intrinsic_ssbo_atomic_swap)
+      return false;
+   nir_src *binding = &in->src[store ? 1 : 0], *offset = &in->src[store ? 2 : 1];
+   if (!nir_src_is_const(*binding))
+      return false;
+   const unsigned slot = nir_src_as_uint(*binding);
+   if (slot >= 32 || !(info->byte_slots & (1u << slot)))
+      return false;
+
+   const unsigned at = slot / 16 * 4;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *word = nir_load_ubo(b, 1, 32, nir_imm_int(b, info->byte_offsets_ubo - 1),
+                                nir_imm_int(b, at), .align_mul = 4, .align_offset = 0,
+                                .range_base = at, .range = 4);
+   nir_def *low = nir_iand_imm(b, nir_ushr_imm(b, word, 2 * (slot % 16)), 3);
+   nir_src_rewrite(offset, nir_iadd(b, offset->ssa, low));
+   if (store || load) {
+      /* what the access said of its offset holds only up to the type's own alignment now */
+      unsigned align = 1;
+      for (unsigned i = 0; i < info->num_resources; i++)
+         if (info->resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER && info->resources[i].index == slot)
+            align = MAX2(info->resources[i].align, 1);
+      if (nir_intrinsic_align_mul(in) > align)
+         nir_intrinsic_set_align(in, align, nir_intrinsic_align_offset(in) % align);
+   }
+   return true;
+}
+
+static void
+add_byte_offsets(struct air_ctx *c)
+{
+   struct air_shader_info *si = c->info;
+   nir_shader *s = c->nir;
+   uint32_t slots = 0, used = 0;
+   if (s->info.stage != MESA_SHADER_COMPUTE && s->info.stage != MESA_SHADER_VERTEX &&
+       s->info.stage != MESA_SHADER_FRAGMENT && s->info.stage != MESA_SHADER_TESS_EVAL)
+      return;
+   for (unsigned i = 0; i < si->num_resources; i++) {
+      const struct air_resource *r = &si->resources[i];
+      if ((r->kind != AIR_RESOURCE_DEVICE_BUFFER && r->kind != AIR_RESOURCE_CONSTANT_BUFFER) || r->index >= 32)
+         continue;
+      used |= 1u << r->index;
+      if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && (r->align == 1 || r->align == 2))
+         slots |= 1u << r->index;
+   }
+   if (!slots)
+      return;
+   if (si->threadgroup_bases_ubo && si->threadgroup_bases_ubo <= 32)
+      used |= 1u << (si->threadgroup_bases_ubo - 1);
+   /* A constant buffer index the function leaves free, past its own where there is room: the runtime's table holds
+    * 31, one of which the constant data may want. Without one the offsets stay what a descriptor can say. */
+   unsigned index = used ? util_last_bit(used) : 0;
+   if (index > 29)
+      index = ffs(~used) - 1;
+   if (index > 29)
+      return;
+   si->byte_slots = slots;
+   si->byte_offsets_ubo = index + 1;
+   struct byte_offsets data = { si };
+   if (!nir_shader_intrinsics_pass(s, add_byte_offset, nir_metadata_control_flow, &data)) {
+      si->byte_slots = 0;
+      si->byte_offsets_ubo = 0;
+      return;
+   }
+   s->info.num_ubos = MAX2(s->info.num_ubos, index + 1);
+}
+
 static void
 allow_buffer_sampling(struct air_ctx *c)
 {
@@ -11001,6 +11085,7 @@ interface_read:
 
    if (info) {
       device_writes_from_ir(c.nir, info);
+      add_byte_offsets(&c);
       allow_buffer_sampling(&c);
       keep_info(mem_ctx, info);
    }

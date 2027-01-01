@@ -97,7 +97,7 @@ void bufferView(uint32_t offset, Change change, uint32_t count = 19) {
     if (d.ibo.size() != 1 || d.tex.size() != 2) return;
     CHECK(memcmp(d.ibo[0].dword, d.tex[1].dword, sizeof view.dword) == 0);
     // Compare to ordinary aligned loads from the original binding, independently
-    // of either table. Two nonzero trailing bytes lie outside the final dword.
+    // of either table. A final partial word still contains the last legal half.
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t word;
         uint16_t lo, hi;
@@ -110,7 +110,10 @@ void bufferView(uint32_t offset, Change change, uint32_t count = 19) {
         CHECK_EQ(got & 0xffffu, lo);
         CHECK_EQ(got >> 16, hi);
     }
-    CHECK_EQ(sampleWord(*fake, d.tex[1], count), 0u);
+    uint16_t tail;
+    memcpy(&tail, source + offset + 4*count, sizeof tail);
+    CHECK_EQ(sampleWord(*fake, d.tex[1], count) & 0xffffu, tail);
+    CHECK_EQ(sampleWord(*fake, d.tex[1], count + 1), 0u);
     CHECK_EQ(sampleWord(*fake, d.tex[1], UINT32_MAX), 0u);
 }
 }  // namespace

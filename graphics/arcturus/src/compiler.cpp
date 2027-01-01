@@ -1786,6 +1786,17 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.constantDataOffset = v->info.constant_data_offset;
     k.constantDataSize = v->constant_data_size;
     k.constantDataUbo = cs->consts_ubo.idx >= 0 ? uint32_t(cs->consts_ubo.idx) + 1 : 0;
+    // The device buffers' low bits are served from the constants alone. Where ir3 had no room to push them, every word
+    // of that buffer reads zero, and only offsets a descriptor can say are taken.
+    k.byteOffsetsUbo = t.info.byte_offsets_ubo;
+    k.byteSlots = 0;
+    for (uint32_t i = 0; i < k.numUboRanges; i++) {
+        const KernelUboRange& r = k.uboRanges[i];
+        if (k.byteOffsetsUbo != 0 && r.block == k.byteOffsetsUbo - 1) {
+            for (uint32_t w = 0; w < 2; w++)
+                if (r.startDword <= w && w < r.startDword + r.sizeDwords) k.byteSlots |= t.info.byte_slots & (0xffffu << (16 * w));
+        }
+    }
     k.name = out.name.c_str();
     k.source = "";
     return true;

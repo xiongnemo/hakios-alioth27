@@ -44,8 +44,28 @@ struct IcbBindingSpec {
 
 struct Binding {
     const Buffer* buffer = nullptr;
-    uint64_t offset = 0;      // bytes into it; a multiple of 4 (the descriptors address elements)
+    uint64_t offset = 0;      // bytes into it; a multiple of 4, but for a Kernel::byteSlots buffer (the descriptors address elements)
 };
+
+// Whether buffer SLOT of K may be bound at OFFSET: at a word, or anywhere where the shader adds the rest itself.
+inline bool deviceOffsetServed(const Kernel& k, uint32_t slot, uint64_t offset) {
+    return offset % 4 == 0 || (slot < 32 && (k.byteSlots >> slot & 1));
+}
+
+// The words a device buffer's view counts: from the word its offset lies in to the one its last byte lies in, where the
+// object has that word whole (MAPPED: its pages). A buffer of 510 bytes ends inside its 128th word, and its last ushort with it.
+inline uint64_t deviceWords(uint64_t length, uint64_t mapped, uint64_t offset) {
+    const uint64_t from = offset & ~uint64_t(3), end = (length + 3) & ~uint64_t(3);
+    return ((end <= mapped ? end : length) - from) / 4;
+}
+
+// What constant buffer byteOffsetsUbo - 1 holds of these bindings: each byte slot's low two bits.
+inline void byteOffsetWords(const Kernel& k, const std::vector<Binding>& buffers, uint32_t out[2]) {
+    out[0] = out[1] = 0;
+    for (uint32_t slot = 0; slot < 32 && slot < buffers.size(); slot++) {
+        if (k.byteSlots >> slot & 1) out[slot / 16] |= uint32_t(buffers[slot].offset & 3) << (2 * (slot % 16));
+    }
+}
 
 // Everything a dispatch binds, each by Metal's own index: buffers[i] is [[buffer(i)]], textures[n] is [[texture(n)]]
 // (a sampled texture or an image, whichever the kernel declared at n: Kernel::textures[n].kind decides, so the plug-in's

@@ -325,17 +325,18 @@ def pieces(data, key, sizes):
 
 
 def normalized(header, prefix, key, inserted, layouts):
-    # 4ce7a291 appended 32 bytes to Kernel. Stage starts with Kernel.
+    # 4ce7a291 appended 32 bytes to Kernel, the narrow buffers' two words
+    # 8 more. Stage starts with Kernel.
     # A nonempty mapping changes semantics: it cannot be stripped even
     # when the instructions happen to be identical. Keep the full new
     # record on disk. This normalization is for comparison only.
     (old_stage, old_kernel), (new_stage, new_kernel) = layouts
     if old_kernel != new_kernel:
-        require((old_kernel, new_kernel) == (1056, 1088), 'unknown Kernel layout transition')
-        at = prefix + old_kernel
-        if any(header[at:at+32]):
+        require(old_kernel == 1056 and new_kernel in (1088, 1096), 'unknown Kernel layout transition')
+        at, added = prefix + old_kernel, new_kernel - old_kernel
+        if any(header[at:at+added]):
             return header
-        header = header[:at] + header[at+32:]
+        header = header[:at] + header[at+added:]
     if not key.endswith('.kernel') and inserted:
         at, size = inserted
         require(new_stage - old_stage == new_kernel - old_kernel + size and
