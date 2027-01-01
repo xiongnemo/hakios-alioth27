@@ -13,6 +13,7 @@
 #define HAKIOS_ALIOTH_PANEL_H
 #include "cmd_db.h"
 #include "rpmh.h"
+#include "qcom_icc.h"
 
 enum {
 	K11A_SYNC60 = 0x180085, K11A_SYNC120 = 0x180040,
@@ -181,6 +182,76 @@ k11a_slots(vm_offset_t tcs)
 		if (rd(slot + TCS_STATUS) != 1 || (rd(slot + TCS_CONTROL) & ~TCS_CONTROL_ENABLE) ||
 		    rd(slot + TCS_WAIT_FOR_COMPLETION) || rd(slot + TCS_CMD_ENABLE)) return false;
 	}
+	return true;
+}
+
+/* The regular lookup takes the first match. Require exactly one entry
+ * with this name or address, to avoid touching a different shared vote. */
+static bool
+k11a_unique_bcm(const struct cmd_db_header *db, uint32_t size, const struct hakios_icc_bcm *b)
+{
+	unsigned matches = 0;
+	for (unsigned s = 0; s < CMD_DB_SLAVES; ++s) {
+		if (db->slave[s].id != CMD_DB_BCM) continue;
+		for (unsigned i = 0; i < db->slave[s].count; ++i) {
+			const struct cmd_db_entry *e = hakios_cmd_db_entry(db, size, s, i);
+			if (!e) return false;
+			if (e->address == b->address || !strncmp((const char *)e->id, b->name, sizeof(e->id))) ++matches;
+		}
+	}
+	return matches == 1;
+}
+
+/* fb_bw=1 (default off) requests maximum average and peak bandwidth on
+ * MM0/MM1 once before the K11A 120 Hz switch, held until reset. */
+/* kona-bus.dtsi puts MDP0/1 on MM1 and their HF outlet on MM0.
+ * Neither resource is a mask in sm8250's ICC driver. As with ddr.c,
+ * request both 14-bit maxima.
+ * No previous APPS aggregate is known. Keep this request until reset,
+ * even if a later step fails. Neither restore nor loader exit sends it. */
+static bool
+k11a_fb_bw(struct alioth_panel *p, vm_offset_t rsc, const struct cmd_db_header *db, uint32_t size)
+{
+	uint32_t enable = 0;
+	if (!PE_parse_boot_argn("fb_bw", &enable, sizeof(enable)) || enable != 1) return true;
+
+	struct hakios_icc_bcm mm[2] = { 0 };
+	struct hakios_icc_bcm *both[] = { &mm[0], &mm[1] };
+	p->error = "fb_bw refused";
+	for (unsigned i = 0; i < 2; ++i) {
+		struct hakios_icc_bcm *b = both[i];
+		const char *name = i ? "MM1" : "MM0";
+		if (!hakios_icc_find(b, db, size, name, 0)) {
+			hakios_say("fb_bw: %s missing or invalid BCM, nothing sent\n", name);
+			return false;
+		}
+		hakios_say("fb_bw: %s address=%#x unit=%u width=%u vcd=%u\n",
+		    name, b->address, b->unit, b->width, b->vcd);
+		/* Reject mask-like data (e.g. ACV), unaligned and non-BCM addresses. */
+		if (b->unit <= 1 || b->width <= 1 || (b->address >> 16) != CMD_DB_BCM || (b->address & 3)) {
+			hakios_say("fb_bw: %s invalid bandwidth resource, nothing sent\n", name);
+			return false;
+		}
+		if (!k11a_unique_bcm(db, size, b)) {
+			hakios_say("fb_bw: ambiguous %s name or address, nothing sent\n", name);
+			return false;
+		}
+		hakios_icc_raw(b, BCM_TCS_CMD_VOTE_MASK, BCM_TCS_CMD_VOTE_MASK);
+	}
+
+	hakios_rpmh_lock();
+	const char *problem = k11a_slots(p->tcs) ?
+	    hakios_icc_send(rsc, (uint32_t)(p->tcs - rsc), both, 2) : RPMH_SAYS_BUSY;
+	hakios_rpmh_unlock();
+	if (problem) {
+		if (!strcmp(problem, RPMH_SAYS_NO_ANSWER)) {
+			p->quarantined = true;
+			p->error = "fb_bw timeout, vote unknown";
+		}
+		hakios_say("fb_bw: MM0 MM1 %s (%s), no retry\n", p->error, problem);
+		return false;
+	}
+	hakios_say("fb_bw: MM0 MM1 X=Y=16383 acknowledged, held until reset\n");
 	return true;
 }
 
@@ -644,6 +715,7 @@ alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const s
 	if (!k11a_slots(p->tcs)) return false;
 	p->error = "MDP 300 MHz baseline";
 	if (!k11a_map_meter(p, b) || !k11a_rate(p, 300000000, &p->before.mdp_hz) || !k11a_registers(p)) return false;
+	if (!k11a_fb_bw(p, rsc, db, b->rpmh.cmd_db_size)) return false;
 	p->error = "MMCX vote";
 	hakios_rpmh_lock();
 	bool ok = k11a_vote_locked(p);
