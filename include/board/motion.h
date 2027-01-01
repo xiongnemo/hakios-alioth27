@@ -16,6 +16,9 @@
  * the accelerometer (the device's orientation), the light sensor (the display's brightness), the step counter and the
  * pick-up gesture (both counted all the time, as an iPhone's sensor processor counts them) at the start.
  *
+ * How often is theirs too, on a board that can (the K40's SLPI): sysctl kern.hakios.sensors_hz, a byte for the accelerometer
+ * and the next for the gyroscope, each 0 (50 Hz), 50, 100 or 200. ENOTSUP elsewhere, and with boot-arg motion_rate=0.
+ *
  * The kernel computes nothing in floating point (it is built without it): each value is the hub's float as its
  * IEEE 754 bits, which a program reads back as a float (memcpy).
  *
@@ -77,7 +80,7 @@ void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
 /* Before the DSP goes: the streams stopped and the port given back. */
 void hakios_ssc_dsp_down(void);
 /* K40 SLPI only. Supply a live router until close. An existing SSC owner makes open return EBUSY.
- * light_hz is 0 for change notifications or 1..100 Hz. Accel and gyro run at 50 Hz when wanted.
+ * light_hz is 0 for change notifications or 1..100 Hz. Accel and gyro run at 50 Hz when wanted, faster by kern.hakios.sensors_hz.
  * What it is for: LOOK asks the hub which of the sensors above it has and starts none. TRY streams the light,
  * accelerometer and gyroscope for the caller alone (hakios_ssc_slpi_read(), _say()): the sysctls stay empty and the
  * brightness hears nothing. GIVE has them for the system: what sensors_wanted says streams, and the sysctls have it.

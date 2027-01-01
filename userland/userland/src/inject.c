@@ -1105,6 +1105,7 @@ struct hakios_motion {
 	uint32_t version, streaming, found, rate[MOTION_SENSORS];
 	struct hakios_motion_sample sample[MOTION_SENSORS];
 };
+#include "motion_pace.h"
 /* every sample of the last MOTION_RING of each (kern.hakios.motion_ring): each is sent, at its own time */
 #define MOTION_RING                     32
 struct hakios_motion_ring {
@@ -1162,6 +1163,9 @@ static struct {
 	int asked_seen;                 /* the orientation service's "asked" when it was last answered */
 	int forced;                     /* boot-arg motion_force=N (1..6): that orientation, whatever the sensors say (a test) */
 	int intervals[4];               /* the services' ReportInterval when last said (orientation, then the sensors) */
+	int hz;                         /* what kern.hakios.sensors_hz was last asked for (motion_pace.h) */
+	bool faster;                    /* ... and it was taken */
+	uint64_t pace[2];               /* when the last accelerometer's and gyroscope's sample was said to be */
 	uint32_t changes, sent[3], ticks;
 	int wanted;                     /* what kern.hakios.sensors_wanted was last set to (-1: not yet) */
 } motion = { .wanted = -1, .near = -1 };
@@ -1404,6 +1408,19 @@ motion_tick(void)
 			motion.wanted = want;
 		}
 	}
+	{
+		int a_hz = motion.sensor_ours[0] != NULL ? motion_hz(motion.sensor_ours[0]->report_interval) : 0;
+		int g_hz = motion.sensor_ours[1] != NULL ? motion_hz(motion.sensor_ours[1]->report_interval) : 0;
+		int hz = a_hz | g_hz << 8;
+
+		if (hz != motion.hz) {
+			motion.hz = hz;
+			motion.faster = sysctlbyname("kern.hakios.sensors_hz", NULL, NULL, &hz, sizeof(hz)) == 0;
+			motion.pace[0] = motion.pace[1] = 0;
+			say("hakios: motion: the accelerometer at %d Hz, the gyroscope at %d%s\n", a_hz ? a_hz : 50, g_hz ? g_hz : 50,
+			    motion.faster ? "" : ": the kernel keeps 50");
+		}
+	}
 	motion.ticks++;
 	for (int s = 0; s < 3; s++) {
 		uint32_t count = r.count[s];
@@ -1441,6 +1458,15 @@ motion_tick(void)
 			}
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
+			}
+			if (s < 2 && motion.faster && motion_hz(motion.sensor_ours[s]->report_interval) != 0) {
+				static mach_timebase_info_data_t unit;
+
+				if (unit.denom == 0) mach_timebase_info(&unit);
+				/* (a microsecond more than the interval: the server divides too) */
+				if (!motion_pace(&motion.pace[s], (motion.sensor_ours[s]->report_interval + 1) * 1000ull * unit.denom / unit.numer, &time)) {
+					continue;
+				}
 			}
 			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :
 			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) : IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);

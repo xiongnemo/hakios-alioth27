@@ -202,6 +202,68 @@ streams(void)
 	hakios_ssc_slpi_close();
 }
 
+/* A program that fuses wants the accelerometer 100 and the gyroscope 200 times a second, and takes each sample for that long:
+ * a stream that runs is asked for again at the new rate, and back at 50 Hz when nobody wants more. */
+static void
+faster(void)
+{
+	const uint8_t hz50[] = { 13, 0, 0, 0x48, 0x42 }, hz100[] = { 13, 0, 0, 0xc8, 0x42 }, hz200[] = { 13, 0, 0, 0x48, 0x43 };
+	int value = 100 | 200 << 8;
+	struct sysctl_req req = { .newptr = &value, .newlen = sizeof(value) };
+
+	inline_reply = true;
+	wanted = 1u << ACCEL | 1u << GYRO;
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	name("accel", 5);
+	CHECK(hakios_ssc_slpi_tick() == 0 && !memcmp(sent + 47, hz50, sizeof(hz50)));
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	name("gyro", 6);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 4 && !memcmp(sent + 47, hz50, sizeof(hz50)));
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 4);
+	CHECK(sysctl_sensors_hz(NULL, NULL, 0, &req) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 5 && sent[15] == 5 && !memcmp(sent + 47, hz100, sizeof(hz100)));
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 6 && sent[15] == 6 && !memcmp(sent + 47, hz200, sizeof(hz200)));
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 6 && hub.enabled == (1u << ACCEL | 1u << GYRO));
+	value = 0;
+	inline_reply = false;
+	CHECK(sysctl_sensors_hz(NULL, NULL, 0, &req) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 7 && !memcmp(sent + 47, hz50, sizeof(hz50)));
+	answer(1, 0);                                         /* refused: as fast as before, and asked again later */
+	CHECK(hub.enabled & 1u << ACCEL);
+	inline_reply = true;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 8 && sent[15] == 6);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 8);
+	hub.sensor[ACCEL].retry = 0;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 9 && sent[15] == 5 && !memcmp(sent + 47, hz50, sizeof(hz50)));
+	for (unsigned i = 0; i < 3; i++) {
+		const int odd[] = { 201, 60 << 8, 1 << 16 };
+		value = odd[i];
+		CHECK(sysctl_sensors_hz(NULL, NULL, 0, &req) == EINVAL);
+	}
+	value = 100;
+	hakios_ssc_slpi_close();
+	boot_args = "motion_rate=0";
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
+	CHECK(sysctl_sensors_hz(NULL, NULL, 0, &req) == ENOTSUP);
+	hakios_ssc_slpi_close();
+}
+
+/* When a sample was taken is the hub's word, put on our clock by the quickest of them; how long the message took is no part of it. */
+static void
+hub_clock(void)
+{
+	struct hub_clock c = { 0 };
+
+	CHECK(hub_clock_at(&c, 1000, 5000) == 5000);
+	CHECK(hub_clock_at(&c, 1100, 5230) == 5100);          /* 130 late */
+	CHECK(hub_clock_at(&c, 1200, 5190) == 5190);          /* quicker than the first: that is the lag now */
+	CHECK(hub_clock_at(&c, 1300, 5400) == 5290);
+	CHECK(hub_clock_at(&c, 1310, 5300) == 5300 && hub_clock_at(&c, 1311, 5301) == 5301);
+	CHECK(hub_clock_at(&c, 7, 9000000) == 9000000);       /* the hub began again */
+	CHECK(hub_clock_at(&c, 107, 9000100) == 9000100);
+}
+
 /* The system asks for the compass once a client sets a positive report interval. */
 static void
 compass(void)
@@ -495,7 +557,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "wire_format", wire_format }, { "streams", streams }, { "compass", compass }, { "bad_frames", bad_frames },
+		{ "wire_format", wire_format }, { "streams", streams }, { "compass", compass }, { "faster", faster }, { "hub_clock", hub_clock }, { "bad_frames", bad_frames },
 		{ "batch", batch }, { "ownership", ownership }, { "look_only", look_only }, { "try_alone", try_alone },
 		{ "asked_again", asked_again }, { "no_client_number", no_client_number },
 	};

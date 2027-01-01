@@ -112,12 +112,35 @@ static struct {
 
 static void say_raw(unsigned s, uint32_t message, const uint8_t *data, size_t length);
 
+/* The hub stamps a sample when it was taken, with a timer that runs as ours does (19.2 MHz); a message takes its time, now
+ * more, now less. The quickest so far says how far the two clocks are apart. 200 ms late: the hub began again. */
+struct hub_clock {
+	uint64_t apart, last;
+	bool known;
+};
+
+static uint64_t
+hub_clock_at(struct hub_clock *c, uint64_t hub_time, uint64_t now)
+{
+	uint64_t apart = now - hub_time, time;
+
+	if (!c->known || (int64_t)(apart - c->apart) < 0 || apart - c->apart > 3840000) {
+		c->apart = apart;
+		c->known = true;
+	}
+	time = hub_time + c->apart;
+	if (time <= c->last && c->last < now) {
+		time = c->last + 1;             /* (never back) */
+	}
+	c->last = time;
+	return time;
+}
+
 /* A sample into the latest and into the ring. With ssc_lock held. */
 static uint32_t
-keep_sample(unsigned s, uint64_t hub_time, const uint32_t v[3], int32_t accuracy)
+keep_sample_at(unsigned s, uint64_t hub_time, uint64_t now, const uint32_t v[3], int32_t accuracy)
 {
 	uint32_t count = ++ssc.motion.sample[s].count, at = (count - 1) % HAKIOS_MOTION_RING;
-	uint64_t now = mach_absolute_time();
 
 	ssc.motion.sample[s].time = now;
 	ssc.motion.sample[s].hub_time = hub_time;
@@ -128,6 +151,12 @@ keep_sample(unsigned s, uint64_t hub_time, const uint32_t v[3], int32_t accuracy
 	memcpy(ssc.ring.sample[s][at].v, v, sizeof(ssc.ring.sample[s][at].v));
 	ssc.ring.sample[s][at].accuracy = accuracy;
 	return count;
+}
+
+static uint32_t
+keep_sample(unsigned s, uint64_t hub_time, const uint32_t v[3], int32_t accuracy)
+{
+	return keep_sample_at(s, hub_time, mach_absolute_time(), v, accuracy);
 }
 
 /* A line to the loader's log (what the run's log keeps) and to the kernel's own. */
@@ -1042,6 +1071,7 @@ static struct {
 	struct hakios_qrtr_port *port;
 	uint32_t light_hz;
 	uint32_t allowed;               /* sensor bits for this session, independent of lookup order */
+	bool faster;                    /* kern.hakios.sensors_hz may ask for more than 50 Hz */
 	uint16_t tx;
 	enum hakios_ssc_slpi_use use;   /* written with ssc_lock held as well */
 } slpi;
@@ -1062,7 +1092,26 @@ static struct {
 	} sensor[HAKIOS_MOTION_SENSORS];
 	unsigned pending, target;
 	uint64_t deadline;
+	uint32_t hz[HAKIOS_MOTION_SENSORS], asked;      /* the rate each runs at, and the pending request's */
+	struct hub_clock clock[HAKIOS_MOTION_SENSORS];
 } hub;
+
+/* What the programs of the system want of the accelerometer and, in the next byte, of the gyroscope: 0 or 50, 100, 200 Hz. */
+static volatile uint32_t wanted_hz;
+
+static uint32_t
+slpi_hz(unsigned s)
+{
+	uint32_t hz = 0;
+
+	if (s == HAKIOS_MOTION_LIGHT) {
+		return slpi.light_hz;
+	}
+	if (slpi.faster && (s == HAKIOS_MOTION_ACCEL || s == HAKIOS_MOTION_GYRO)) {
+		hz = wanted_hz >> 8 * s & 0xff;
+	}
+	return hz ? hz : 50;
+}
 
 static void
 slpi_reset(void)
@@ -1187,7 +1236,7 @@ slpi_event(uint64_t low, uint64_t high, struct pr r, int *millilux)
 			for (unsigned j = 0; j < count; j++) {
 				if ((v[j] & 0x7f800000u) == 0x7f800000u) return;
 			}
-			keep_sample(s, timestamp, v, accuracy);
+			keep_sample_at(s, timestamp, hub_clock_at(&hub.clock[s], timestamp, mach_absolute_time()), v, accuracy);
 			if (s == HAKIOS_MOTION_LIGHT) {
 				long long lux = milli(v[0]);
 
@@ -1247,8 +1296,10 @@ slpi_complete(bool accepted)
 		hub.enabled &= ~bit;
 		ssc.motion.streaming &= ~bit;
 		ssc.motion.rate[s] = 0;
+		hub.hz[s] = 0;
 	} else {
 		hub.enabled |= bit;
+		hub.hz[s] = hub.asked;
 	}
 	hub.pending = 0;
 }
@@ -1342,13 +1393,13 @@ slpi_next(uint8_t frame[224], uint64_t now)
 			pb_varint(&p, s != HAKIOS_MOTION_LIGHT);     /* default_only */
 			pb_tag(&p, 3, 0);
 			pb_varint(&p, 1);                           /* register_updates */
-		} else if ((hub.enabled & bit) || slpi.use == HAKIOS_SSC_LOOK) {
+		} else if (((hub.enabled & bit) && hub.hz[s] == slpi_hz(s)) || slpi.use == HAKIOS_SSC_LOOK) {
 			continue;
 		} else if (s == HAKIOS_MOTION_LIGHT && !slpi.light_hz) {
 			message = MSG_ON_CHANGE;
 		} else {
-			uint32_t hz = s == HAKIOS_MOTION_LIGHT ? slpi.light_hz : 50;
-			unsigned exponent = 31u - (unsigned)__builtin_clz(hz);    /* 1..100 */
+			uint32_t hz = slpi_hz(s);       /* (of a stream that runs: it goes on at the new rate) */
+			unsigned exponent = 31u - (unsigned)__builtin_clz(hz);    /* 1..200 */
 
 			message = MSG_STREAM;
 			pb_fixed(&p, 1, ((exponent + 127) << 23) | ((hz << (23 - exponent)) & 0x7fffffu), 4);
@@ -1358,6 +1409,7 @@ slpi_next(uint8_t frame[224], uint64_t now)
 		if (p.overflow || !size) return 0;
 		hub.pending = message;
 		hub.target = s;
+		hub.asked = message == MSG_STREAM ? slpi_hz(s) : 0;
 		hub.deadline = now + 3000000000ull;
 		return size;
 	}
@@ -1424,14 +1476,17 @@ hakios_ssc_slpi_open(const struct hakios_qrtr_ops *ops, uint32_t light_hz, enum 
 		error = ENXIO;
 	} else {
 		uint32_t allowed = use == HAKIOS_SSC_LOOK ? ~0u : SLPI_STARTED_BITS;
-		uint32_t mag = 0;
+		uint32_t mag = 0, rate = 1;
 
+		/* Boot-arg motion_rate=0 keeps the K40's accelerometer and gyroscope at 50 Hz, whatever programs ask for (default 1: 100 and 200 Hz while one fuses them). */
+		PE_parse_boot_argn("motion_rate", &rate, sizeof(rate));
 		/* Boot-arg slpi_mag=1 enables the K40 magnetometer at 50 Hz on demand with slpi_step=8 (default off). */
 		if (use == HAKIOS_SSC_GIVE && PE_parse_boot_argn("slpi_mag", &mag, sizeof(mag)) && mag == 1) {
 			allowed |= 1u << HAKIOS_MOTION_MAG;
 		}
 		lck_mtx_lock(&ssc_lock);
 		slpi.allowed = allowed;
+		slpi.faster = use == HAKIOS_SSC_GIVE && rate != 0;
 		slpi.port = port;
 		slpi.ops = ops;
 		slpi.light_hz = light_hz;
@@ -1575,6 +1630,31 @@ sysctl_sensors_wanted SYSCTL_HANDLER_ARGS
 	return 0;
 }
 
+/* ... and how often, where more than 50 Hz can be had: a byte for the accelerometer, the next for the gyroscope. */
+static int
+sysctl_sensors_hz SYSCTL_HANDLER_ARGS
+{
+	int value = (int)wanted_hz, error;
+
+#pragma unused(oidp, arg1, arg2)
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (!slpi.faster) {
+		return ENOTSUP;
+	}
+	for (unsigned rest = (unsigned)value, i = 0; i < 2 || rest; i++, rest >>= 8) {
+		unsigned hz = rest & 0xff;
+
+		if (i >= 2 || (hz != 0 && hz != 50 && hz != 100 && hz != 200)) {
+			return EINVAL;
+		}
+	}
+	wanted_hz = (uint32_t)value;
+	return 0;
+}
+
 static int
 sysctl_motion_ring SYSCTL_HANDLER_ARGS
 {
@@ -1602,5 +1682,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, motion_ring, CTLTYPE_OPAQUE | CTLFLAG_RD | C
     sysctl_motion_ring, "S,hakios_motion_ring", "every sensor's last samples (struct hakios_motion_ring, sys/board/motion.h)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sensors_wanted, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_sensors_wanted, "I", "the sensors that are to stream, a bit each (sys/board/motion.h)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sensors_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    sysctl_sensors_hz, "I", "how often the accelerometer and, in the next byte, the gyroscope: 0 or 50, 100, 200 (sys/board/motion.h)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, motion, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_motion, "S,hakios_motion", "the motion sensors' latest samples (struct hakios_motion, sys/board/motion.h)");

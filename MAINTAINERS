@@ -196,6 +196,7 @@ T:	components/statusbar/native_layout_test.c
 T:	components/statusbar/dial_test.c
 T:	components/statusbar/app_motion_test.c
 T:	userland/userland/src/motion_fake_test.c
+T:	userland/userland/src/motion_pace_test.c
 T:	workbench/chrono_reply_test.c
 T:	workbench/poster_tmp_test.c
 T:	workbench/darwin_tools_test.py
