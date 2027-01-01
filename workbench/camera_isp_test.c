@@ -64,6 +64,7 @@ counted_free(void *p)
 #define malloc(n)       counted_malloc(n)
 #define calloc(n, s)    counted_calloc(n, s)
 #define free(p)         counted_free(p)
+#define ISP_GPU_REFERENCE
 #include "../components/camera/src/camera_isp.c"
 #undef malloc
 #undef calloc
@@ -613,7 +614,7 @@ scenario_cadence(void)
 #define ISP_GPU_HOST
 #include "../components/camera/src/camera_gpu_kernel.h"
 
-/* All four alternatives use the full groups from the device. Every
+/* Both zoom programs use the full groups from the device. Every
  * thread of the last four padded rows must return before reading input.
  * Compare the complete NV12 allocation including both pitches. */
 static void
@@ -621,19 +622,18 @@ try_pixels(const uint32_t *raw, const struct isp *isp, const struct hakios_camer
     const int *p, int *tables, const uint8_t *expected, uint8_t *out, int pitch)
 {
 	typedef void (*pair)(const uint32_t *, const int *, int, int, unsigned char *, unsigned char *, int);
-	const pair variants[] = { cam_b, cam_c, cam_d, cam_e };
+	const pair variants[CAM_PIPELINES] = { [CAM_C] = cam_c, [CAM_E] = cam_e };
 	CHECK(isp_gpu_tables(tables, isp, f), "texture views on shared storage");
 	tables[11] = p[11];
-	for (unsigned k = 0; k < 4; ++k) {
-		size_t yn = CAM_H * pitch, total = yn + yn / 2;
-		memset(out, 0xc2, total);
-		const int *args = (k & 1) ? tables : p;
-		for (int row = 0; row < 71*8; ++row)
-			for (int x = 0; x < 47*16; ++x)
-				variants[k](raw,args,x*2,row*2,out,out+yn,pitch);
-		CHECK(!memcmp(expected,out,total), "GPU variant %c, zoom %d, card %d", 'B'+k, (int)isp->zoom, p[11]);
-		variants[k](NULL,NULL,0,1128,NULL,NULL,0);
-	}
+	enum cam_program k = cam_program_for(isp->zoom);
+	CHECK(k == (isp->zoom == 1 ? CAM_C : CAM_E), "program for zoom %d", (int)isp->zoom);
+	size_t yn = CAM_H * pitch, total = yn + yn / 2;
+	memset(out, 0xc2, total);
+	for (int row = 0; row < 71*8; ++row)
+		for (int x = 0; x < 47*16; ++x)
+			variants[k](raw,tables,x*2,row*2,out,out+yn,pitch);
+	CHECK(!memcmp(expected,out,total), "GPU zoom %d, card %d", (int)isp->zoom, p[11]);
+	variants[k](NULL,NULL,0,1128,NULL,NULL,0);
 }
 
 static void
@@ -641,12 +641,13 @@ scenario_gpu(void)
 {
 	/* Check the actual command-side expression too. A macro argument
 	 * named x once replaced the component selector of the R32 load. */
-	CHECK(strstr(cam_gpu_source,"raw.read(uint2((a),(cy>>1))).x") &&
-	    strstr(cam_gpu_source,"raw.read(uint2((a+1),(cy>>1))).x"), "two packed reads use the first channel");
-	CHECK(strstr(cam_b_source,"tid.y >= 564u") && strstr(cam_c_source,"constant int *p") &&
-	    strstr(cam_c_source,"lut.read") && strstr(cam_d_source,"raw_two") && strstr(cam_e_source,"raw_two") &&
-	    strstr(cam_e_source,"rows.read") && strstr(cam_write_source,"uv.write") &&
-	    strstr(cam_read_source,"match[0]") && !strstr(cam_read_source,"luma.write"), "device variants and guarded probes");
+	CHECK(strstr(cam_c_source,"raw.read(uint2((a),(cy>>1))).x") &&
+	    strstr(cam_c_source,"raw.read(uint2((a+1),(cy>>1))).x"), "two packed reads use the first channel");
+	CHECK(strstr(cam_c_source,"tid.y >= 564u") && strstr(cam_c_source,"constant int *p") &&
+	    strstr(cam_c_source,"lut.read") && !strstr(cam_c_source,"raw_two") && strstr(cam_e_source,"raw_two") &&
+	    strstr(cam_e_source,"rows.read") && strstr(cam_e_source,"tid.y >= 564u"), "live texture paths");
+	CHECK(cam_program_for(1.5f) == CAM_PIPELINES && cam_program_for(0) == CAM_PIPELINES &&
+	    cam_program_for(NAN) == CAM_PIPELINES, "unsupported zoom stays on CPU");
 	enum { pitch = 1536, yn = CAM_H*pitch, total = yn + yn/2 };
 	struct hakios_camera_frame f = { .width=4000, .height=3000, .stride=5008, .format=1, .black=64 };
 	uint32_t *raw = malloc(5008*3000);

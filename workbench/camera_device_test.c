@@ -879,13 +879,12 @@ sysctlbyname(const char *key, void *dst, size_t *len, void *src, size_t size)
 static enum cam_result gpu_result;
 static bool gpu_late;
 static unsigned gpu_calls, gpu_warms;
-void cam_gpu_warm(bool trial) { (void)trial; ++gpu_warms; }
+void cam_gpu_warm(void) { ++gpu_warms; }
 enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const struct isp *isp, CVPixelBufferRef pb, int card,
-    unsigned step, const char **why, struct cam_gpu_time *t)
+    const char **why, struct cam_gpu_time *t)
 {
 	*t = (struct cam_gpu_time){0};
 	(void)isp;
-	t->trial = step;
 	if (fd != CAMERA_FD || !l || !loan_token || l->token != loan_token || l->address != raw_address ||
 	    !pb || pb->width != CAM_W || pb->height != CAM_H) ++bad_loan;
 	*why = "mock";
@@ -1422,7 +1421,7 @@ scenario_photo43(void)
 	    LIVE_REAR "alioth_cam_plan=1", LIVE_REAR "cam_step=0", LIVE_REAR "alioth_cam_bus=0" };
 	for (unsigned i = 0; i < sizeof(deny) / sizeof(*deny); ++i)
 		CHECK(!preview_gpu_mode(deny[i]), "no automatic lease outside real main");
-	const char *on = LIVE_REAR "cam_zoom=1 cam_isp4=1 cam_43=1 cam_ae30=3 cam_gpu_try=1";
+	const char *on = LIVE_REAR "cam_zoom=1 cam_isp4=1 cam_43=1 cam_ae30=3";
 #undef LIVE_REAR
 	const char *off[] = { on, "", "alioth_cam=1 cam=5 cam_43=0", "cam=5", "alioth_cam=1", "alioth_cam=1 cam=1",
 	    "alioth_cam=1 cam=5 cam_43=1 cam_43=0", "cam_43=0", "cam_43=2", "cam_43=1 cam_43=1", "xcam_43=1", "cam_43=01" };
@@ -1446,7 +1445,7 @@ scenario_photo43(void)
 	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1";
 	device_make();
 	CFDictionaryRef def = CFArrayGetValueAtIndex(stream_of(stream_back)->formats, 1);
-	CHECK(!stream_of(stream_back)->gpu_try && stream_of(stream_back)->gpu_preview == 1 && stream_of(stream_back)->ae30 == 3,
+	CHECK(stream_of(stream_back)->gpu_preview == 1 && stream_of(stream_back)->ae30 == 3,
 	    "GPU and continuous exposure on live main by default");
 	CHECK(dimension(def, CFSTR("SensorCropWidth")) == 4032 && dimension(def, CFSTR("SensorCropHeight")) == 3024,
 	    "K40 live rear sensor defaults to Photo aspect");
@@ -1471,7 +1470,7 @@ scenario_photo43(void)
 	struct stream *s = stream_of(stream_back);
 	CFArrayRef formats = NULL;
 	CHECK(!stream_copy_property(stream_back, CFSTR("SupportedFormatsArray"), NULL, &formats) &&
-	    CFArrayGetCount(formats) == 3 && s->preview4 && s->zoom_mode == 1 && s->ae30 == 3 && s->gpu_try, "three formats, preview and zoom intact");
+	    CFArrayGetCount(formats) == 3 && s->preview4 && s->zoom_mode == 1 && s->ae30 == 3, "three formats, preview and zoom intact");
 	CFDictionaryRef fes = CFArrayGetValueAtIndex(formats, 1);
 	CFDictionaryRef outputs = CFDictionaryGetValue(fes, CFSTR("SupportedOutputs"));
 	CFDictionaryRef still = CFDictionaryGetValue(outputs, CFSTR("StillImage"));
@@ -1718,34 +1717,6 @@ scenario_gpu_timing(void)
 static void
 scenario_gpu_cadence(void)
 {
-	struct preview_trial trial[2] = {0};
-	CHECK(!preview_trial_step(trial, 1.5f) && !preview_trial_step(trial, 0), "no fractional trial");
-	for (unsigned i = 1; i <= 1080; ++i) {
-		unsigned step = preview_trial_step(trial, 1);
-		unsigned which = (i-1)/60 % 6;
-		CHECK(i == step && cam_trial_pass(step) == which && cam_trial_turn(step) == (i-1)/360+1, "three turns");
-		CHECK(cam_trial_live(step) == (which == 5 ? 0 : which), "F always displays A");
-		CHECK(cam_trial_probe(step) == (which == 5 ? (i%2 ? CAM_READ : CAM_WRITE) : 0), "F alternates separate probes");
-		CHECK(cam_trial_tables(step) == (which == 2 || which == 4), "C/E tables only");
-		struct cam_gpu_time v = { .trial = step, .probe_ms = 1, .probe_ok = true };
-		preview_trial_measure(trial, &v, 1, 20000000);
-		if (i == 1) {
-			v.trial = 0;
-			preview_trial_measure(trial, &v, 1, 20000000);
-			CHECK(preview_trial_step(trial, 1) == 2, "unavailable trial never fills a bin");
-		}
-		CHECK(preview_trial_step(trial, 2) == 1, "independent zoom progress");
-		CHECK(trial[0].measure.bin[0].pictures == i % 60, "exact windows");
-		if (which == 5) CHECK(trial[0].probes[0]+trial[0].probes[1] == i%60, "scratch count");
-	}
-	CHECK(!preview_trial_step(trial, 1) && !cam_trial_live(0) && !cam_trial_probe(0), "A after three turns");
-	for (unsigned i = 1; i <= CAM_TRIAL; i++) {
-		struct cam_gpu_time t = { .trial = preview_trial_step(trial, 2) };
-		CHECK(t.trial == i, "second crop starts at A and takes exactly three turns");
-		preview_trial_measure(trial, &t, 2, 16000000);
-		CHECK(!preview_trial_step(trial, 1), "first crop stays done");
-	}
-	CHECK(!preview_trial_step(trial, 2) && !trial[1].probes[0] && !trial[1].probes[1], "no fabricated samples");
 	struct preview_gpu_watch g = {0};
 	const uint64_t now = 7000000000ull, period = 34880000;
 	preview_gpu_completed(&g, now, 40640000, period);

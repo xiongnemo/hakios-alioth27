@@ -190,8 +190,6 @@ arcturus_engine_kernel *arcturus_engine_kernel_compile_bitcode_stage_in(const vo
     const arcturus_engine_constant *constants, unsigned count, const arcturus_engine_stage_in *stage_in);
 void arcturus_engine_kernel_free(arcturus_engine_kernel *kernel);
 const char *arcturus_engine_kernel_name(arcturus_engine_kernel *kernel);
-/* For the K40 camera trial only. Returns 1 on a complete line for a known test function. */
-int arcturus_engine_camera_stats(arcturus_engine_kernel *kernel, const char *name, char *line, size_t capacity);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
  * lays it out: every member the set declares, in id order, its [[id(n)]] into IDS and its byte offset into OFFSETS (at
  * most MAX of them). Returns how many members the set has -- more than MAX means the arrays were too short -- or -1 with

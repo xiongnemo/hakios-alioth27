@@ -540,7 +540,6 @@ struct stream {
 	CFStringRef     port;
 	bool            preview4;
 	unsigned        ae30, gpu_preview;
-	bool            gpu_try;
 	uint64_t        render_wall, render_busy, render_cpu_ns;
 	unsigned        render_four;    /* complete conversions during this timing window */
 	bool            main_only;      /* IMX582 live, no switch or lens motor */
@@ -1214,7 +1213,6 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	test_card = preview_option(args, "camera_card", 1) != 0;
 	if (test_card) say("camera_card=1: a test card in place of the moving picture");
 	s->gpu_preview = preview_gpu_mode(args);
-	s->gpu_try = s->gpu_preview == 1 && preview_option(args, "cam_gpu_try", 1);
 #ifdef HAKIOS_IOS27
 	s->photo_trace = preview_option(args, "cam_photo_trace", 1);
 #endif
@@ -1265,7 +1263,7 @@ lease_time(struct lease_times *t, const struct hakios_camera_frame *f, uint64_t 
  * pipeline warmup or intermediate zoom converted on CPU is not a fast GPU
  * frame. Neither is an unconfirmed command a performance fallback. */
 struct preview_gpu_bin {
-	unsigned pictures, sampled, trial;
+	unsigned pictures, sampled;
 	double import_ms, wait_ms;
 	double before_ms, submit_ms, queue_ms, gpu_ms, dispatch_ms, told_ms;
 };
@@ -1298,7 +1296,6 @@ preview_gpu_measure(struct preview_gpu_watch *g, const struct cam_gpu_time *t, f
 	    t->end <= t->told && t->dispatch_ms > 0 && t->dispatch_ms <= (t->told - t->submit) * 1000;
 	for (;;) {
 		b->pictures++;
-		if (t->trial) b->trial = t->trial; /* exclude mixed windows from baseline means */
 		b->import_ms += t->import_ms;
 		b->wait_ms += (t->told - t->commit) * 1000;
 		if (sampled) {
@@ -1319,13 +1316,7 @@ static void
 preview_gpu_times(const struct preview_gpu_bin *b, unsigned zoom, uint32_t fence, bool peak)
 {
 	if (!b->pictures) return;
-	char labelled[48];
 	const char *what = peak ? "peak" : "mean";
-	if (b->trial) {
-		snprintf(labelled, sizeof(labelled), "%s try=%c turn=%u", what,
-		    'A' + cam_trial_pass(b->trial), cam_trial_turn(b->trial));
-		what = labelled;
-	}
 	unsigned n = b->sampled;
 	if (!n) {
 		say("cam-gpu %s %ux q=%u n=%u sampled=0 ms import=%.2f wait=%.2f no GPU stamps",
@@ -1335,49 +1326,6 @@ preview_gpu_times(const struct preview_gpu_bin *b, unsigned zoom, uint32_t fence
 	say("cam-gpu %s %ux q=%u n=%u sampled=%u ms import=%.2f wait=%.2f before=%.2f submit=%.2f queue=%.2f gpu=%.2f dispatch=%.2f told=%.2f",
 	    what, zoom, fence, b->pictures, n, b->import_ms / b->pictures, b->wait_ms / b->pictures,
 	    b->before_ms / n, b->submit_ms / n, b->queue_ms / n, b->gpu_ms / n, b->dispatch_ms / n, b->told_ms / n);
-}
-
-/* Count only completed live dispatches. Keep one window per crop, so
- * zoom changes, stills, stream restarts and the 5 s retry cannot mix
- * two pipelines. Only the joined main-camera worker owns this state. */
-struct preview_trial {
-	struct preview_gpu_watch measure;
-	unsigned count, probes[2];
-	double ms[2];
-};
-static struct preview_trial gpu_trials[2];
-
-static unsigned
-preview_trial_step(const struct preview_trial *trials, float zoom)
-{
-	if (zoom != 1 && zoom != 2) return 0;
-	unsigned n = trials[zoom == 2].count;
-	return n < CAM_TRIAL ? n+1 : 0;
-}
-
-static void
-preview_trial_measure(struct preview_trial *trials, const struct cam_gpu_time *t, float zoom, uint64_t wall)
-{
-	if (!t->trial || t->trial != preview_trial_step(trials, zoom)) return;
-	struct preview_trial *b = &trials[zoom == 2];
-	preview_gpu_measure(&b->measure, t, zoom, wall);
-	unsigned probe = cam_trial_probe(t->trial);
-	if (probe && t->probe_ok) {
-		b->probes[probe-CAM_READ]++;
-		b->ms[probe-CAM_READ] += t->probe_ms;
-	}
-	if (++b->count % CAM_WINDOW) return;
-	preview_gpu_times(&b->measure.bin[zoom == 2], (unsigned)zoom, 0, false);
-	if (probe) {
-		unsigned nr = b->probes[0], nw = b->probes[1];
-		say("cam-gpu scratch try=F turn=%u %ux read=%u/30 dispatch=%.3f write=%u/30 dispatch=%.3f ms",
-		    cam_trial_turn(t->trial), (unsigned)zoom, nr, nr ? b->ms[0]/nr : -1.,
-		    nw, nw ? b->ms[1]/nw : -1.);
-	}
-	b->measure = (struct preview_gpu_watch){0};
-	b->probes[0] = b->probes[1] = 0;
-	b->ms[0] = b->ms[1] = 0;
-	if (b->count == CAM_TRIAL) say("cam-gpu trials done %ux, baseline restored", (unsigned)zoom);
 }
 
 static bool
@@ -1397,8 +1345,8 @@ preview_gpu_report(struct preview_gpu_watch *g)
 	say("cam-gpu late=%u of %u longest=%u rolling=%u/%u peak_ms=%.2f%s",
 	    g->missed, g->pictures, g->longest, g->late, g->valid, g->peak_ns / 1e6,
 	    g->retry_ns ? " CPU for 5 s" : "");
-	if (!g->bin[0].trial) preview_gpu_times(&g->bin[0], 1, 0, false);
-	if (!g->bin[1].trial) preview_gpu_times(&g->bin[1], 2, 0, false);
+	preview_gpu_times(&g->bin[0], 1, 0, false);
+	preview_gpu_times(&g->bin[1], 2, 0, false);
 	preview_gpu_times(&g->peak, g->peak_zoom, g->peak_fence, true);
 	memset(g->bin, 0, sizeof(g->bin));
 	g->peak = (struct preview_gpu_bin){0};
@@ -1772,9 +1720,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		/* Match draw_card even after a CPU still, dropped frames or warmup.
 		 * Zero means off, otherwise one plus the bar's first column. */
 		int card = test_card ? 1 + (int)(out->delivered * 48 % width) : 0;
-		unsigned step = s->gpu_try ? preview_trial_step(gpu_trials, isp->zoom) : 0;
 		pthread_mutex_unlock(&s->lock);
-		enum cam_result result = cam_gpu_run(preview->fd, preview->loan, isp, pb, card, step, &why, &preview->timing);
+		enum cam_result result = cam_gpu_run(preview->fd, preview->loan, isp, pb, card, &why, &preview->timing);
 		pthread_mutex_lock(&s->lock);
 		preview->changed = !s->graph_running || config != out->config || handler != out->handler;
 		CFRelease(config);
@@ -2367,7 +2314,7 @@ worker(void *context)
 #ifdef HAKIOS_IOS27
 	struct preview_gpu_watch watch = {0};
 	bool gpu_preview = s->main_only && s->gpu_preview == 1;
-	if (gpu_preview) cam_gpu_warm(s->gpu_try);
+	if (gpu_preview) cam_gpu_warm();
 #endif
 	unsigned trace_frames = 0;
 	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;
@@ -2615,8 +2562,6 @@ worker(void *context)
 #ifdef HAKIOS_IOS27
 		if (primary.paths == ISP_GPU) {
 			uint64_t wall = primary.wall * tb.numer / tb.denom;
-			if (primary.timing.trial)
-				preview_trial_measure(gpu_trials, &primary.timing, isp.zoom, wall);
 			preview_gpu_measure(&watch, &primary.timing, isp.zoom, wall);
 			preview_gpu_completed(&watch, clock_gettime_nsec_np(CLOCK_MONOTONIC),
 			    wall, (uint64_t)f->frame_lines * f->line_ns);

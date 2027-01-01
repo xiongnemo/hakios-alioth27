@@ -1,5 +1,5 @@
 /* Expand one integer program as C in the pixel tests and as MSL for
- * the device. Only A is compiled on the phone in ordinary operation.
+ * the device. A is only a reference for the host.
  * One R32Uint row is four RAW scanlines, padding included. */
 #include "camera_gpu.h"
 #include "camera_gpu_raw.h"
@@ -46,28 +46,15 @@ static inline isp_i4 isp_gpu_texel(const int *p) { return (isp_i4){p[0], p[1], p
 #define ISP_GAMMA(i) int(lut.read(uint2((i)&63,(i)>>6)).x)
 #endif
 
-#define ISP_SOURCE cam_gpu_source
 #ifdef ISP_GPU_HOST
 #define ISP_NAME isp_gpu_pair
-#else
-#define ISP_NAME cam_raw
-#endif
 #define ISP_VERSION 0
 #include "camera_gpu_pair.h"
-
-#define ISP_SOURCE cam_b_source
-#define ISP_NAME cam_b
-#define ISP_VERSION 1
-#include "camera_gpu_pair.h"
+#endif
 
 #define ISP_SOURCE cam_c_source
 #define ISP_NAME cam_c
 #define ISP_VERSION 2
-#include "camera_gpu_pair.h"
-
-#define ISP_SOURCE cam_d_source
-#define ISP_NAME cam_d
-#define ISP_VERSION 3
 #include "camera_gpu_pair.h"
 
 #define ISP_SOURCE cam_e_source
@@ -76,45 +63,6 @@ static inline isp_i4 isp_gpu_texel(const int *p) { return (isp_i4){p[0], p[1], p
 #include "camera_gpu_pair.h"
 
 #ifndef ISP_GPU_HOST
-/* F. Only the private scratch views are ever bound for output. An
- * externally supplied impossible match keeps the RAW loads live. No
- * pixel is written on the read probe (match[0] = 65536). */
-#define ISP_SOURCE cam_read_source
-ISP_PROGRAM(
-kernel void cam_read(ISP_IN raw [[texture(0)]], ISP_OUT scratch [[texture(1)]],
-    device const int *p [[buffer(0)]], constant int *match [[buffer(1)]], uint2 tid [[thread_position_in_grid]]) {
-	ISP_COORD
-	unsigned sum = 0;
-	int linear = p[10];
-	for (int j = 0; j < 2; ++j) {
-		for (int i = 0; i < 2; ++i) {
-			for (int dy = 0; dy <= linear; ++dy) {
-				int cy = p[6032+(y+j)*53] + dy;
-				for (int dx = 0; dx <= linear; ++dx) {
-					int cx = p[16+(x+i)*4] + dx;
-					int a = (cy & 1)*2504 + (((cx>>1)*5)>>2);
-					sum += ISP_LOAD(a,cy>>1) + ISP_LOAD(a+1,cy>>1);
-					sum += ISP_LOAD(a+1252,cy>>1) + ISP_LOAD(a+1253,cy>>1);
-				}
-			}
-		}
-	}
-	if ((sum & 65535u) == uint(match[0])) scratch.write(uint4(0,0,0,0),tid);
-}
-)
-#undef ISP_SOURCE
-#define ISP_SOURCE cam_write_source
-ISP_PROGRAM(
-kernel void cam_write(ISP_OUT luma [[texture(1)]], ISP_OUT uv [[texture(2)]], uint2 tid [[thread_position_in_grid]]) {
-	ISP_COORD
-	ISP_LUMA(x,y,90);
-	ISP_LUMA(x+1,y,90);
-	ISP_LUMA(x,y+1,90);
-	ISP_LUMA(x+1,y+1,90);
-	ISP_UV(128,128);
-}
-)
-#undef ISP_SOURCE
 #undef ISP_OUT
 #undef ISP_IN
 #undef ISP_STRINGIFY

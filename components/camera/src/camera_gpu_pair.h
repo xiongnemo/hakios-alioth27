@@ -1,5 +1,5 @@
-/* Template, intentionally included once per pipeline. A = original,
- * B = larger group, C = B + textures, D = B + shared RAW words, E = both. */
+/* Template, intentionally included once per pipeline. A is the host baseline.
+ * C and E read table textures. E also reuses RAW words for the 2x crop. */
 #if ISP_VERSION == 2 || ISP_VERSION == 4
 #define ISP_BINDINGS constant int *p [[buffer(0)]], ISP_IN columns [[texture(3)]], ISP_IN rows [[texture(4)]], ISP_IN lut [[texture(5)]],
 #define ISP_TABLES \
@@ -37,7 +37,7 @@
 #define ISP_BASES ISP_RAW_PREP(p[16+x*4],p[16+(x+1)*4],p[6032+y*53],p[6032+(y+1)*53],linear)
 #endif
 
-#if ISP_VERSION >= 3
+#if ISP_VERSION == 4
 #define ISP_PREP ISP_BASES
 #define ISP_UNPACK int cx = ISP_X + dx; int b[4]; ISP_RAW_UNPACK(cx,cy,b)
 #else

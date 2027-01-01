@@ -1674,12 +1674,14 @@ gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f, b
 	return true;
 }
 
+#ifdef ISP_GPU_REFERENCE
 bool
 isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
 {
 	return gpu_params(p, isp, f, false);
 }
 
+#endif
 bool
 isp_gpu_tables(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
 {

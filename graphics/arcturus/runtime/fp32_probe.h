@@ -138,14 +138,6 @@ hm_camera_raw_requested(uint32_t chip, const char *name, const char *args)
 	       hm_device_option(args, "cam_gpu", &value, &length) && (!value || (length == 1 && *value == '1'));
 }
 
-static inline bool
-hm_camera_counts_requested(bool raw, const char *args)
-{
-	const char *value;
-	size_t length;
-	return raw && hm_device_option(args, "cam_gpu_try", &value, &length) && length == 1 && *value == '1';
-}
-
 /* Value 1 is the original unrestricted experiment. Only the exact K40
  * window server may opt in to the checked draw or its observe-only twin. */
 enum hm_luma_mode { HM_LUMA_OFF, HM_LUMA_ALL, HM_LUMA_OBSERVE, HM_LUMA_CHECKED };

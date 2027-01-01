@@ -12,6 +12,15 @@ enum {
 	CAM_ROW_INTS = 20 * 4,
 	CAM_LUT = CAM_Y + CAM_H * CAM_ROW_INTS, CAM_TEXTURE_WORDS = CAM_LUT + 4096/4
 };
+/* One choice per picture. The two pipelines share their bindings and
+ * are built together before the first GPU picture. */
+enum cam_program { CAM_C, CAM_E, CAM_PIPELINES };
+static inline enum cam_program cam_program_for(float zoom)
+{
+	return zoom == 1 ? CAM_C : zoom == 2 ? CAM_E : CAM_PIPELINES;
+}
+#ifdef ISP_GPU_REFERENCE
 bool isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f);
+#endif
 bool isp_gpu_tables(int *p, const struct isp *isp, const struct hakios_camera_frame *f);
 #endif
