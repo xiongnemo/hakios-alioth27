@@ -1445,10 +1445,26 @@ scenario_photo43(void)
 	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1";
 	device_make();
 	CFDictionaryRef def = CFArrayGetValueAtIndex(stream_of(stream_back)->formats, 1);
-	CHECK(stream_of(stream_back)->gpu_preview == 1 && !stream_of(stream_back)->ae30, "GPU default, ordinary exposure");
+	CHECK(stream_of(stream_back)->gpu_preview == 1 && stream_of(stream_back)->ae30 == 3,
+	    "GPU and continuous exposure on live main by default");
 	CHECK(dimension(def, CFSTR("SensorCropWidth")) == 4032 && dimension(def, CFSTR("SensorCropHeight")) == 3024,
 	    "K40 live rear sensor defaults to Photo aspect");
 	device_end();
+	const char *cadence[] = {
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_ae30=0",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_ae30=1",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_ae30=2",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_ae30=3",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_lens=1",
+	    "alioth_cam=1 cam=5 cam_fake=1", "alioth_cam=1 cam=4 alioth_cam_nom=1",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_ae30=1 cam_ae30=3"
+	};
+	for (unsigned i = 0; i < sizeof(cadence)/sizeof(*cadence); ++i) {
+		camera_args = cadence[i];
+		device_make();
+		CHECK(stream_of(stream_back)->ae30 == (i < 4 ? i : 0), "cadence choice %u", i);
+		device_end();
+	}
 	camera_args = on;
 	device_make();
 	struct stream *s = stream_of(stream_back);
@@ -1580,7 +1596,7 @@ scenario_imx582(void)
 	check_zoom_points(s);
 	unsigned mode = strstr(camera_args, "cam_gpu=2") ? 2 :
 	    (strstr(camera_args, "alioth_cam=1") && !strstr(camera_args, "cam_gpu=0"));
-	CHECK(!s->preview4 && !s->ae30 && s->gpu_preview == mode, "GPU default, opt out and timing only");
+	CHECK(!s->preview4 && s->ae30 == (strstr(camera_args, "alioth_cam=1") ? 3u : 0u) && s->gpu_preview == mode, "GPU default, opt out and timing only");
 	CHECK(preview_option("cam=5 cam_ae30=1 cam_isp4=1", "cam_ae30", 3) == 1 &&
 	    preview_option("cam_ae30=2", "cam_ae30", 3) == 2 && preview_option("cam_ae30=3", "cam_ae30", 3) == 3 &&
 	    !preview_option("cam_ae30=4", "cam_ae30", 3) &&

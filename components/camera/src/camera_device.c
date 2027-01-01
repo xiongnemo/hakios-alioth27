@@ -1166,8 +1166,8 @@ preview_option(const char *args, const char *key, unsigned limit)
 	return preview_option_or(args, key, limit, 0);
 }
 
-static unsigned
-preview_gpu_mode(const char *args)
+static bool
+preview_live_main(const char *args)
 {
 	static const char *const zero[] = { "cam_fake", "cam_lens", "cam_bars" };
 	static const char *const excluded[] = { "cam_step", "alioth_cam_plan", "alioth_cam_bus", "alioth_cam_gcc" };
@@ -1178,7 +1178,13 @@ preview_gpu_mode(const char *args)
 		if (!preview_digit(args, zero[i], 0, &value)) return 0;
 	for (unsigned i = 0; i < sizeof(excluded) / sizeof(*excluded); ++i)
 		if (!preview_digit(args, excluded[i], 0, NULL)) return 0;
-	return preview_option_or(args, "cam_gpu", 2, 1);
+	return true;
+}
+
+static unsigned
+preview_gpu_mode(const char *args)
+{
+	return preview_live_main(args) ? preview_option_or(args, "cam_gpu", 2, 1) : 0;
 }
 
 static bool
@@ -1203,7 +1209,7 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0)) return;
 #endif
 	s->preview4 = preview4_requested(args);
-	s->ae30 = preview_option(args, "cam_ae30", 3);
+	s->ae30 = preview_option_or(args, "cam_ae30", 3, preview_live_main(args) ? 3 : 0);
 	test_card = preview_option(args, "camera_card", 1) != 0;
 	if (test_card) say("camera_card=1: a test card in place of the moving picture");
 	s->gpu_preview = preview_gpu_mode(args);
