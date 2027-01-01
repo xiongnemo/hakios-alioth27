@@ -362,6 +362,7 @@ ac_supply_off(struct alioth_cam_power *p, unsigned i)
 	if (s->kind != AC_VIO) return ac_dig(p, s, false);
 	return !p->vio_set || ac_rail(p, s, p->vio, p->observer, &p->vio_set, false);
 }
+
 static bool
 ac_power_chip(struct alioth_cam_power *p)
 {

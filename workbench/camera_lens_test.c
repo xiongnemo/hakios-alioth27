@@ -223,6 +223,14 @@ static uint32_t votes[3][3];                            /* ldoc2, ldoc3, ldoc5: 
 static unsigned vote_count[3], withdrawn[3];
 static const char *const rail_name[3] = { "ldoc2", "ldoc3", "ldoc5" };
 static int silent_rail = -1;                            /* a rail whose request RPMh never answers */
+static int shown_rail = -1;                             /* a rail the PMIC arbiter has a channel for (this phone's firmware has none) */
+static uint32_t others_mv;                              /* ... and what somebody else has it at, 0: nobody does */
+
+static uint32_t
+rail_mv(unsigned r)
+{
+	return votes[r][1] ? votes[r][0] : (int)r == shown_rail ? others_mv : 0;
+}
 static uint64_t pm_awake_at;
 
 static uint32_t
@@ -235,7 +243,7 @@ supply_mv(unsigned i)
 	}
 	for (unsigned r = 0; r < 3; r++) {
 		if (lens->supply[i].rail && !strcmp(rail_name[r], lens->supply[i].rail)) {
-			return votes[r][1] ? votes[r][0] : 0;
+			return rail_mv(r);
 		}
 	}
 	return lens->supply[i].mv;
@@ -934,6 +942,23 @@ ife_wr(vm_offset_t a, uint32_t v)
 	stream_changed();
 }
 
+/* the arbiter, and its seventh channel: the rail shown, its status, its enable and its set point as the PMIC has them */
+#define ARB_AT          0xc440000ul
+#define SHOWN_AT        (0xe600000ul + 0x80 * 7)
+
+static void
+shown_asked(uint32_t command)
+{
+	unsigned reg = command >> 4 & 0xff;
+	uint32_t mv = rail_mv((unsigned)shown_rail);
+
+	if (!(command & 1u << 27)) {
+		amiss("the PMIC written through a channel for looking", command);
+	}
+	*cell(SHOWN_AT + 0x18) = reg == 0x40 ? mv : reg == 0x46 || reg == 0x08 ? (mv ? 0x80 : 0) : 0xff;
+	*cell(SHOWN_AT + 0x08) = 1;
+}
+
 /* ---- every access ------------------------------------------------------------------------------------------------------- */
 
 static uint32_t
@@ -968,8 +993,11 @@ model_rd(vm_offset_t a)
 	if (a >= SMMU_AT && a < SMMU_AT + 0x100000) {
 		return *cell(a);
 	}
-	if ((a >= 0xc440000 && a < 0xc441100) || (a >= 0xc40a000 && a < 0xc40b000)) {
-		return *cell(a);        /* (the arbiter: no channel of the supplies, as the phone's firmware has it) */
+	if (a == ARB_AT + 0x900 + 4 * 7 && shown_rail >= 0) {
+		return (const uint32_t[]){ 0x441, 0x442, 0x444 }[shown_rail] << 8;
+	}
+	if ((a >= ARB_AT && a < ARB_AT + 0x1100) || (a >= 0xc40a000 && a < 0xc40b000) || (a >= SHOWN_AT && a < SHOWN_AT + 0x80)) {
+		return *cell(a);        /* (the arbiter: no channel of the supplies, unless a scenario says so) */
 	}
 	amiss("a register nobody knows, read", a);
 	return 0;
@@ -1009,6 +1037,8 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 		(void)model_rd(a);
 		*cell(a) = v;
 		stream_changed();
+	} else if (a == SHOWN_AT && shown_rail >= 0) {
+		shown_asked(v);
 	} else if (a >= SMMU_AT && a < SMMU_AT + 0x100000) {
 		if ((a & 0xfff) == SMMU_CB_FSR && a >= SMMU_AT + PAGES * 4096ul) {
 			*cell(a) &= ~v;
@@ -1291,6 +1321,42 @@ silent_panel(void)
 	CHECK(!power_on(&p, 3) && !p.verified, "taken");
 	stopped("RPMh did not take a rail");
 	CHECK(vote_count[0] == 1 && !withdrawn[0] && !faults, "L2: %u requests, %u of them off", vote_count[0], withdrawn[0]);
+}
+
+/* A phone whose arbiter shows the rails. VDIG on already at the sensor's voltage is somebody's: not asked for, not let go.
+ * Off, it is asked for and seen to be on and off again; at another voltage, and for L5 on at all, the sensor stays off. */
+static void
+rails_shown(void)
+{
+	static const struct { unsigned module; int rail; uint32_t others; bool up, asked; } cases[] = {
+		{ 2, 1, 1200, true, false }, { 2, 1, 0, true, true }, { 2, 1, 1304, false, false },
+		{ 3, 0, 1200, true, false }, { 3, 0, 0, true, true }, { 3, 0, 1304, false, false },
+		{ 1, 2, 1800, false, false }, { 1, 2, 0, true, true },
+	};
+
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct alioth_cam_power p = { 0 };
+		const unsigned r = (unsigned)cases[i].rail;
+
+		memset(votes, 0, sizeof(votes));
+		memset(vote_count, 0, sizeof(vote_count));
+		memset(withdrawn, 0, sizeof(withdrawn));
+		happenings = 0;
+		shown_rail = cases[i].rail;
+		others_mv = cases[i].others;
+		CHECK(power_on(&p, cases[i].module) == cases[i].up, "case %u: %s", i, p.why ? p.why : "up");
+		CHECK((vote_count[r] != 0) == cases[i].asked, "case %u: %u requests", i, vote_count[r]);
+		CHECK(p.dig_found == (cases[i].up && cases[i].others == 1200), "case %u: found %u", i, p.dig_found);
+		if (cases[i].up) {
+			CHECK(in_order(0, lens->up, cases[i].others != 0, "up") == happenings && alioth_cam_power_off(&p), "case %u: other steps", i);
+		}
+		CHECK(p.restored && rail_mv(r) == (r == 0 && cases[i].asked ? 1200 : cases[i].others), "case %u: left at %u mV", i, rail_mv(r));
+		all_back();
+	}
+	CHECK(logged("ldoc3=1200mV-on-already") && logged("ldoc2=1200mV-on-already") && logged("ldoc3=1200mV-register-ready") &&
+	    logged("IMX355 stopped: VDIG's rail is on, and not as the sensor has it") && logged("S5K3T2 stopped: ldoc5 unknown, or on already"),
+	    "not said:\n%s", log_text);
+	CHECK(!faults, "%u faults", faults);
 }
 
 /* a clock, a pin or an LDO that is somebody's already is not taken over, and nothing of the sensor's is switched */
@@ -1613,7 +1679,7 @@ main(int argc, char **argv)
 		{ "main_power", main_power }, { "main_tables", main_tables }, { "main_inside", main_inside }, { "main_frames", main_frames },
 		{ "main_live", main_live }, { "main_leaving", main_leaving }, { "front_power", front_power }, { "ultra_power", ultra_power },
 		{ "macro_power", macro_power }, { "other_sensor", other_sensor }, { "silent_digital", silent_digital },
-		{ "silent_panel", silent_panel }, { "in_use", in_use }, { "front_identified", front_identified },
+		{ "silent_panel", silent_panel }, { "rails_shown", rails_shown }, { "in_use", in_use }, { "front_identified", front_identified },
 		{ "ultra_identified", ultra_identified }, { "macro_identified", macro_identified }, { "front_set_up", front_set_up },
 		{ "ultra_set_up", ultra_set_up }, { "macro_set_up", macro_set_up }, { "main_bars", main_bars }, { "front_bars", front_bars },
 		{ "ultra_bars", ultra_bars }, { "macro_bars", macro_bars }, { "front_picture", front_picture }, { "ultra_picture", ultra_picture },
