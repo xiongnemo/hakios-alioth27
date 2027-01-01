@@ -13,6 +13,7 @@
 
 #include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/fake_gpu.hpp"
+#include "submit_capture.hpp"
 #include "test.hpp"
 
 namespace {
@@ -2083,4 +2084,233 @@ TEST(c_api_fence_timeout_survives_recovery_and_the_next_submission) {
         arcturus_engine_queue_free(queue);
         arcturus_engine_close(device);
     }
+}
+
+// --- metal_recorder: arcturus_engine_queue_set_deferred's 2 --------------------------------------------------------------
+
+namespace {
+// a model whose submissions wait: each for DELAY, and all until they are let go
+struct SlowSubmit : arcturus::engine::FakeGpu {
+    std::atomic<int> delayMs{0};
+    std::atomic<bool> held{false};
+    int call(uint32_t request, void* data, size_t size) override {
+        if (request == arcturus::engine::kGemSubmit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs.load()));
+            while (held.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return FakeGpu::call(request, data, size);
+    }
+};
+
+// What the window server's buffers are made of: draws of a few programs by turns, indexed and not, with and without a
+// viewport, a scissor, textures and blending, in passes into two targets.
+struct RecorderRig {
+    arcturus_engine_device* d;
+    arcturus_engine_queue* q;
+    arcturus_engine_texture *a, *b, *image;
+    arcturus_engine_buffer* data;
+    arcturus_engine_sampler* smp;
+    arcturus_engine_program *flat, *tex;
+    RecorderRig(std::unique_ptr<arcturus::engine::FakeGpu> model, int mode) {
+        d = arcturus::engine::openFakeDevice(std::move(model));
+        q = arcturus_engine_queue_new(d);
+        arcturus_engine_queue_set_deferred(q, mode);
+        const unsigned use = ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET | 1;
+        a = arcturus_engine_texture_new(d, 2, 70, 64, 64, use);
+        b = arcturus_engine_texture_new(d, 2, 70, 96, 32, use);
+        image = arcturus_engine_texture_new(d, 2, 70, 16, 16, 1);
+        data = arcturus_engine_buffer_new(d, 65536);
+        memset(arcturus_engine_buffer_contents(data), 0, 65536);
+        arcturus_engine_sampler_desc s{};
+        s.normalized_coordinates = 1;
+        s.lod_max_clamp = 16;
+        s.max_anisotropy = 1;
+        smp = arcturus_engine_sampler_new(d, &s);
+        const auto made = [](const char* vs, const char* fs) {
+            const auto v = readFile(vs), f = readFile(fs);
+            return arcturus_engine_program_new_bitcode(v.data(), v.size(), f.data(), f.size(), 70);
+        };
+        flat = made("out/host/kernels/tri_upos_vs.bc", "out/host/kernels/tri_flat_fs.bc");
+        tex = made("out/host/kernels/tri_color_vs.bc", "out/host/kernels/tri_tex_fs.bc");
+        CHECK(a && b && image && data && smp && flat && tex);
+        if (tex) arcturus_engine_program_set_blend(tex, 1, 0, 0, 1, 5, 1, 5, 15);
+    }
+    arcturus_engine_cb* record(unsigned draws, bool here = false) {
+        auto* cb = arcturus_engine_cb_new(q);
+        if (here) arcturus_engine_cb_keep_here(cb);
+        arcturus_engine_render_pass pass{};
+        for (unsigned i = 0; i < draws; i++) {
+            if (i % 9 == 0) {
+                pass = arcturus_engine_render_pass{};
+                pass.color0 = i % 2 ? a : b;
+                pass.load_action = 2;
+                pass.store_action = 1;
+                pass.clear_color[i % 3] = 1;
+            }
+            const arcturus_engine_viewport vp{0, 0, 32.0 + i % 7, 32, 0, 1};
+            const arcturus_engine_scissor sc{i % 5, i % 3, 8 + i % 11, 9};
+            arcturus_engine_buffer* buffers[2] = {data, i % 4 ? data : nullptr};
+            const uint64_t offsets[2] = {256ull * i, 512ull * i};
+            auto* p = i % 3 ? flat : tex;
+            const unsigned images = i % 3 ? 0 : 1;
+            const auto* v = i % 2 ? &vp : nullptr;
+            const auto* s = i % 4 == 2 ? &sc : nullptr;
+            const int r = i % 5 == 4
+                ? arcturus_engine_cb_draw_indexed(cb, p, &pass, v, s, 3, 6, i & 1, data, 64 * i, 1 + i % 2, int(i), i, buffers, offsets, 1 + i % 2, nullptr,
+                                                  nullptr, 0, &image, images, &smp, images)
+                : arcturus_engine_cb_draw3(cb, p, &pass, v, s, 3, i, 3, 1, i % 3, buffers, offsets, 1 + i % 2, i % 2 ? buffers : nullptr, i % 2 ? offsets : nullptr,
+                                           i % 2, &image, images, &smp, images);
+            CHECK_EQ(r, 0);
+            pass.load_action = 1;
+        }
+        return cb;
+    }
+    ~RecorderRig() {
+        for (auto* t : {a, b, image}) arcturus_engine_texture_free(t);
+        arcturus_engine_sampler_free(smp);
+        arcturus_engine_buffer_free(data);
+        arcturus_engine_program_free(flat);
+        arcturus_engine_program_free(tex);
+        arcturus_engine_queue_free(q);
+        arcturus_engine_close(d);
+    }
+};
+}  // namespace
+
+// The recorder makes the very submission the caller's thread would have made, every byte of it: the draws' copies are used
+// again and again, and whatever a draw leaves unset must not be what an earlier one had there.
+TEST(c_api_a_recorded_buffer_is_the_callers_own_to_the_byte) {
+    if (!arcturus_engine_has_compiler()) return;
+    std::vector<uint8_t> was;
+    for (int mode : {0, 1, 2}) {
+        FILE* file = std::tmpfile();
+        CHECK(file != nullptr);
+        if (file == nullptr) return;
+        {
+            RecorderRig r(std::make_unique<Capture>(file), mode);
+            arcturus_engine_cb_free(r.record(75));   // (told and never committed: their copies are the next draws', last first)
+            auto* cb = r.record(90);
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+            CHECK_EQ(arcturus_engine_cb_skipped(cb, nullptr), 0u);
+            unsigned passes = 0, draws = 0;
+            arcturus_engine_cb_counts(cb, &passes, &draws, nullptr, nullptr, nullptr);
+            CHECK_EQ(draws, 90u);
+            CHECK_EQ(passes, 10u);
+            arcturus_engine_cb_free(cb);
+        }
+        std::vector<uint8_t> now(size_t(std::ftell(file)));
+        std::rewind(file);
+        CHECK_EQ(std::fread(now.data(), 1, now.size(), file), now.size());
+        std::fclose(file);
+        CHECK(now.size() > 100000);
+        if (mode == 0) was = now;
+        CHECK(now == was);
+    }
+}
+
+// A swap follows a commit at once, and there is one ring for all queues: when a commit returns the kernel has the work.
+// The posted way (1) is the contrast: there it has not.
+TEST(c_api_a_recorded_commit_returns_with_the_work_in_the_kernel) {
+    if (!arcturus_engine_has_compiler()) return;
+    for (int mode : {1, 2}) {
+        auto model = std::make_unique<SlowSubmit>();
+        model->delayMs = 30;
+        RecorderRig r(std::move(model), mode);
+        for (unsigned n : {40u, 3u, 40u}) {
+            auto* cb = r.record(n);
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            uint32_t fence = 0;
+            const auto status = arcturus_engine_cb_observe(cb, &fence);
+            CHECK_EQ(fence != 0, mode == 2);
+            CHECK_EQ(status == ARCTURUS_ENGINE_SCHEDULED || status == ARCTURUS_ENGINE_COMPLETED, mode == 2);
+            arcturus_engine_cb_wait(cb);
+            CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+            arcturus_engine_cb_free(cb);
+        }
+    }
+}
+
+// Short buffers never leave their caller. A long one goes over after its first draws, and the one after it at its first.
+TEST(c_api_only_long_buffers_go_to_the_recorder) {
+    if (!arcturus_engine_has_compiler()) return;
+    char line[256];
+    const auto run = [](RecorderRig& r, unsigned n) {
+        auto* cb = r.record(n);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_free(cb);
+    };
+    {
+        RecorderRig r(std::make_unique<arcturus::engine::FakeGpu>(), 2);
+        for (unsigned n : {1u, 3u, 12u, 2u}) run(r, n);
+        CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 0);
+        run(r, 40);   // 28 of them
+        run(r, 40);   // all
+        run(r, 2);    // (the one before was long: both)
+        run(r, 2);    // (and that one was not)
+        CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 1);
+        CHECK(strstr(line, "recorder: commits=3 draws=70 ") == line);
+        CHECK(strstr(line, " late=0 ") != nullptr && line[strlen(line) - 1] == '!');
+        run(r, 40);
+        CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 0);   // (one in five seconds)
+    }
+    {
+        RecorderRig r(std::make_unique<arcturus::engine::FakeGpu>(), 2);
+        for (int i = 0; i < 3; i++) {
+            auto* cb = r.record(60, true);   // (told to stay)
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            arcturus_engine_cb_free(cb);
+        }
+        CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 0);
+    }
+    RecorderRig r(std::make_unique<arcturus::engine::FakeGpu>(), 1);
+    run(r, 40);
+    CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 0);
+}
+
+// A recorder that is held up holds its caller for a tenth of a second and no longer, and says so.
+TEST(c_api_a_held_recorder_lets_its_caller_go) {
+    if (!arcturus_engine_has_compiler()) return;
+    auto model = std::make_unique<SlowSubmit>();
+    auto* gpu = model.get();
+    RecorderRig r(std::move(model), 2);
+    gpu->held = true;
+    auto* cb = r.record(40);
+    const auto from = std::chrono::steady_clock::now();
+    arcturus_engine_cb_commit(cb, nullptr, nullptr);
+    const auto took = std::chrono::steady_clock::now() - from;
+    CHECK(took >= std::chrono::milliseconds(90) && took < std::chrono::seconds(20));
+    uint32_t fence = 1;
+    arcturus_engine_cb_observe(cb, &fence);
+    CHECK_EQ(fence, 0u);
+    char line[256];
+    CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 1);
+    CHECK(strstr(line, " late=1 ") != nullptr);
+    gpu->held = false;
+    arcturus_engine_cb_wait(cb);
+    CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+    arcturus_engine_cb_free(cb);
+}
+
+// A buffer that is freed by its own completion, one that is never committed, and two buffers of a queue told draw by draw
+// from two threads, as Metal lets them be.
+TEST(c_api_recorded_buffers_come_and_go_like_any) {
+    if (!arcturus_engine_has_compiler()) return;
+    RecorderRig r(std::make_unique<arcturus::engine::FakeGpu>(), 2);
+    std::atomic<int> done{0};
+    for (int i = 0; i < 20; i++) {
+        arcturus_engine_cb_commit(r.record(i % 2 ? 40 : 5), freeItself, &done);
+        arcturus_engine_cb_free(r.record(i % 3 ? 30 : 4));
+        auto* bad = r.record(20);
+        arcturus_engine_cb_fail(bad, "refused on the way");
+        arcturus_engine_cb_commit(bad, freeItself, &done);   // (finishes in error, on the recorder)
+    }
+    std::thread other([&] {
+        for (int i = 0; i < 20; i++) arcturus_engine_cb_commit(r.record(33), freeItself, &done);
+    });
+    for (int i = 0; i < 20; i++) arcturus_engine_cb_commit(r.record(i % 2 ? 50 : 14), freeItself, &done);
+    other.join();
+    for (int i = 0; i < 10000 && done.load() != 80; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK_EQ(done.load(), 80);
 }

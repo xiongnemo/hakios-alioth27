@@ -3824,6 +3824,8 @@ static bool hm_merge_rename;
 static bool hm_merge_stamps;
 static bool hm_glass_fold, hm_glass_probe;
 static bool hm_small_clear, hm_small_tile, hm_clear_around;
+static bool hm_recorder;   /* metal_recorder=NAME: a thread of the engine's own encodes the draws of a long command buffer (hm_device_policy) */
+static unsigned hm_recorder_turn;   /* metal_recorder_turn=MS, here in us: the recorder on and off by turns of it, to compare within one boot */
 static unsigned hm_small_tile_max, hm_small_draw_max;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe;
@@ -4871,6 +4873,9 @@ hm_device_policy(uint32_t chip)
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
 		hm_clear_around = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_clear_around", !strcmp(name, "backboardd"));
 		if (hm_clear_around) hm_print("clear-around: A650 direct clear at submit enabled\n");
+		hm_recorder = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_recorder", false);
+		hm_recorder_turn = hm_recorder ? hm_passlog_number("metal_recorder_turn=", 0, 60000) * 1000 : 0;
+		if (hm_recorder) hm_print("recorder: armed for %s turn_ms=%u!\n", name, hm_recorder_turn / 1000);
 		hm_small_tile = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_small_tile", false);
 		if (hm_small_tile) {
 			hm_small_tile_max = hm_small_cap(args, mine, "metal_small_tile_max", 3);
@@ -9261,6 +9266,11 @@ HM_REFUSES_OUT_LOUD
 		if (hm_boot_arg_set("metal_defer=1")) {
 			arcturus_engine_queue_set_deferred(_queue, 1);
 			HM_ONCE("command buffers recorded deferred, by a thread of arcturus-engine's (metal_defer=1)\n");
+		} else if (hm_recorder) {
+			/* (metal_recorder: the same thread, and -commit returns once the kernel has the work, so that the swap after it
+			 * finds the surface written. The window server took 12 to 17 ms of one processor for a frame of the bar
+			 * gestures, the GPU 9 beside it: half of the former is this encoding) */
+			arcturus_engine_queue_set_deferred(_queue, 2);
 		}
 	}
 	_device = [device retain];
@@ -9786,6 +9796,18 @@ hm_touch_lat_on(void)
 	return on != 0;
 }
 
+/* (metal_recorder_turn) whether the recorder has its turn: by the clock of the kernel's tl: lines, the odd turns. Each
+ * change is told, so that a log says which frames are which. */
+static BOOL
+hm_recorder_now(void)
+{
+	static uint64_t last;
+	const uint64_t now = hm_now_us(), turn = now / hm_recorder_turn;
+
+	if (__atomic_exchange_n(&last, turn, __ATOMIC_RELAXED) != turn) hm_print("recorder: turn on=%u at=%llu!\n", (unsigned)(turn & 1), (unsigned long long)now);
+	return turn & 1;
+}
+
 - (instancetype)initWithHakiosQueue:(ArcturusCommandQueue *)queue
 {
 	if (hm_window_server()) {
@@ -9803,6 +9825,7 @@ hm_touch_lat_on(void)
 	}
 	_queue = [queue retain];
 	_cb = arcturus_engine_cb_new([queue hakiosQueue]);
+	if (hm_recorder_turn && _cb && !hm_recorder_now()) arcturus_engine_cb_keep_here(_cb);
 	if (hm_sg && _cb) _sg = hm_sg_new();
 	hm_shot_setup();
 	if (hm_shots) _shotCb = __atomic_add_fetch(&hm_shot_cbs, 1, __ATOMIC_RELAXED);
@@ -11869,6 +11892,15 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (![_turned containsObject:texture]) [_turned addObject:texture];
 }
 
+/* a line about the queue's recorder every five seconds (metal_recorder) */
+static void
+hm_recorder_line(ArcturusCommandQueue *queue)
+{
+	char line[256];
+
+	if (hm_recorder && arcturus_engine_queue_recorder_line([queue hakiosQueue], line, sizeof(line))) hm_print("%s\n", line);
+}
+
 - (void)commit
 {
 	HM_MAIN_TIMED("commit");
@@ -11946,6 +11978,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		if (_sg) { _sg->route = 'i'; _sg->issue = hm_sg_now(); }
 		arcturus_engine_cb_commit(_cb, hm_completed, self);
 		if (began != 0.0) hm_fps_commit(hm_now() - began, YES);
+		hm_recorder_line(_queue);
 		[self hakiosPublishInline];
 		[self release];
 		return;
@@ -11991,6 +12024,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		if (_sg) { _sg->route = 'd'; _sg->issue = hm_sg_now(); }
 		arcturus_engine_cb_commit(_cb, hm_completed, self);
 		if (began != 0.0) hm_fps_commit(hm_now() - began, NO);
+		hm_recorder_line(_queue);
 	}
 	if (_canaryCount != 0) {
 		const uint32_t fence = arcturus_engine_cb_fence(_cb);

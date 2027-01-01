@@ -1110,6 +1110,28 @@ ArcFetch's `rc.fill-fixed-tile` checks the original single-tile path.
 per-pixel seam checks on shared and compressed textures. See the
 [fixture and expected counts](runtime/validation/arc-fetch/README.md#two-and-three-tile-rows).
 
+### A second processor for long command buffers
+
+`metal_recorder=backboardd` is off by default. In three traces of the bar gestures the window server's thread needed
+7.9 ms in the middle, and 15 ms one time in ten, from the tick that starts a frame to its submission. The GPU took 4.6
+and 9.4, and no frame was over a period on the GPU alone. About half of the former is this engine's encoding, some 30 us
+a draw. With the switch a thread of the queue's own does it, while the caller goes on with the copies of the arguments.
+
+- A buffer stays with its caller for its first twelve draws, or for none when the queue's last one had 32 or more.
+- The commit waits until the kernel has the submission, a tenth of a second at most. A swap right after it finds the
+  surface written, as without the switch. Blits, dispatches and everything asked back wait as well.
+- The recorder takes its caller's policy and priority. CoreAnimation's threads run at SCHED_FIFO 54 and 55, above every
+  quality-of-service class.
+- The submission is the same to the byte (`c_api_a_recorded_buffer_is_the_callers_own_to_the_byte`).
+
+`recorder: commits= draws= behind= wait_us=MEAN/LONGEST late= woken= on= sched=!` comes with the first hand-in and then every
+five seconds. `behind` counts the jobs a commit still found before it. A `wait_us` of milliseconds means that the
+recorder is the slower of the two. `on` has its jobs by logical processor (0 the prime core, 1 to 3 the big ones, 4 to 6 the
+small ones). `late` above 0 is a fault.
+
+`metal_recorder_turn=MS` (0, at most 60000) gives the recorder every other turn of that length, by the clock of the kernel's
+`tl:` lines. `recorder: turn on=1 at=US!` marks each change, so one boot holds both ways of the same gestures.
+
 ### Clearing the border of an opaque quad
 
 On A650 this is on for the window server. `metal_clear_around=0` turns it off,

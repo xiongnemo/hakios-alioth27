@@ -718,8 +718,16 @@ void arcturus_engine_queue_free(arcturus_engine_queue *queue);
  * returns at once -- a draw's encoding then runs beside the caller's next work. A refused draw or clear is reported
  * there (stderr) and fails its command buffer, as arcturus_engine_cb_refuse would; the call itself returns 0. Copies,
  * fills, blits, dispatches and anything asked back wait for what was told before them. Set it with no command buffer
- * of the queue being recorded. */
+ * of the queue being recorded. ON 2: the same, but arcturus_engine_cb_commit comes back once the kernel has the
+ * submission, as without a recorder (at the latest after a tenth of a second). */
 void arcturus_engine_queue_set_deferred(arcturus_engine_queue *queue, int on);
+/* (ON 2) this buffer, nothing of it told yet, is recorded by its caller however long it gets */
+void arcturus_engine_cb_keep_here(arcturus_engine_cb *cb);
+/* With ON 2 a line about the recorder since the last one, at most every five seconds (1, or 0 with nothing written):
+ * "recorder: commits= draws=", the jobs a commit found before it on average (behind=), the commit's wait for them, mean
+ * and longest (wait_us=), waits given up (late=), how often the recorder had to be woken, its jobs by processor (on=) and
+ * its place in the scheduler (sched=, the policy and the priority: its caller's). */
+int arcturus_engine_queue_recorder_line(arcturus_engine_queue *queue, char *out, size_t size);
 
 arcturus_engine_cb *arcturus_engine_cb_new(arcturus_engine_queue *queue);
 /* the command buffer is released by its owner; one still in flight is waited for first. It may be freed inside its
