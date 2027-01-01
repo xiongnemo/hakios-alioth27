@@ -3369,8 +3369,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, false);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, true);
-   if (!strcmp(n.part[0], "atomic"))
+   if (!strcmp(n.part[0], "atomic")) {
+      /* Even an atomic load can end up as a plain load_ssbo. */
+      c->ordered_ssbo = true;
       return atomic_op(c, in, &n);
+   }
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
    if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos") ||

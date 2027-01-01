@@ -360,10 +360,43 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     // --- the textures and samplers: the two tables, only for a kernel with sampled textures (Gallium builds the CS_TEX
     // group only when num_textures > 0, fd6_emit.cc:43-44, and leaves SP_CS_TEX_* stale otherwise) ---
     uint32_t numTex = k.numTextureSlots, numSampDesc = 0;
+    bool bufferSampling = false;
     if (numTex != 0) {
         memset(tableCpu + kTableTexConstAt, 0, kMaxTextureSlots * 64);   // an unaddressed slot is a zero descriptor, Gallium's dummy_view
         memset(tableCpu + kTableTexSampAt, 0, kMaxTextureSlots * 16);    // ... and dummy_sampler
         for (uint32_t t = 0; t < numTex; t++) {
+            if (k.isamBuffer[t]) {
+                const uint32_t slot = k.isamBuffer[t] - 1;
+                if (slot >= k.numSsbos || slot >= nibo || t >= kMaxDrawSamplerSlots ||
+                    t >= k.numSamp || k.textures[t].kind == kTexSampled || !o.texState ||
+                    slot >= buffers.size() || !buffers[slot].buffer)
+                    return refuse(why, "ISAM needs a bound buffer and texture state");
+                // A writable image can share a device buffer. Different Metal
+                // slots or GPU virtual addresses are not proof of disjoint pages.
+                const Bo& x = buffers[slot].buffer->bo();
+                for (uint32_t i = 0; i < kMaxTextureSlots; ++i) {
+                    const auto& image = k.textures[i];
+                    if (image.kind != kTexImage || !image.write) continue;
+                    const uint32_t at = image.levelOf ? image.levelOf - 1u : i;
+                    const auto* dst = at < bindings.textures.size() ? bindings.textures[at] : nullptr;
+                    if (!dst || !dst->buffer()) return refuse(why, "ISAM cannot identify a writable image");
+                    const Bo& y = dst->buffer()->bo();
+                    const bool separate = x.sameDevice(y) && x.handle() && y.handle() && x.handle() != y.handle() &&
+                        !x.host() && !y.host() && !x.surfaceId() && !y.surfaceId();
+                    if (!separate && !x.stampedApart(y))
+                        return refuse(why, "ISAM input may alias a writable image");
+                }
+                // R32 even for a ushort: ir3-ssbo-subdword.patch widens
+                // the load to a word and extracts the requested half.
+                auto* src = tableCpu + kTableIbosAt + 64 * slot;
+                uint32_t elements;
+                memcpy(&elements, src + 4, sizeof elements);
+                if (!elements || elements > (1u << 27))
+                    return refuse(why, "ISAM buffer length outside 1..2^27 words");
+                memcpy(tableCpu + kTableTexConstAt + 64 * t, src, 64);
+                bufferSampling = true;
+                continue;
+            }
             if (k.textures[t].kind != kTexSampled) continue;
             const Texture* tex = nullptr;
             if (t < bindings.textures.size() && bindings.textures[t] != nullptr && (k.textures[t].isNull || (bindings.nullMask >> t & 1))) {
@@ -382,7 +415,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // sampler, and whether the TP consults TEX_SAMP for it is unverified (Mesa never leaves a bound texture without one)
         numSampDesc = 1;
         for (uint32_t m = 0; m < kMaxTextureSlots; m++) {
-            if ((k.samplerMask >> m) & 1) numSampDesc = m + 1;
+            if (k.isamBuffer[m] || ((k.samplerMask >> m) & 1)) numSampDesc = m + 1;
         }
         for (uint32_t m = 0; m < numSampDesc; m++) {
             if (((k.samplerMask >> m) & 1) == 0) continue;
@@ -515,7 +548,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
 
     // --- nothing is refused from here on: the stream, in computerator's order ---
-    if (o.invalidateFirst) {
+    if (o.invalidateFirst || bufferSampling) {
         // the UCHE emptied before the loads below read through it, and the event waited for (Options::invalidateFirst)
         event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
@@ -550,7 +583,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         if (nsamp > 31) {
             nsamp = 1;
             for (uint32_t i = 0; i < 32; i++)
-                if (k.samplerMask >> i & 1) nsamp = i + 1;
+                if (k.isamBuffer[i] || (k.samplerMask >> i & 1)) nsamp = i + 1;
             nsamp = std::min(nsamp, 31u);
         }
         uint32_t v[2] = {spCsConfig(nibo, k.numSamp, nsamp), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN

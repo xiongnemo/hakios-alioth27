@@ -1512,7 +1512,7 @@ arcturus_engine_cb* arcturus_engine_cb_new(arcturus_engine_queue* q) {
     r->cb = q->queue->commandBuffer();
     if (q->orderBufferWrites) r->patchGpu = &q->queue->gpu();
     r->depthExtrema = q->depthExtrema;
-    r->drawOptions.orderBufferWrites = q->orderBufferWrites;
+    r->drawOptions.orderBufferWrites = q->orderBufferWrites || compilerIsamSsboEnabled();
     r->deferrer = q->deferrer;
     return r;
 }
@@ -2850,6 +2850,7 @@ unsigned arcturus_engine_cache_generation(void) { return stageCacheGen(); }
 
 void arcturus_engine_compiler_gpu_icb(int enabled) { compilerSetGpuIcb(enabled != 0); }
 void arcturus_engine_compiler_apple3(int enabled) { compilerSetApple3(enabled != 0); }
+void arcturus_engine_compiler_isam_ssbo(int enabled) { compilerSetIsamSsbo(enabled != 0); }
 int arcturus_engine_compiler_probe(unsigned mask, unsigned* ir3Flags) { return compilerProbe(mask, ir3Flags); }
 
 void arcturus_engine_program_fragment_info(arcturus_engine_program* p, char* out, size_t size) {

@@ -380,6 +380,13 @@ with `converted=0 over=0` saw no rewritten draw. The same Mesa suite runs
 denied shapes, blend factors and option parsing. The compiler and render
 tests check cache isolation and draw counts in GMEM and sysmem.
 
+### A650 read-only buffer loads
+
+`graphics/arcturus/validation/fake_isam_test.cpp` validates the sampler and R32 buffer view, offsets 0 through 60,
+byte bounds and seven broken descriptors. With Mesa, `graphics/arcturus/tools/kernels/isam_read.ll`
+tests word and halfword reads, byte loads, prior writes and image alias rejection. The fake device checks packets.
+Use System Check on hardware for execution and cache coherence.
+
 ### A650 Apple3 graphics validation
 
 The Arcturus Engine host tests in `graphics/arcturus/validation/compiler_test.cpp` and

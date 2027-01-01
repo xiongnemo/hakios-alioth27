@@ -146,6 +146,7 @@ empty or repeated key disables that option.
 
 | Option | Operation and cost |
 |---|---|
+| `metal_isam_ssbo` | Off. A650 only. Set to 1 or a process name for ir3 texture-cache loads of direct read-only device arguments. This changes the shader cache generation. |
 | `metal_apple3` | Selected Apple3 features including patch draws, depth resolves and 16 KiB of memory per threadgroup. Draws that write device buffers use sysmem. Explicit stage barriers and encoder boundaries preserve ordering. |
 | `metal_archive` | Private binary archives on request. A strict miss fails pipeline creation. |
 | `metal_icb_gpu` | GPU-encoded indirect commands and GPU-selected ranges. Each range selection adds a compute dispatch. The [compute and render options](#indirect-command-buffers-on-alioth) still apply. |
@@ -1206,3 +1207,17 @@ including row padding. cond indicates that empty bins may skip transfers. These 
 not external memory counters or separate transfer timers. Zero fields for a copy, dispatch,
 or missing colour attachment do not imply a zero cost. changed=1 marks an actual switch from
 the sysmem prediction. Check the pass count, stamps and full records before drawing conclusions.
+
+### Read-only device buffers on A650
+
+With `metal_isam_ssbo=1`, AIR may mark 16- and 32-bit device loads reorderable when the parameter explicitly permits only reads.
+A device writer anywhere in the stage, ambiguous or computed bindings, ordered or volatile accesses, fetch and oversized tables keep the original path.
+Byte loads stay on LDIB. The subword lowering reads a word and selects a half, so both widths use the same R32_UINT descriptor.
+The IBO and each extra slot assigned by ir3 share the 64-byte aligned base, starting texel and count of complete words.
+Offsets 4 through 60 work without a copy. A partial trailing word does not extend the bound.
+Encoding rejects sampled views outside 1 through 2^27 words or a writable compute image whose backing may overlap the input.
+Unbound sparse graphics slots retain the existing null descriptor.
+
+Compute invalidates before sampling even when the optional invalidation is off. Render buffer barriers and encoder boundaries
+order prior writes independently of the Apple3 switch. Rebuild AIR with the engine. The descriptor map changes the binary
+cache layout even with the switch off. Generate separate seeds for the two settings.

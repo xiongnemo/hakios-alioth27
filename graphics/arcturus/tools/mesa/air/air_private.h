@@ -176,6 +176,8 @@ struct air_argbuf {
 struct linked_fn;   /* air_to_nir.c: a linked function's module, read and planned */
 
 struct air_ctx {
+   uint32_t direct_reads;
+   bool ordered_ssbo;
    void *mem_ctx;
    const struct air_module *m;
    const struct air_function *fn;

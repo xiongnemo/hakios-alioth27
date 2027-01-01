@@ -55,6 +55,9 @@ void setSameProbe(bool enabled) { sameProbe.store(enabled); }
 static std::atomic<bool> apple3Trial{false};
 bool compilerSetApple3(bool enabled) { return apple3Trial.exchange(enabled); }
 bool compilerApple3Enabled() { return apple3Trial.load(); }
+static std::atomic<bool> isamSsboTrial{false};
+bool compilerSetIsamSsbo(bool enabled) { return isamSsboTrial.exchange(enabled && ARCTURUS_ENGINE_CHIP == 650); }
+bool compilerIsamSsboEnabled() { return isamSsboTrial.load(); }
 static std::atomic<bool> gpuIcbTrial{false};
 bool compilerSetGpuIcb(bool enabled) { return gpuIcbTrial.exchange(enabled); }
 bool compilerGpuIcbEnabled() { return gpuIcbTrial.load(); }
@@ -786,6 +789,7 @@ static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
 constexpr uint32_t kApple3Tag = 0x41503430u;
 constexpr uint32_t kGpuIcbTag = 0x49434236u;
+constexpr uint32_t kIsamTag = 0x80000000u;  // separate from all other flags and the low probe bits
 bool apple3() { return apple3Trial.load(); }
 
 bool splitLocals() {
@@ -847,6 +851,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         if (splitLocals()) key ^= kSplitLocalsTag;
         if (apple3()) key ^= kApple3Tag;
         if (compilerGpuIcbEnabled()) key ^= kGpuIcbTag;
+        if (compilerIsamSsboEnabled()) key ^= kIsamTag;
         key ^= probe().mask << 1;
         translatedAgain(key, t);
     }
@@ -888,6 +893,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         options.split_grid = splitGrid;
         options.split_locals = splitLocals();
         options.apple3 = apple3();
+        options.isam_ssbo = compilerIsamSsboEnabled();
         options.constants = constants;
         options.num_constants = numConstants;
         air_stage_in stageIn{};
@@ -1749,6 +1755,21 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     }
     k.numIbos = v->num_ibos;
     k.numSamp = numSamp;
+    // ir3_image.c assigns slots on first use, not by argument number. In
+    // particular the FS slot already includes any VS prefix in the IBO table.
+    const auto& map = v->image_mapping;
+    if (map.num_tex > 0 && (!compilerIsamSsboEnabled() ||
+                            map.tex_base + map.num_tex > kMaxDrawSamplerSlots))
+        return refuse(why, "ISAM texture or sampler table overflow");
+    for (unsigned j = 0; j < map.num_tex; ++j) {
+        const uint32_t tex = map.tex_base + j;
+        const uint32_t slot = map.tex_to_image[j] & ~IBO_SSBO;
+        if (!(map.tex_to_image[j] & IBO_SSBO) || slot >= k.numSsbos || tex < k.numTextureSlots ||
+            k.textures[tex].kind == kTexSampled || tex >= k.numSamp)
+            return refuse(why, "ir3 ISAM descriptor does not fit the stage");
+        k.isamBuffer[tex] = uint8_t(slot + 1);
+        k.numTextureSlots = tex + 1;
+    }
     for (uint32_t i = 0; i < kMaxUboRanges; i++) {
         if (i < cs->ubo_state.num_enabled) {
             const struct ir3_ubo_range& r = cs->ubo_state.range[i];
@@ -2375,7 +2396,7 @@ static uint32_t stageCacheGeneration() {
                   (kSplitLocalsTag ^ kApple3Tag) > (255u << 1));
     static_assert(kGpuIcbTag > (255u << 1) && (kGpuIcbTag ^ kSplitLocalsTag) > (255u << 1) &&
                   (kGpuIcbTag ^ kApple3Tag) > (255u << 1) && (kGpuIcbTag ^ kApple3Tag ^ kSplitLocalsTag) > (255u << 1));
-    return g ^ (compilerGpuIcbEnabled() ? kGpuIcbTag : 0u) ^ (splitLocals() ? kSplitLocalsTag : 0u) ^
+    return g ^ (compilerIsamSsboEnabled() ? kIsamTag : 0u) ^ (compilerGpuIcbEnabled() ? kGpuIcbTag : 0u) ^ (splitLocals() ? kSplitLocalsTag : 0u) ^
            (apple3() ? kApple3Tag : 0u) ^ (probe().mask << 1);
 }
 
@@ -2519,6 +2540,16 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
 
+static bool cachedBufferSlots(const Kernel& k) {
+    for (unsigned i = 0; i < kMaxTextureSlots; ++i) {
+        if (!k.isamBuffer[i]) continue;
+        if (!compilerIsamSsboEnabled() || i >= k.numTextureSlots || i >= kMaxDrawSamplerSlots ||
+            i >= k.numSamp || k.isamBuffer[i] > k.numSsbos || k.isamBuffer[i] > k.numIbos ||
+            k.textures[i].kind == kTexSampled) return false;
+    }
+    return true;
+}
+
 // whether a stage read back holds to what compileStage's own fills refuse past (fillKernel, fillStage) and to what
 // the draw then indexes by its counts: a file that does not is compiled again, not believed
 bool stageWithinLimits(const CompiledStage& c) {
@@ -2529,7 +2560,7 @@ bool stageWithinLimits(const CompiledStage& c) {
                         s.depthRegid == a6xx::kRegidNone && !s.numColorOutputs && !s.numAttributes;
     return (s.kind <= kStageFragment || domain) && s.numInputs <= kMaxStageInputs && s.numOutputs <= kMaxStageOutputs &&
            s.numColorOutputs <= kMaxColorOutputs && s.numSamplerPrefetch <= kMaxSamplerPrefetch && k.numUboRanges <= kMaxUboRanges &&
-           k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
+           cachedBufferSlots(k) && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
@@ -2717,12 +2748,12 @@ unsigned stageCachePrune() {
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
     if (d == nullptr) return 0;
-    // Processes with independent split-locals, Apple3 and GPU ICB selections share this directory.
-    char keep[8][10];
+    // Keep all combinations of split-locals, Apple3, GPU ICB and ISAM.
+    char keep[16][10];
     const uint32_t generation = stageCacheGeneration();
-    for (unsigned i = 0; i < 8; ++i)
+    for (unsigned i = 0; i < 16; ++i)
         snprintf(keep[i], sizeof(keep[i]), "%08x-", generation ^ (i & 1 ? kSplitLocalsTag : 0u) ^
-                 (i & 2 ? kApple3Tag : 0u) ^ (i & 4 ? kGpuIcbTag : 0u));
+                 (i & 2 ? kApple3Tag : 0u) ^ (i & 4 ? kGpuIcbTag : 0u) ^ (i & 8 ? kIsamTag : 0u));
     unsigned gone = 0;
     while (struct dirent* e = readdir(d)) {
         const size_t n = strlen(e->d_name);
@@ -3147,7 +3178,7 @@ std::unique_ptr<CompiledKernel> cloneKernel(const CompiledKernel& src) {
 bool kernelWithinLimits(const CompiledKernel& c) {
     const Kernel& k = c.kernel;
     const uint64_t bytes = 4ull * c.words.size();
-    return k.numUboRanges <= kMaxUboRanges && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs &&
+    return k.numUboRanges <= kMaxUboRanges && cachedBufferSlots(k) && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs &&
            128ull * k.instrlen <= bytes && k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
@@ -3570,7 +3601,8 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     if (iboBase != 0 && (domain || t.nir->info.stage == MESA_SHADER_FRAGMENT) && t.nir->info.num_ssbos != 0) {
         // A patch puts the generated VS and HS first, then the domain,
         // then the FS. Retain the original Metal indices in reflection.
-        if (domain && (iboBase > kMaxVertexBuffers || t.nir->info.num_ssbos > kMaxVertexBuffers - iboBase)) {
+        if ((domain || compilerIsamSsboEnabled()) &&
+            (iboBase > kMaxVertexBuffers || t.nir->info.num_ssbos > kMaxVertexBuffers - iboBase)) {
             refuse(why, "the shared graphics device buffer table exceeds 31 descriptors");
             return nullptr;
         }

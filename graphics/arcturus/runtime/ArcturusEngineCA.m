@@ -4640,7 +4640,7 @@ hm_trace_surface_use(ArcturusTexture *texture, const char *where)
 }
 
 static bool hm_archive;
-static bool hm_apple3;
+static bool hm_apple3, hm_isam_ssbo;
 static bool hm_cam_raw;
 static bool hm_nocopy;     /* metal_nocopy */
 static bool hm_upload_ro;  /* metal_upload_ro */
@@ -4792,6 +4792,8 @@ hm_device_policy(uint32_t chip)
 			if (hm_archive) hm_print("metal-archive: enabled for %s\n", name);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
+			hm_isam_ssbo = hm_metal_opt_in(chip, name, args, "metal_isam_ssbo");
+			arcturus_engine_compiler_isam_ssbo(hm_isam_ssbo);
 			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
 			if (hm_apple3_shared_bytes(hm_apple3) &&
 			    !class_addMethod([ArcturusDevice class], @selector(maxThreadgroupMemoryLength),
@@ -16075,20 +16077,20 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
  */
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages
 {
-    if (fence && hm_apple3_enabled()) arcturus_engine_cb_render_barrier([self hakiosCb], (unsigned)stages, 3);
+    if (fence && (hm_apple3_enabled() || hm_isam_ssbo)) arcturus_engine_cb_render_barrier([self hakiosCb], (unsigned)stages, 3);
 }
 - (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages
 {
-    if (fence && hm_apple3_enabled()) arcturus_engine_cb_render_barrier([self hakiosCb], 3, (unsigned)stages);
+    if (fence && (hm_apple3_enabled() || hm_isam_ssbo)) arcturus_engine_cb_render_barrier([self hakiosCb], 3, (unsigned)stages);
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before
 {
-    if (hm_apple3_enabled() && (scope & MTLBarrierScopeBuffers))
+    if ((hm_apple3_enabled() || hm_isam_ssbo) && (scope & MTLBarrierScopeBuffers))
         arcturus_engine_cb_render_barrier([self hakiosCb], (unsigned)after, (unsigned)before);
 }
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before
 {
-    if (!hm_apple3_enabled() || !resources) return;
+    if (!(hm_apple3_enabled() || hm_isam_ssbo) || !resources) return;
     for (NSUInteger i = 0; i < count; ++i) {
         if ([resources[i] isKindOfClass:[ArcturusBuffer class]]) {
             arcturus_engine_cb_render_barrier([self hakiosCb], (unsigned)after, (unsigned)before);
@@ -16140,7 +16142,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_refuse([self hakiosCb], arcturus_engine_error());
 	}
 	hm_spend_clears(&_pass);
-	if (hm_apple3_enabled()) arcturus_engine_cb_end_render_encoder([self hakiosCb]);
+	if ((hm_apple3_enabled() || hm_isam_ssbo)) arcturus_engine_cb_end_render_encoder([self hakiosCb]);
 	/* the resolves, after the pass: each multisample attachment's samples into its resolveTexture, pixel for pixel (the
 	 * blit closes the pass first, so it reads what the draws wrote) */
 	for (unsigned i = 0; i < 8; i++) {

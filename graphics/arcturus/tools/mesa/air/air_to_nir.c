@@ -4076,7 +4076,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       struct air_ptr p = { .binding = index, .pointee = t->elem };
       enum air_resource_kind rk;
       switch (as) {
-      case 1: p.class = AIR_PTR_SSBO; rk = AIR_RESOURCE_DEVICE_BUFFER; break;
+      case 1:
+         p.class = AIR_PTR_SSBO;
+         rk = AIR_RESOURCE_DEVICE_BUFFER;
+         if (read && !write && index < 32 && md_key(node, "air.coherent") < 0 &&
+             md_key(node, "air.volatile") < 0)
+            c->direct_reads |= 1u << index;
+         break;
       case 2: p.class = AIR_PTR_UBO; rk = AIR_RESOURCE_CONSTANT_BUFFER; break;
       case 3:
          p.class = AIR_PTR_SHARED;
@@ -6611,6 +6617,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_LOAD: {
+      if (in->is_volatile)
+         c->ordered_ssbo = true;
       /* A program-scope variable whose single static-initialiser store turned
        * out to be a constant: the load IS that constant, rebuilt in whatever
        * builder is asking. Rebuilt and not shared, because a nir_def belongs
@@ -10341,6 +10349,58 @@ run_static_initializers(struct air_ctx *c)
    }
 }
 
+static void
+allow_buffer_sampling(struct air_ctx *c)
+{
+   /* A read-only declaration on one parameter says nothing about aliasing
+    * through another. Only opt in after inlining, for direct, uniquely
+    * declared arguments in a stage with no device writer. Never infer
+    * noalias from different Metal slots. Leave the implicit fetch texture
+    * and the tessellation/indirect shader rewrites to their own layouts. */
+   const struct air_shader_info *si = c->info;
+   nir_shader *s = c->nir;
+   if (!c->options || !c->options->isam_ssbo || !c->direct_reads ||
+       c->ordered_ssbo || c->num_computed_locations || si->fbfetch_targets ||
+       (s->info.stage != MESA_SHADER_COMPUTE && s->info.stage != MESA_SHADER_VERTEX &&
+        s->info.stage != MESA_SHADER_FRAGMENT))
+      return;
+
+   uint32_t seen = 0;
+   for (unsigned i = 0; i < si->num_resources; ++i) {
+      const struct air_resource *r = &si->resources[i];
+      if (r->kind != AIR_RESOURCE_DEVICE_BUFFER)
+         continue;
+      if (!r->read || r->write || r->ir_write || r->argbuf_set != ~0u ||
+          r->index >= 32 || (seen & (1u << r->index)))
+         return;
+      seen |= 1u << r->index;
+   }
+
+   /* ir3 appends one s2en slot per distinct buffer after the last texture.
+    * Keep the sampler index within the smaller graphics table as well. */
+   if (s->info.num_textures + util_bitcount(seen) > 16)
+      return;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+            if (ld->intrinsic != nir_intrinsic_load_ssbo ||
+                (ld->def.bit_size != 32 && ld->def.bit_size != 16) ||
+                !nir_src_is_const(ld->src[0]) ||
+                (nir_intrinsic_access(ld) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+               continue;
+            unsigned slot = nir_src_as_uint(ld->src[0]);
+            if (slot < 32 && (c->direct_reads & seen & (1u << slot)))
+               nir_intrinsic_set_access(ld, nir_intrinsic_access(ld) |
+                                        ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         }
+      }
+   }
+}
+
 /*
  * WHICH `device` BUFFERS THE TRANSLATED SHADER STORES THROUGH, out of the IR itself.
  *
@@ -10918,6 +10978,7 @@ interface_read:
 
    if (info) {
       device_writes_from_ir(c.nir, info);
+      allow_buffer_sampling(&c);
       keep_info(mem_ctx, info);
    }
    ralloc_free(ctx);

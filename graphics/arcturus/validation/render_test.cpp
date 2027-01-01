@@ -6027,6 +6027,34 @@ TEST(a_draw_loads_the_ubo_descriptors_an_ldc_reads_through) {
 
 // --- a device buffer in a draw: the 3D pipeline's IBO table ------------------------------------------------------------------
 
+TEST(a_pulling_isam_mirrors_the_vertex_ibo_without_changing_the_offset_or_null_view) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    const uint32_t data[48] = {};
+    auto pos = bufferWith(r, data, sizeof data);
+    Program p{kernels::tri_dpos_vs_air, kernels::tri_flat_fs_air, Linkage{}, "pull"};
+    p.vs.k.numTextureSlots = p.vs.k.numSamp = p.vs.k.isamBuffer[0] = 1;
+    for (unsigned offset = 0; offset < 64; offset += 4) {
+        Bindings vsb;
+        vsb.buffers = {Binding{pos.get(), offset}};
+        Encoded e(r, p, pass, wholeDraw(6), render::Options{}, vsb);
+        CHECK(e.ok);
+        if (!e.ok) return;
+        uint64_t tex = uint64_t(e.reg(REG_A6XX_SP_VS_TEX_CONST)) | uint64_t(e.reg(REG_A6XX_SP_VS_TEX_CONST + 1)) << 32;
+        const uint64_t at = tex - e.table->gpuAddress();
+        CHECK(at < e.table->length() - 63);
+        if (at >= e.table->length() - 63) return;
+        CHECK(!memcmp(e.tableWords() + at / 4, e.tableWords() + render::kTableVsAt / 4, 64));
+        auto cb = drawOnce(r, p, pass, wholeDraw(6), render::Options{}, vsb);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+    }
+    Encoded none(r, p, pass, wholeDraw(6));
+    CHECK(none.ok);
+}
+
 TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
     using namespace a6xx;
     Rig r;

@@ -220,6 +220,29 @@ TEST(a_threadgroup_argument_starts_past_the_static_arrays) {
     if (fill) CHECK(!fill->hasThreadgroupArg);
 }
 
+TEST(read_only_pulling_uses_the_ir3_buffer_slot_only_on_request) {
+    if (!hasCompiler() || ARCTURUS_ENGINE_CHIP != 650) return;
+    const auto bc = bitcodeOf("tri_dpos_vs");
+    std::string why;
+    const bool save = compilerSetIsamSsbo(false);
+    const uint32_t normal = stageCacheGen();
+    const auto a = compileStage(bc.data(), bc.size(), &why);
+    CHECK(a && a->listing.find("ldib") != std::string::npos);
+    compilerSetIsamSsbo(true);
+    CHECK(stageCacheGen() != normal);
+    const auto b = compileStage(bc.data(), bc.size(), &why);
+    CHECK(b && b->listing.find("isam") != std::string::npos && b->listing.find("ldib") == std::string::npos);
+    if (b) {
+        CHECK_EQ(b->stage.k.isamBuffer[0], 1u);
+        CHECK_EQ(b->stage.k.numTextureSlots, 1u);
+        CHECK_EQ(b->stage.k.numSsbos, 1u);
+    } else std::printf("ISAM: %s\n", why.c_str());
+    const auto rw = bitcodeOf("ptr_phi");
+    auto k = compileAir(rw.data(), rw.size(), &why);
+    CHECK(k && k->listing.find("ldib") != std::string::npos && !k->kernel.numTextureSlots);
+    compilerSetIsamSsbo(save);
+}
+
 // Pointer phis into one buffer at run-time offsets (a branch's two GEPs, a pointer stepped round a loop) translate:
 // the front end carries the offset in a register; it refused both before (tools/air/chosencheck.sh holds the twins
 // that are still refused: two buffers, and a loop whose back edge swaps the buffer)
@@ -1920,9 +1943,12 @@ TEST(compiler_apple3_isolates_cache_generations_including_split_locals) {
     const bool savedMode = compilerSetApple3(false);
     const bool savedIcb = compilerSetGpuIcb(false);
     setenv(keys[1], dir, 1);
-    std::string names[8];
-    uint32_t generations[8] = {};
-    for (unsigned i = 0; i < 8; ++i) {
+    const bool savedIsam = compilerSetIsamSsbo(false);
+    const unsigned combinations = ARCTURUS_ENGINE_CHIP == 650 ? 16u : 8u;
+    std::vector<std::string> names(combinations);
+    uint32_t generations[16] = {};
+    for (unsigned i = 0; i < combinations; ++i) {
+        compilerSetIsamSsbo(i & 8);
         compilerSetGpuIcb(i & 4);
         compilerSetApple3(i & 1);
         setenv(keys[0], i & 2 ? "1" : "0", 1);
@@ -1942,6 +1968,7 @@ TEST(compiler_apple3_isolates_cache_generations_including_split_locals) {
         if (had[i]) setenv(keys[i], saved[i].c_str(), 1);
         else unsetenv(keys[i]);
     }
+    compilerSetIsamSsbo(savedIsam);
     compilerSetApple3(savedMode);
     compilerSetGpuIcb(savedIcb);
 }

@@ -822,7 +822,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
     }
     out->numSamp = 1;
     for (uint32_t m = 0; m < kMaxDrawSamplerSlots; m++) {
-        if ((k.samplerMask >> m) & 1) out->numSamp = m + 1;
+        if (k.isamBuffer[m] || ((k.samplerMask >> m) & 1)) out->numSamp = m + 1;
     }
     for (uint32_t m = 0; m < out->numSamp; m++) {
         if (((k.samplerMask >> m) & 1) == 0) {
@@ -1713,6 +1713,27 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, patch, draw.patchInputs, table, &ibos, why)) {
         return false;
     }
+    auto bufferViews = [&](const Kernel& k, const Bindings& b, uint32_t base, StageTextures& state) {
+        for (uint32_t t = 0; t < state.numTex; ++t) {
+            if (!k.isamBuffer[t]) continue;
+            const uint32_t slot = k.isamBuffer[t] - 1;
+            if (slot < base || slot >= k.numSsbos || slot >= ibos.count || slot >= kMaxVertexBuffers ||
+                t >= kMaxDrawSamplerSlots || t >= k.numSamp || k.textures[t].kind == kTexSampled)
+                return refuse(why, "ISAM needs a valid graphics buffer slot");
+            if (slot - base >= b.buffers.size() || !b.buffers[slot - base].buffer) {
+                // Mirror the existing null descriptor for an unused sparse binding.
+                memset(state.texWords[t], 0, sizeof state.texWords[t]);
+                continue;
+            }
+            if (!ibos.words[slot][1] || ibos.words[slot][1] > (1u << 27))
+                return refuse(why, "ISAM buffer length outside 1..2^27 words");
+            // Same aligned address, STARTOFFSETTEXELS and range in both tables.
+            memcpy(state.texWords[t], ibos.words[slot], sizeof state.texWords[t]);
+        }
+        return true;
+    };
+    if (!bufferViews(vertexResources.k, vsBindings, patch ? vs.k.numSsbos : 0, vsTex) ||
+        !bufferViews(fs.k, fsBindings, program.fsIboBase, fsTex)) return false;
     for (int i = 0; i < 4; i++) {
         if (!std::isfinite(draw.blendColor[i])) {
             return refuse(why, "a blend colour with a non-finite channel (channel " + n(uint32_t(i)) + ")");

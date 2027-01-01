@@ -176,6 +176,9 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
+    // ir3's private s2en slots, indexed by hardware texture, store the
+    // physical IBO index + 1. Zero means no alias in this slot.
+    uint8_t isamBuffer[kMaxTextureSlots] = {};
 };
 
 } // namespace arcturus::engine

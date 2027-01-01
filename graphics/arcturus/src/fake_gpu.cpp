@@ -174,6 +174,26 @@ bool allZero(const uint32_t* d, uint32_t n) {
     }
     return true;
 }
+// Non-bindless ir3 uses the same index for the texture and sampler (S2EN).
+// A sampled SSBO mirrors a bound IBO. checkIboDescriptors already checks its
+// address range against live allocations. Check the exact R32 view here, too:
+// the IBO check alone would mask off reserved bits and accept a 32-byte base.
+bool validIsamBuffer(const uint32_t* d, uint32_t slot, uint32_t samplers, const uint8_t* ibos, uint32_t count) {
+    using namespace a6xx;
+    if (!ibos || slot >= samplers || d[0] != (uint32_t(FMT6_32_UINT) << A6XX_TEX_CONST_0_FMT__SHIFT)) return false;
+    // WIDTH and HEIGHT concatenate into a 30-bit count. Mesa caps the sampled
+    // range at 2^27 texels (freedreno_util.h, A4XX_MAX_TEXEL_BUFFER_ELEMENTS_UINT).
+    if (!d[1] || d[1] > (1u << 27)) return false;
+    const uint32_t start = fieldOf(d[2], A6XX_TEX_CONST_2_STARTOFFSETTEXELS__MASK, A6XX_TEX_CONST_2_STARTOFFSETTEXELS__SHIFT);
+    const uint32_t layout = (uint32_t(A6XX_TEX_BUFFER) << A6XX_TEX_CONST_2_TYPE__SHIFT) |
+                            (1u << A6XX_TEX_CONST_2_STRUCTSIZETEXELS__SHIFT);
+    if (start >= 16 || (d[2] & ~A6XX_TEX_CONST_2_STARTOFFSETTEXELS__MASK) != layout ||
+        d[3] || (d[4] & 63u) || (d[5] & ~A6XX_TEX_CONST_5_BASE_HI__MASK) || !allZero(d + 6, kTexConstDwords - 6))
+        return false;
+    for (uint32_t b = 0; b < count; ++b)
+        if (memcmp(d, ibos + 64ull * b, 64) == 0) return true;
+    return false;
+}
 }  // namespace
 
 FakeGpu::FakeGpu(bool async, uint32_t delayUs, bool recovers) : async_(async), recovers_(recovers), delayUs_(delayUs) {
@@ -887,6 +907,14 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
             memcpy(d, texBytes + 64 * i, sizeof d);
             if (allZero(d, kTexConstDwords)) continue;   // Gallium's dummy_view for a slot the kernel does not read
             const uint32_t ty = fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT);
+            if (ty == A6XX_TEX_BUFFER) {
+                const auto* ibos = at(reg64(REG_A6XX_SP_CS_IBO), 64ull * nibo);
+                if (!validIsamBuffer(d, i, cs_.sampUnits, ibos, nibo)) {
+                    fault(text("CS ISAM texture %llu needs a sampler slot and the same R32_UINT view as a bound IBO", i));
+                    return false;
+                }
+                continue;
+            }
             if (ty != A6XX_TEX_2D && ty != A6XX_TEX_3D && ty != A6XX_TEX_1D && ty != A6XX_TEX_CUBE) {
                 fault(text("texture %llu is of type %llu: not a 1D, 2D, cube or 3D descriptor this GPU model runs", i, fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT)));
                 return false;
@@ -1916,6 +1944,15 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             memcpy(t, texBytes + 64 * i, sizeof t);
             if (allZero(t, kTexConstDwords)) continue;
             const uint32_t ty = fieldOf(t[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT);
+            if (ty == A6XX_TEX_BUFFER) {
+                const uint32_t nibo = reg(REG_A6XX_SP_IBO_COUNT);
+                const auto* ibos = at(reg64(REG_A6XX_SP_IBO), 64ull * nibo);
+                if (!validIsamBuffer(t, i, xs.sampUnits, ibos, nibo)) {
+                    fault(L + text(" ISAM texture %llu needs a sampler slot and the same R32_UINT view as a bound IBO", i));
+                    return false;
+                }
+                continue;
+            }
             if (ty != A6XX_TEX_2D && ty != A6XX_TEX_3D && ty != A6XX_TEX_1D && ty != A6XX_TEX_CUBE) {
                 fault(L + text(" texture %llu is of type %llu: not a 1D, 2D, cube or 3D descriptor this GPU model runs", i, fieldOf(t[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT)));
                 return false;

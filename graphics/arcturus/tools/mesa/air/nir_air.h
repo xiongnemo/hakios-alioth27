@@ -669,6 +669,8 @@ struct air_to_nir_options {
 
    /* Enable the wide integer operations implemented by the Apple3 trial. */
    bool apple3;
+   /* Driver supplies ir3's additional texture-buffer descriptors. */
+   bool isam_ssbo;
 
    /* One complete scope per linked function, in linked[] order. An empty
     * scope supplies nothing. NULL keeps the legacy shared entry-point scope.
