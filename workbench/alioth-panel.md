@@ -14,7 +14,7 @@ The SM8250 bus topology places MDP0/1 on MM1 and the shared high-frequency
 outlet on MM0. This experiment leaves the existing DDR votes alone.
 
 The driver logs each BCM address, unit, width and VCD. Both 14-bit fields
-are 16383. ACTIVE0 sends a single request in VCD order, committing only
+are 16383. ACTIVE1 sends one request in VCD order, committing only
 the last command of each domain. An acknowledged vote remains through
 panel rollback and loader exit until reset. The previous APPS vote is
 unknown. Elevated power and temperature can persist after returning to
@@ -22,7 +22,10 @@ unknown. Elevated power and temperature can persist after returning to
 
 If a resource is absent, aliased or lacks bandwidth data, the driver
 sends nothing and stays at 60 Hz. A timeout leaves the vote unknown,
-blocks the mode change and prevents a retry. The log distinguishes this
+with ACTIVE1 isolated and no mode change or retry. Both commands must
+complete before freeing the slot for MMCX. ACTIVE0 remains with DDR.
+The tests drop each of the 18 writes, inject a late reply, invalid IRQ,
+stale completion and partial response. The log distinguishes a timeout
 case from acknowledgment. The tests also check the disabled option,
 shared and separate VCDs, repeated calls and failure after acknowledgment.
 

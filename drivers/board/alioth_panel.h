@@ -192,7 +192,7 @@ k11a_unique_bcm(const struct cmd_db_header *db, uint32_t size, const struct haki
 {
 	unsigned matches = 0;
 	for (unsigned s = 0; s < CMD_DB_SLAVES; ++s) {
-		if (db->slave[s].id != CMD_DB_BCM) continue;
+		if (!db->slave[s].id) continue;
 		for (unsigned i = 0; i < db->slave[s].count; ++i) {
 			const struct cmd_db_entry *e = hakios_cmd_db_entry(db, size, s, i);
 			if (!e) return false;
@@ -200,6 +200,64 @@ k11a_unique_bcm(const struct cmd_db_header *db, uint32_t size, const struct haki
 		}
 	}
 	return matches == 1;
+}
+
+/* board/rpmh.h's normal sender enables completion IRQs and can reuse the
+ * first slot after a timeout. Here require the stronger 16.5 conditions.
+ * Mask only our source. With no IRQ latch, require observed progress before
+ * trusting the command status. Never retry or dismantle an uncertain TCS. */
+static bool
+k11a_vote_locked(struct alioth_panel *p, const uint32_t *address, const uint32_t *data, unsigned count)
+{
+	vm_offset_t base = p->tcs, slot = base + K11A_ACTIVE1;
+	/* One MMCX command, or both MM commands in one trigger. */
+	if ((count != 1 && count != 2) || !k11a_slots(base) || p->quarantined) return false;
+	uint32_t mask = (1u << count) - 1;
+	uint32_t irq = rd(base + TCS_IRQ_ENABLE), control = rd(slot + TCS_CONTROL);
+	p->quarantined = true;
+	if (!k11a_sync(base + TCS_IRQ_ENABLE, irq & ~2u)) return false;
+	if (!k11a_slots(base)) {
+		p->quarantined = !k11a_sync(base + TCS_IRQ_ENABLE, (rd(base + TCS_IRQ_ENABLE) & ~2u) | (irq & 2));
+		return false;
+	}
+	for (unsigned n = 0; n < count; n++) {
+		if (!k11a_sync(slot + TCS_CMD_MSGID(n), MSGID_WRITE_4_BYTES | MSGID_RESPONSE) ||
+		    !k11a_sync(slot + TCS_CMD_ADDR(n), address[n]) ||
+		    !k11a_sync(slot + TCS_CMD_DATA(n), data[n])) return false;
+	}
+	if (!k11a_sync(slot + TCS_WAIT_FOR_COMPLETION, mask) || !k11a_sync(slot + TCS_CMD_ENABLE, mask) ||
+	    !k11a_sync(slot + TCS_CONTROL, 0) || !k11a_sync(slot + TCS_CONTROL, TCS_CONTROL_ENABLE)) return false;
+	k11a_write(slot + TCS_CONTROL, TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
+	bool progress = false, done = false;
+	for (unsigned i = 0; i < 100000; ++i) {
+		uint32_t idle = rd(slot + TCS_STATUS), cmd = rd(slot + K11A_CMD_STATUS), pending = rd(base + TCS_IRQ_STATUS);
+		if (idle == 0xffffffffu || cmd == 0xffffffffu || pending == 0xffffffffu) break;
+		bool complete = (cmd & 0x10100) == 0x10100;
+		if (count == 2) {
+			uint32_t second = rd(slot + K11A_CMD_STATUS + (TCS_CMD_MSGID(1) - TCS_CMD_MSGID(0)));
+			if (second == 0xffffffffu) break;
+			complete &= (second & 0x10100) == 0x10100;
+		}
+		progress |= !idle || !complete;
+		if (idle == 1 && complete && (progress || (pending & 2))) {
+			done = true;
+			break;
+		}
+		spin_us(1);
+	}
+	if (!done) {
+		if (count == 2) p->error = "fb_bw timeout, vote unknown";
+		return false;
+	}
+	if (count == 1) p->voted = true;
+	else p->error = "fb_bw acknowledged, slot cleanup failed";
+	if (!k11a_sync(slot + TCS_CONTROL, TCS_CONTROL_ENABLE) || !k11a_sync(slot + TCS_CONTROL, control) ||
+	    !k11a_sync(slot + TCS_CMD_ENABLE, 0) || !k11a_sync(slot + TCS_WAIT_FOR_COMPLETION, 0)) return false;
+	k11a_write(base + TCS_IRQ_CLEAR, 2);
+	if ((rd(base + TCS_IRQ_STATUS) & 2) ||
+	    !k11a_sync(base + TCS_IRQ_ENABLE, (rd(base + TCS_IRQ_ENABLE) & ~2u) | (irq & 2))) return false;
+	p->quarantined = false;
+	return true;
 }
 
 /* fb_bw=1 (default off) requests maximum average and peak bandwidth on
@@ -210,7 +268,7 @@ k11a_unique_bcm(const struct cmd_db_header *db, uint32_t size, const struct haki
  * No previous APPS aggregate is known. Keep this request until reset,
  * even if a later step fails. Neither restore nor loader exit sends it. */
 static bool
-k11a_fb_bw(struct alioth_panel *p, vm_offset_t rsc, const struct cmd_db_header *db, uint32_t size)
+k11a_fb_bw(struct alioth_panel *p, const struct cmd_db_header *db, uint32_t size)
 {
 	uint32_t enable = 0;
 	if (!PE_parse_boot_argn("fb_bw", &enable, sizeof(enable)) || enable != 1) return true;
@@ -239,63 +297,19 @@ k11a_fb_bw(struct alioth_panel *p, vm_offset_t rsc, const struct cmd_db_header *
 		hakios_icc_raw(b, BCM_TCS_CMD_VOTE_MASK, BCM_TCS_CMD_VOTE_MASK);
 	}
 
+	/* Keep the ICC encoding and VCD order, but leave ACTIVE0 to DDR.
+	 * No other client may recycle an outstanding request on timeout. */
+	uint32_t address[2], data[2];
+	unsigned order[2];
+	if (hakios_icc_commands(both, 2, address, data, order) != 2) return false;
 	hakios_rpmh_lock();
-	const char *problem = k11a_slots(p->tcs) ?
-	    hakios_icc_send(rsc, (uint32_t)(p->tcs - rsc), both, 2) : RPMH_SAYS_BUSY;
+	bool ok = k11a_vote_locked(p, address, data, 2);
 	hakios_rpmh_unlock();
-	if (problem) {
-		if (!strcmp(problem, RPMH_SAYS_NO_ANSWER)) {
-			p->quarantined = true;
-			p->error = "fb_bw timeout, vote unknown";
-		}
-		hakios_say("fb_bw: MM0 MM1 %s (%s), no retry\n", p->error, problem);
+	if (!ok) {
+		hakios_say("fb_bw: MM0 MM1 %s, no retry\n", p->error);
 		return false;
 	}
 	hakios_say("fb_bw: MM0 MM1 X=Y=16383 acknowledged, held until reset\n");
-	return true;
-}
-
-/* board/rpmh.h's normal sender enables completion IRQs and can reuse the
- * first slot after a timeout. Here require the stronger 16.5 conditions.
- * Mask only our source. With no IRQ latch, require observed progress before
- * trusting the command status. Never retry or dismantle an uncertain TCS. */
-static bool
-k11a_vote_locked(struct alioth_panel *p)
-{
-	vm_offset_t base = p->tcs, slot = base + K11A_ACTIVE1;
-	if (!k11a_slots(base) || p->quarantined) return false;
-	uint32_t irq = rd(base + TCS_IRQ_ENABLE), control = rd(slot + TCS_CONTROL);
-	p->quarantined = true;
-	if (!k11a_sync(base + TCS_IRQ_ENABLE, irq & ~2u)) return false;
-	if (!k11a_slots(base)) {
-		p->quarantined = !k11a_sync(base + TCS_IRQ_ENABLE, (rd(base + TCS_IRQ_ENABLE) & ~2u) | (irq & 2));
-		return false;
-	}
-	if (!k11a_sync(slot + TCS_CMD_MSGID(0), MSGID_WRITE_4_BYTES | MSGID_RESPONSE) ||
-	    !k11a_sync(slot + TCS_CMD_ADDR(0), K11A_MMCX) || !k11a_sync(slot + TCS_CMD_DATA(0), p->level) ||
-	    !k11a_sync(slot + TCS_WAIT_FOR_COMPLETION, 1) || !k11a_sync(slot + TCS_CMD_ENABLE, 1) ||
-	    !k11a_sync(slot + TCS_CONTROL, 0) || !k11a_sync(slot + TCS_CONTROL, TCS_CONTROL_ENABLE)) return false;
-	k11a_write(slot + TCS_CONTROL, TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
-	bool progress = false, done = false;
-	for (unsigned i = 0; i < 100000; ++i) {
-		uint32_t idle = rd(slot + TCS_STATUS), cmd = rd(slot + K11A_CMD_STATUS), pending = rd(base + TCS_IRQ_STATUS);
-		if (idle == 0xffffffffu || cmd == 0xffffffffu || pending == 0xffffffffu) break;
-		bool complete = (cmd & 0x10100) == 0x10100;
-		progress |= !idle || !complete;
-		if (idle == 1 && complete && (progress || (pending & 2))) {
-			done = true;
-			break;
-		}
-		spin_us(1);
-	}
-	if (!done) return false;
-	p->voted = true;
-	if (!k11a_sync(slot + TCS_CONTROL, TCS_CONTROL_ENABLE) || !k11a_sync(slot + TCS_CONTROL, control) ||
-	    !k11a_sync(slot + TCS_CMD_ENABLE, 0) || !k11a_sync(slot + TCS_WAIT_FOR_COMPLETION, 0)) return false;
-	k11a_write(base + TCS_IRQ_CLEAR, 2);
-	if ((rd(base + TCS_IRQ_STATUS) & 2) ||
-	    !k11a_sync(base + TCS_IRQ_ENABLE, (rd(base + TCS_IRQ_ENABLE) & ~2u) | (irq & 2))) return false;
-	p->quarantined = false;
 	return true;
 }
 
@@ -715,10 +729,11 @@ alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const s
 	if (!k11a_slots(p->tcs)) return false;
 	p->error = "MDP 300 MHz baseline";
 	if (!k11a_map_meter(p, b) || !k11a_rate(p, 300000000, &p->before.mdp_hz) || !k11a_registers(p)) return false;
-	if (!k11a_fb_bw(p, rsc, db, b->rpmh.cmd_db_size)) return false;
+	if (!k11a_fb_bw(p, db, b->rpmh.cmd_db_size)) return false;
 	p->error = "MMCX vote";
 	hakios_rpmh_lock();
-	bool ok = k11a_vote_locked(p);
+	uint32_t addr = K11A_MMCX, level = p->level;
+	bool ok = k11a_vote_locked(p, &addr, &level, 1);
 	hakios_rpmh_unlock();
 	if (!ok) return false;
 	p->error = "firmware changed";
