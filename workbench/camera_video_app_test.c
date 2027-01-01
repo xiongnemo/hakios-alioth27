@@ -78,8 +78,58 @@ drain_test(void)
 	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323076, 2));
 }
 
+typedef long (*choice_fn)(id, SEL, long, long, long, bool, bool);
+static long choice = 1;
+static unsigned asked;
+
+static long
+native_choice(id self, SEL cmd, long config, long mode, long pro, bool external, bool pair)
+{
+	CHECK(self == &controller && cmd == controller.methods[0].sel);
+	(void)config; (void)mode; (void)pro; (void)external; (void)pair;
+	++asked;
+	return choice;
+}
+
+static void
+avc_test(void)
+{
+	controller = (struct owner){ "CAMUserPreferences", 2, {
+		{ "videoEncodingBehaviorForConfiguration:mode:desiredProResVideoMode:outputToExternalStorage:frontRearSimultaneousVideoEnabled:",
+		    "q48@0:8q16q24q32B40i44", (IMP)native_choice },
+		{ "photoEncodingBehavior", "q16@0:8", (IMP)begin }
+	} };
+	Method m = controller.methods;
+	video_avc_install();
+	CHECK(m->fn == (IMP)native_choice);
+	m->abi = "q48@0:8q16q24q32B40B44";
+	inherited = true;
+	video_avc_install();
+	CHECK(m->fn == (IMP)native_choice);
+	inherited = false;
+	video_avc_install();
+	video_avc_install();
+	choice_fn choose = (choice_fn)m->fn;
+	CHECK(choose(&controller, m->sel, 7, 1, 0, false, false) == 0);
+	CHECK(choose(&controller, m->sel, 6, 1, 0, false, false) == 0);
+	CHECK(asked == 2 && m[1].fn == (IMP)begin);
+	for (int cfg = -1; cfg < 16; ++cfg) {
+		for (int mode = 0; mode < 14; ++mode) {
+			if (mode == 1 && (cfg == 6 || cfg == 7)) continue;
+			CHECK(choose(&controller, m->sel, cfg, mode, 0, false, false) == 1);
+		}
+	}
+	CHECK(choose(&controller, m->sel, 7, 1, 1, false, false) == 1);
+	CHECK(choose(&controller, m->sel, 7, 1, 0, true, false) == 1);
+	CHECK(choose(&controller, m->sel, 7, 1, 0, false, true) == 1);
+	for (choice = -1; choice <= 3; ++choice) {
+		if (choice != 1) CHECK(choose(&controller, m->sel, 7, 1, 0, false, false) == choice);
+	}
+}
+
 int main(void)
 {
+	avc_test();
 	drain_test();
 	CHECK(video_trace_option("cam_photo_trace=0 cam_video_trace=1"));
 	CHECK(!video_trace_option("cam_video_trace=1 cam_video_trace=0"));
