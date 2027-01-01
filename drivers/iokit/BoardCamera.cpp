@@ -7,12 +7,14 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/task.h>
 #include <mach/vm_param.h>
+#include "MiniIOSurface.h"
 
 extern "C" {
 void * hakios_cam_storage(uint64_t size, vm_offset_t *address);
 void hakios_cam_drop(void *storage);
 void * hakios_cam_readonly(void *storage, uint64_t offset, uint64_t length, uint64_t *address);
 bool hakios_cam_revoke(void *mapping);
+bool hakios_cam_direct(uint32_t sid);
 }
 
 void *
@@ -64,4 +66,18 @@ hakios_cam_revoke(void *mapping)
 	IOReturn r = m->unmap();
 	m->release();
 	return r == kIOReturnSuccess;
+}
+
+/* Called before the GPU user client imports the output. A client
+ * IOSurface can be a snapshot (the GPU would write a copy). The
+ * pool retains the surface from this check through completion. */
+bool
+hakios_cam_direct(uint32_t sid)
+{
+	MiniIOSurface *s = MiniIOSurfaceCopy(sid);
+	if (!s) return false;
+	const bool direct = s->memory && !s->client && !s->snapshot && !s->scanoutPhys &&
+	    !s->ubwcOwner && s->info.planeCount == 2;
+	MiniIOSurfaceDrop(s);
+	return direct;
 }

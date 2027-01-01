@@ -13,12 +13,14 @@ static void *hakios_cam_storage(uint64_t n __unused, vm_offset_t *a __unused) { 
 static void hakios_cam_drop(void *m __unused) { }
 static void *hakios_cam_readonly(void *m __unused, uint64_t o __unused, uint64_t n __unused,
     uint64_t *a __unused) { return NULL; }
+static bool hakios_cam_direct(uint32_t sid __unused) { return false; }
 static bool hakios_cam_revoke(void *m __unused) { return false; }
 #else
 extern void *hakios_cam_storage(uint64_t, vm_offset_t *);
 extern void hakios_cam_drop(void *);
 extern void *hakios_cam_readonly(void *, uint64_t, uint64_t, uint64_t *);
 extern bool hakios_cam_revoke(void *);
+extern bool hakios_cam_direct(uint32_t);
 #endif
 
 #define KONA_CAMERA_UID HAKIOS_CAMERA_LOAN_UID
@@ -29,7 +31,7 @@ static struct {
 	uint64_t owner, token;
 	int version;
 	unsigned slot;
-	bool detached, publishing, serving;
+	bool detached, publishing, serving, gpu;
 	int read_error;
 } kona_loan;
 
@@ -194,7 +196,11 @@ kona_camera_close(void)
 	darwin_open = darwin_wanted = false;
 	kona_loan.owner = 0;
 	kona_loan.version = 0;
-	(void)kona_revoke();
+	/* The caller vanished with a live GPU reader or could not confirm
+	 * completion. Keep the descriptor and its mapping, including across
+	 * ring_free, and never lend the slot again. No device write here. */
+	if (kona_loan.gpu) give_up("unconfirmed GPU reader, RAW ring quarantined");
+	else (void)kona_revoke();
 	lck_mtx_unlock(&darwin_lock);
 	wakeup(&darwin_frames_done);
 	wakeup(DARWIN_OPEN_CHANNEL);
@@ -212,11 +218,25 @@ kona_check_read(uint64_t size)
 }
 
 static int
+kona_lease_gpu(const struct hakios_camera_command *c)
+{
+	if (!kona_owner()) return EPERM;
+	if (!kona_loan.map || c->bytes || c->c != kona_loan.slot ||
+	    (((uint64_t)c->b << 32) | c->a) != kona_loan.token) return EINVAL;
+	if (kona_loan.gpu == (bool)c->d) return EBUSY;
+	if (c->d && (kona_loan.detached || broken || leaving || place[c->c].state != PLACE_READING)) return EIO;
+	if (c->d && !hakios_cam_direct(c->d)) return EINVAL;
+	kona_loan.gpu = c->d != 0;
+	return 0;
+}
+
+static int
 kona_lease_release(const struct hakios_camera_command *c)
 {
 	if (!kona_owner()) return EPERM;
 	if (!kona_loan.map || c->bytes || c->d || c->c != kona_loan.slot ||
 	    (((uint64_t)c->b << 32) | c->a) != kona_loan.token) return EINVAL;
+	if (kona_loan.gpu) return EBUSY;
 	return kona_revoke() ? 0 : EIO;
 }
 

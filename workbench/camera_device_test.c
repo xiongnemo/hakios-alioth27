@@ -613,13 +613,14 @@ dispatch_apply_f(size_t n, dispatch_queue_t queue, void *context, void (*work)(v
 	}
 }
 
+static _Thread_local uint64_t mock_delay;
 static uint64_t
 mach_absolute_time(void)
 {
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+	return mock_delay + (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
 static int mach_timebase_info(mach_timebase_info_data_t *tb) { tb->numer = tb->denom = 1; return 0; }
@@ -875,6 +876,20 @@ sysctlbyname(const char *key, void *dst, size_t *len, void *src, size_t size)
 #define __APPLE__ 1
 #include "../components/camera/src/camera_device.c"
 #pragma pop_macro("__APPLE__")
+static enum cam_result gpu_result;
+static bool gpu_late;
+static unsigned gpu_calls, gpu_warms;
+void cam_gpu_warm(void) { ++gpu_warms; }
+enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const struct isp *isp, CVPixelBufferRef pb, const char **why)
+{
+	(void)isp;
+	if (fd != CAMERA_FD || !l || !loan_token || l->token != loan_token || l->address != raw_address ||
+	    !pb || pb->width != CAM_W || pb->height != CAM_H) ++bad_loan;
+	*why = "mock";
+	++gpu_calls;
+	if (gpu_late) mock_delay += 1000000000u;
+	return gpu_result;
+}
 #pragma clang diagnostic pop
 #undef malloc
 #undef calloc
@@ -1538,7 +1553,8 @@ scenario_imx582(void)
 	check_iris();
 	check_connections(true);
 	check_zoom_points(s);
-	CHECK(!s->preview4 && !s->ae30, "off by default");
+	CHECK(!s->preview4 && !s->ae30 && !s->gpu_preview, "off by default");
+	if (gpu_result != CAM_PREPARING) s->gpu_preview = 1;
 	CHECK(preview_option("cam=5 cam_ae30=1 cam_isp4=1", "cam_ae30", 2) == 1 &&
 	    preview_option("cam_ae30=2", "cam_ae30", 2) == 2 && !preview_option("cam_ae30=3", "cam_ae30", 2) &&
 	    !preview_option("cam_ae30=1 cam_ae30=2", "cam_ae30", 2) &&
@@ -1579,9 +1595,20 @@ scenario_imx582(void)
 	CHECK(stream_start(stream_back) == 0, "a live start");
 	CHECK(wait_for(worker_ended, 20000), "worker stopped at the simulated fault");
 	CHECK(stream_stop(stream_back) == 0, "a live stop");
+	if (gpu_result == CAM_UNCONFIRMED) {
+		CHECK(pictures == 2 && large_previews == 1 && s->stills_given == 1, "no delivery without a fence");
+		CHECK(gpu_calls == 1 && returned == 1 && loan_token && !bad_loan, "no RELEASE after unconfirmed work");
+		device_end();
+		CHECK(!outstanding, "worker cleanup");
+		munmap(p,bytes);
+		return;
+	}
 	CHECK(pictures == 4 && large_previews == 3 && s->stills_given == 1, "three previews and one still");
+	CHECK(gpu_warms == (gpu_result != CAM_PREPARING), "only an armed rear stream prepares");
+	CHECK(gpu_calls == (gpu_result == CAM_RENDERED ? (gpu_late ? 1u : 2u) : gpu_result == CAM_FALLBACK ? 1u : 0u),
+	    "GPU receives only previews, refused once per stream");
 	CHECK(mhz_reads == 3, "one read per primary, no still read");
-	CHECK(s->render_four == 2, "the still request stays on the original path, then two full eight-piece previews");
+	CHECK(s->render_four == (gpu_result == CAM_RENDERED ? (gpu_late ? 1u : 0u) : 2u), "CPU takes over from the next preview after a late completion");
 	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
 	CHECK(!bad_loan && !kernel.sensor_commands, "only a header, leases, releases and exposure commands");
 	CHECK(!raw_allocs, "no second RAW frame");
@@ -1589,6 +1616,11 @@ scenario_imx582(void)
 	CHECK(!outstanding && kernel.opens == 1, "no worker allocations left");
 	munmap(p, bytes);
 }
+
+static void scenario_gpu_success(void) { gpu_result = CAM_RENDERED; scenario_imx582(); }
+static void scenario_gpu_late(void) { gpu_late = true; scenario_gpu_success(); }
+static void scenario_gpu_refusal(void) { gpu_result = CAM_FALLBACK; scenario_imx582(); }
+static void scenario_gpu_failure(void) { gpu_result = CAM_UNCONFIRMED; scenario_imx582(); }
 
 /* writes a camera tuning of the smallest kind (one light, one colour temperature: components/camera/tools/camtuning.py) */
 static void
@@ -1891,6 +1923,10 @@ static const struct {
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },
+	{ "gpu_success", scenario_gpu_success },
+	{ "gpu_refusal", scenario_gpu_refusal },
+	{ "gpu_late", scenario_gpu_late },
+	{ "gpu_failure", scenario_gpu_failure },
 	{ "photo43", scenario_photo43 },
 	{ "live_preview", scenario_live_preview },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },

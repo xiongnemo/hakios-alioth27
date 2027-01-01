@@ -1561,3 +1561,64 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	}
 	isp->lsc.on = true;
 }
+
+/* Use the same rounding as the two CPU preview paths. Doing the small
+ * separable tables once here keeps floats (including FMA contraction)
+ * out of the GPU and the per-pixel arithmetic identical. */
+#include "camera_gpu.h"
+bool
+isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
+{
+	if (!p || isp_reference || f->width != 4000 || f->height != 3000 || f->format != 1 ||
+	    f->stride != 5008 || f->black != 64 || f->bayer > 3 ||
+	    (isp->zoom != 1 && isp->zoom != 2)) return false;
+	uint32_t x0, y0, w, h;
+	crop(isp, f, CAM_W, CAM_H, &x0, &y0, &w, &h);
+	bool bilinear = w < CAM_W && h < CAM_H;
+	struct pipe pipe;
+	pipe_init(isp, &pipe);
+	for (int i = 0; i < 9; ++i) {
+		float v = pipe.m[i/3][i%3] * 256;
+		if (!isfinite(v)) return false;
+		p[i] = (int32_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v + (v < 0 ? -0.5f : 0.5f));
+	}
+	p[9] = f->bayer;
+	p[10] = bilinear;
+	for (int i = 0; i < 4096; ++i) p[CAM_GAMMA + i] = isp->gamma[i];
+
+	for (unsigned a = 0; a < 2; ++a) {
+		const unsigned out = a ? CAM_H : CAM_W, size = a ? h : w, start = a ? y0 : x0;
+		const unsigned max = a ? 1499 : 1999, grid = a ? LSC_H : LSC_W;
+		for (unsigned i = 0; i < out; ++i) {
+			int *d = p + (a ? CAM_Y + i * 53 : CAM_X + i * 4);
+			unsigned u = isp->turned ? out - 1 - i : i;
+			if (bilinear) {
+				float v = start + (u + 0.5f) * size / out - 0.5f;
+				d[0] = (int)v;
+				d[1] = (int)((v - d[0]) * 256 + 0.5f);
+			} else {
+				d[0] = start + (a ? u * size / out : (u * ((size << 16) / out)) >> 16);
+				d[1] = 0;
+			}
+			if ((unsigned)d[0] + bilinear > max || (unsigned)d[1] > 256) return false;
+			float g = (float)d[0] / max * (grid - 1);
+			int seg = (int)g;
+			if ((unsigned)seg >= grid - 1) seg = grid - 2;
+			float t = g - seg;
+			if (!a) {
+				d[2] = seg;
+				d[3] = (int)(t * 4096 > 4096 ? 4096 : t * 4096);
+				continue;
+			}
+			for (int c = 0; c < 3; ++c) {
+				for (int x = 0; x < LSC_W; ++x) {
+					float gain = isp->lsc.on ? isp->lsc.gain[c][seg][x] * (1 - t) +
+					    isp->lsc.gain[c][seg + 1][x] * t : 1;
+					if (!(gain >= 0 && gain <= 16)) return false;
+					d[2 + c * LSC_W + x] = (int)(gain * 4096 + 0.5f);
+				}
+			}
+		}
+	}
+	return true;
+}

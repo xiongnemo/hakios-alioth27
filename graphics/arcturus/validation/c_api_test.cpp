@@ -173,6 +173,26 @@ TEST(host_texture_shares_tight_rows_until_the_last_view_and_blit_are_done) {
     arcturus_engine_close(d);
 }
 
+TEST(imx582_raw_pitch_is_four_lines_and_the_view_retains_the_read_only_lease) {
+    constexpr size_t n = 5008 * 3000;
+    void* memory = aligned_alloc(16384, (n + 16383) & ~size_t(16383));
+    CHECK(memory);
+    auto* d = arcturus_engine_open_fake();
+    int ro = 0, released = 0;
+    auto* b = arcturus_engine_buffer_new_upload(d, memory, n, [](void* p) { ++*static_cast<int*>(p); }, &released, &ro);
+    CHECK(b && ro);
+    CHECK(!arcturus_engine_texture_new_buffer(b, 2, 53, 1252, 3000, 1, 0, 5008));
+    CHECK(!arcturus_engine_texture_new_buffer(b, 2, 53, 5008, 751, 1, 0, 20032));
+    auto* raw = arcturus_engine_texture_new_buffer(b, 2, 53, 5008, 750, 1, 0, 20032);
+    CHECK(raw);
+    arcturus_engine_buffer_free(b);
+    CHECK_EQ(released, 0);
+    arcturus_engine_texture_free(raw);
+    CHECK_EQ(released, 1);
+    arcturus_engine_close(d);
+    free(memory);
+}
+
 TEST(upload_reader_recorded_first_but_submitted_last_uses_the_promoted_storage) {
     alignas(16384) uint8_t pages[65536];
     memset(pages, 0x11, sizeof(pages));

@@ -517,6 +517,58 @@ scenario_cadence(void)
 
 }
 
+#include "../components/camera/src/camera_gpu_kernel.h"
+#define ISP_GPU_HOST
+#include "../components/camera/src/camera_gpu_kernel.h"
+
+static void
+scenario_gpu(void)
+{
+	/* Check the actual command-side expression too. A macro argument
+	 * named x once replaced the component selector of the R32 load. */
+	CHECK(strstr(cam_gpu_source,"raw.read(uint2((a),(cy>>1))).x") &&
+	    strstr(cam_gpu_source,"raw.read(uint2((a+1),(cy>>1))).x"), "two packed reads use the first channel");
+	enum { pitch = 1536, yn = CAM_H*pitch, total = yn + yn/2 };
+	struct hakios_camera_frame f = { .width=4000, .height=3000, .stride=5008, .format=1, .black=64 };
+	uint32_t *raw = malloc(5008*3000);
+	uint8_t *cpu = malloc(total), *gpu = malloc(total);
+	int *params = malloc(CAM_WORDS*sizeof(int));
+	if (!raw || !cpu || !gpu || !params) abort();
+	unsigned seed = 729;
+	for (int i = 0; i < 5008*750; ++i) raw[i] = seed = 1664525u*seed + 1013904223u;
+	struct isp isp;
+	isp_init(&isp);
+	isp.digital = 1.25f;
+	isp.wb[0] = 1.75f;
+	isp.ccm[2][1] = -0.52f;
+	for (int j = 0; j < 8; ++j) {
+		isp.zoom = (j & 4) ? 2 : 1;
+		isp.turned = j & 1;
+		f.bayer = j & 3;
+		isp.lsc.on = j % 3 != 0;
+		for (int c = 0; c < 3; ++c)
+			for (int y = 0; y < 13; ++y) for (int x = 0; x < 17; ++x)
+				isp.lsc.gain[c][y][x] = (35 + x*3 + y*2 + c*13) / 60.0f;
+		memset(cpu, 0xc2, total);
+		memset(gpu, 0xc2, total);
+		isp_render_nv12(&isp, &f, (void *)raw, cpu, pitch, cpu+yn, pitch, CAM_W, CAM_H, 0, CAM_H, false);
+		CHECK(isp_gpu_params(params, &isp, &f), "parameters %d", j);
+		for (int row = 0; row < CAM_H; row += 2)
+			for (int x = 0; x < CAM_W; x += 2)
+				isp_gpu_pair(raw,params,x,row,gpu,gpu+yn,pitch);
+		CHECK(!memcmp(cpu,gpu,total), "RAW10 and both plane pitches, case %d", j);
+	}
+	isp.zoom = 1.75f;
+	CHECK(!isp_gpu_params(params, &isp, &f), "intermediate zoom");
+	isp.zoom = 1;
+	f.stride--;
+	CHECK(!isp_gpu_params(params, &isp, &f), "unknown stride");
+	free(params);
+	free(cpu);
+	free(gpu);
+	free(raw);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -527,6 +579,7 @@ main(int argc, char **argv)
 		{ "no_memory", scenario_no_memory },
 		{ "preview4", scenario_preview4 },
 		{ "cadence", scenario_cadence },
+		{ "gpu", scenario_gpu },
 	};
 
 	if (argc < 2) {

@@ -8,7 +8,7 @@ enum kona_step {
 };
 struct kona_request {
 	unsigned cam, limit, last;
-	bool fake, nom;
+	bool fake, nom, gpu;
 };
 static inline bool
 kona_request_parse(const char *s, struct kona_request *r)
@@ -44,6 +44,7 @@ kona_request_parse(const char *s, struct kona_request *r)
 		unsigned x = v[1] - '0';
 		if (bit == 1 && x != 1) return false;
 		if ((bit == 128 || bit == 1024) && x > 2) return false; /* user space only */
+		if (bit == 1024) r->gpu = x == 1;
 		if (bit == 2) r->cam = x;
 		if (bit == 4) step = x;
 		if ((bit == 32 || bit == 64 || bit == 256) && x > 1) return false; /* user space only, boolean, no duplicates */

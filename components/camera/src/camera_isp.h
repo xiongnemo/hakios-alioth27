@@ -117,7 +117,7 @@ void isp_awb(struct isp *isp, const struct isp_stats *s);
 /* One bit per actual route. The caller combines pieces to detect a
  * partial fallback even when only one allocation failed. */
 enum isp_path {
-	ISP_NEAREST = 1, ISP_FOUR = 2, ISP_BILINEAR = 4, ISP_REFERENCE = 8, ISP_BGRA = 16, ISP_SKIPPED = 32
+	ISP_NEAREST = 1, ISP_FOUR = 2, ISP_BILINEAR = 4, ISP_REFERENCE = 8, ISP_BGRA = 16, ISP_SKIPPED = 32, ISP_GPU = 64
 };
 enum isp_path isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range);

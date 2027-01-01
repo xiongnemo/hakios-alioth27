@@ -105,8 +105,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # /dev/hakios-camera (components/camera/src/inject_capture.c; the capture device and its picture processor are 16.5's,
 # components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: HAKIOS_IOS27)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
-	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -o "$O/libhakios-capture.dylib" \
-	-x objective-c -fobjc-exceptions "$RN/../components/camera/src/inject_capture.c" \
+	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework Foundation -framework Metal -lobjc -o "$O/libhakios-capture.dylib" \
+	-x objective-c -fobjc-exceptions "$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_gpu.m" \
 	-x c "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
