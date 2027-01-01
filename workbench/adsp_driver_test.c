@@ -204,6 +204,9 @@ test_wake(event_t event)
 #define lck_mtx_lock(lock) test_lock(lock)
 #define hakios_scm_call test_scm
 #define get adsp_get
+static bool panel_dark;
+static unsigned panel_checks;
+bool hakios_alioth_dark(void) { panel_checks++; return panel_dark; }
 #include "board/adsp.c"
 #undef get
 #undef assert_wait_timeout
@@ -448,10 +451,16 @@ idle_lookup(void)
 	CHECK(qrtr_ops.lookup(&port, 400, 1, 0) == 0, "QRTR lookup while armed");
 }
 
+static void
+relight(void)
+{
+	panel_dark = false;
+}
+
 /* One listener, synthetic producer. The queue, IPCC, APR and QRTR are the
  * driver's. No real DSP, IRQ or dependency on the host's timer resolution. */
 static void
-idle_polls(void)
+idle_polls_for(bool dark_only)
 {
 	struct glink_poll p = { 0 };
 	unsigned counts[16];
@@ -471,9 +480,24 @@ idle_polls(void)
 	boot_args = "glink_idle=10";
 	glink_idle_start(&adsp_idle);
 	CHECK(!idle_ops, "a duration is not an enable");
-	boot_args = "glink_idle=1";
+	boot_args = "glink_dark=2";
+	glink_idle_start(&adsp_idle);
+	CHECK(!idle_ops, "dark policy requires exactly one");
+	boot_args = dark_only ? "glink_dark=1" : "glink_idle=1";
 	glink_idle_start(&adsp_idle);
 	CHECK(idle_ops == &adsp_idle, "alioth opted in");
+	if (dark_only) {
+		for (unsigned i = 0; i < 12; i++) glink_idle_polled(&p, false);
+		CHECK(!p.quiet, "lit polls cannot qualify");
+		panel_dark = true;
+		for (unsigned i = 0; i < 10; i++) glink_idle_polled(&p, false);
+		CHECK(p.quiet == 10, "ten dark polls qualify");
+		on_declare = relight;
+		glink_idle_wait(&p);
+		on_declare = NULL;
+		CHECK(!p.quiet && !wait_blocks && !idle_armed, "relight while declaring the wait cancels it");
+		panel_dark = true;
+	}
 	glink_idle_polled(&p, true);
 	for (unsigned i = 0; i < 10; i++) {
 		glink_idle_wait(&p);
@@ -543,7 +567,11 @@ idle_polls(void)
 	CHECK(!idle_ops && !idle_armed && wait_wakes == 2 && p.kicked == 3, "stop woke listener");
 	glink_idle_wait(&p);
 	CHECK(wait_blocks == 3, "no long waits after stop");
+	CHECK((panel_checks != 0) == dark_only, "normal idle policy is independent of panel state");
 }
+
+static void idle_polls(void) { idle_polls_for(false); }
+static void idle_dark(void) { idle_polls_for(true); }
 
 /* a message sent on a channel on a thread of its own, as the sound's and the battery's threads send */
 static struct {
@@ -944,6 +972,7 @@ static const struct {
 		{ "our_queue", our_queue }, { "no_queue_of_ours", no_queue_of_ours }, { "a_relocatable_image", a_relocatable_image }, { "an_image_linked_elsewhere", an_image_linked_elsewhere },
 		{ "a_fixed_image", a_fixed_image },
 	{ "idle_polls", idle_polls },
+	{ "idle_dark", idle_dark },
 	{ "intent_answer_own_channel", intent_answer_own_channel },
 	{ "intent_told_again", intent_told_again },
 	{ "dsp_gives_up", dsp_gives_up },

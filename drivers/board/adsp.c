@@ -105,6 +105,7 @@
 #include "scm.h"
 #include "cache.h"
 #include "board.h"
+#include "power_rest.h"
 #include "time.h"
 #include "dsp_rails.h"
 
@@ -2210,6 +2211,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	dsp_words(&last);
 	while (__atomic_load_n(&link_wanted, __ATOMIC_ACQUIRE)) {
 		glink_idle_wait(&poll);
+		rest_count(REST_ADSP_LOOK);
 		bool busy = doorbells();
 		if (!dsp_words(&words)) {
 			busy = true;

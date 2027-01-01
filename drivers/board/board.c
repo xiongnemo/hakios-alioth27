@@ -25,6 +25,8 @@
 
 struct rest_gpu hakios_rest_gpu;
 bool hakios_rest_enabled;
+bool hakios_polls_enabled;
+uint32_t hakios_polls[REST_COUNTERS];
 uint32_t hakios_rest_light;
 
 static const struct hakios_board *found;

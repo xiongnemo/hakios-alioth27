@@ -35,6 +35,7 @@
 #include "kernel.h"
 #include "cache.h"
 #include "board.h"
+#include "power_rest.h"
 
 #define say hakios_wifi_say
 
@@ -265,6 +266,20 @@ void
 lx_os_wakeup(const void *address)
 {
 	thread_wakeup((event_t)address);
+}
+
+extern bool hakios_alioth_dark(void);
+
+int
+lx_os_panel_dark(void)
+{
+	return hakios_alioth_dark();
+}
+
+void
+lx_os_wq_return(int timed_out)
+{
+	rest_count(timed_out ? REST_WQ_TIMEOUT : REST_WQ_OTHER);
 }
 
 /* ---- the rest of the machine ------------------------------------------------------------------------- */

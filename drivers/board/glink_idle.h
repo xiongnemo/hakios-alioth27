@@ -23,19 +23,28 @@ struct glink_poll {
 static const struct glink_idle_ops *idle_ops;
 static uint32_t idle_generation;
 static bool idle_armed;
+static bool idle_dark_only;
+extern bool hakios_alioth_dark(void);
 
-/* Boot-arg glink_idle=1 on alioth: only a link already handed to the system. */
+/* Boot-arg glink_idle=1 on alioth: only a link already handed to the system.
+ * glink_dark=1 on alioth permits 4 ms waits after ten quiet DSP polls with the display confirmed off.
+ * The original all-day option takes precedence. */
 static void
 glink_idle_start(const struct glink_idle_ops *ops)
 {
 	const struct hakios_board *b = hakios_board();
-	uint32_t mode = 0;
+	uint32_t mode = 0, dark = 0;
 
-	if (b && (b->features & ops->feature) && strcmp(b->name, "alioth") == 0 && strcmp(b->soc, "sm8250") == 0 &&
-	    PE_parse_boot_argn("glink_idle", &mode, sizeof(mode)) && mode == 1) {
-		__atomic_store_n(&idle_ops, ops, __ATOMIC_RELEASE);
-		tell(DSP_LINK ": glink_idle=1: %u ms after %u quiet polls\n", GLINK_IDLE_MS, GLINK_QUIET_POLLS);
-	}
+	if (!b || !(b->features & ops->feature) || !b->name || strcmp(b->name, "alioth") ||
+	    !b->soc || strcmp(b->soc, "sm8250")) return;
+	bool always = PE_parse_boot_argn("glink_idle", &mode, sizeof(mode)) && mode == 1;
+	if (!always && (!PE_parse_boot_argn("glink_dark", &dark, sizeof(dark)) || dark != 1)) return;
+
+	/* Publish the policy together with the callbacks at handoff. */
+	idle_dark_only = !always;
+	__atomic_store_n(&idle_ops, ops, __ATOMIC_RELEASE);
+	tell(DSP_LINK ": %s=1: %u ms after %u quiet polls\n",
+	    always ? "glink_idle" : "glink_dark", GLINK_IDLE_MS, GLINK_QUIET_POLLS);
 }
 
 /* Publish the work before checking for a sleeper. With both sides in the
@@ -75,8 +84,8 @@ glink_idle_polled(struct glink_poll *p, bool busy)
 	if (!ops) return;
 
 	uint32_t sent = __atomic_load_n(&idle_generation, __ATOMIC_ACQUIRE);
-	busy = busy || p->seen != sent || p->heard != glink.heard || !glink.up || !glink.agreed ||
-	    glink.broken || glink.given_up || (ops->busy && ops->busy()) ||
+	busy = busy || (idle_dark_only && !hakios_alioth_dark()) || p->seen != sent || p->heard != glink.heard ||
+	    !glink.up || !glink.agreed || glink.broken || glink.given_up || (ops->busy && ops->busy()) ||
 	    smem_word(glink.descriptor + GLINK_THEIR_HEAD) != smem_word(glink.descriptor + GLINK_THEIR_TAIL) ||
 	    smem_word(glink.descriptor + GLINK_OUR_HEAD) != smem_word(glink.descriptor + GLINK_OUR_TAIL);
 	p->heard = glink.heard;
@@ -98,6 +107,7 @@ glink_idle_wait(struct glink_poll *p)
 		return;
 	}
 	if (!p->since_us) p->since_us = now_us();
+	if (p->quiet && idle_dark_only && !hakios_alioth_dark()) p->quiet = 0;
 	if (p->quiet < GLINK_QUIET_POLLS || (ops->busy && ops->busy())) {
 		p->fast++;
 		sleep_us(1000);
@@ -109,7 +119,8 @@ glink_idle_wait(struct glink_poll *p)
 	assert_wait_timeout((event_t)&idle_generation, THREAD_UNINT, GLINK_IDLE_MS, NSEC_PER_MSEC);
 	__atomic_store_n(&idle_armed, true, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&idle_generation, __ATOMIC_SEQ_CST) != p->seen ||
-	    !__atomic_load_n(&idle_ops, __ATOMIC_ACQUIRE)) {
+	    !__atomic_load_n(&idle_ops, __ATOMIC_ACQUIRE) || (idle_dark_only && !hakios_alioth_dark())) {
+		p->quiet = 0;
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else {
 		p->slow++;

@@ -255,6 +255,12 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 #include "board/backlight.c"
 
 static uint32_t last_sent(void);
+static unsigned relights;
+void hakios_cpufreq_relight(void)
+{
+	if (!hakios_alioth_dark()) relights++;
+}
+
 static volatile unsigned ddr_edges;
 void hakios_ddr_dark(bool off)
 {
@@ -388,7 +394,7 @@ preview(const char *args, const char *expect)
 	settle();
 	hakios_backlight_quiesce();
 	CHECK(!m.writes && !m.errors && !m.sent_n && c.ahb == 1, "wrote during rehearsal or exit");
-	CHECK(!hakios_rest_light && !ddr_edges && !hakios_alioth_dark(), "no hint for consumers");
+	CHECK(!hakios_rest_light && !ddr_edges && !relights && !hakios_alioth_dark(), "no hint for consumers");
 	CHECK(times_logged("bl-rehearse: request=") == 1, "exactly one check");
 }
 
@@ -412,13 +418,25 @@ alioth_observed(void)
 	WAIT_FOR((hakios_rest_light & 3) == REST_LIT, 1000);
 	CHECK(!hakios_alioth_dark() && (hakios_rest_light & 3) == REST_LIT, "on");
 	set("power", 0);
-	WAIT_FOR(hakios_alioth_dark(), 1000);
+	WAIT_FOR(hakios_alioth_dark() && ddr_edges == 1, 1000);
 	CHECK(hakios_alioth_dark() && last_sent() == 0 && !m.errors, "successful dark command");
 	set("power", 2);
 	CHECK(!hakios_alioth_dark(), "dim request releases the hint immediately");
+	CHECK(relights == 1, "notify the governor with the hint already released");
 	WAIT_FOR((hakios_rest_light & 3) == REST_LIT, 1000);
 	CHECK((hakios_rest_light & 3) == REST_LIT && last_sent() != 0, "lit again");
 	CHECK(ddr_edges == 12, "lower after dark and restore before the first lit command: %u", ddr_edges);
+
+	/* The same request reaches the worker whether or not an input
+	 * event preceded it, e.g. a notification lighting the display. */
+	set("power", 0);
+	WAIT_FOR(hakios_alioth_dark() && ddr_edges == 121, 1000);
+	CHECK(hakios_alioth_dark() && last_sent() == 0, "a second confirmed dark interval");
+	set("power", 1);
+	set("power", 1);
+	CHECK(!hakios_alioth_dark() && relights == 2, "one relight edge without a preceding touch");
+	WAIT_FOR((hakios_rest_light & 3) == REST_LIT, 1000);
+	CHECK(ddr_edges == 1212 && last_sent() != 0 && !m.errors, "restored twice without a display error");
 }
 
 static void

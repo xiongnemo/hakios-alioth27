@@ -907,7 +907,10 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
+		bool was_off = power == 0;
+
 		power = value > 2 ? 1 : value;
+		if (was_off && power && !rehearse) hakios_cpufreq_relight();
 		if (rehearse) {
 			__atomic_store_n(&saw_power, 1u, __ATOMIC_RELEASE);
 			thread_wakeup(&saw_power);

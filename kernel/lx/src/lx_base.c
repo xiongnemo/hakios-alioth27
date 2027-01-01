@@ -691,14 +691,17 @@ worker(void *argument)
 {
 	struct lx_workqueue *queue = argument;
 	struct work_struct *work;
-	unsigned long long idle_ns = SLICE_NS;
+	const unsigned long long idle_ns = 100 * 1000000ull;
+	const bool always = lx_os_option("wifi_wq_idle") == 100;
+	const bool dark_only = !always && lx_os_option("wifi_wq_dark") == 1;
 
 	/* Only the empty wait. queue_work_locked wakes this address under
 	 * the same lock that lx_os_sleep drops when it starts waiting.
 	 */
-	if (lx_os_option("wifi_wq_idle") == 100) {
-		idle_ns = 100 * 1000000ull;
+	if (always) {
 		lx_tell("lx: wifi_wq_idle=100: empty queue %s waits up to 100 ms\n", queue->name);
+	} else if (dark_only) {
+		lx_tell("lx: wifi_wq_dark=1: empty queue waits up to 100 ms while dark\n");
 	}
 	queue->thread = lx_os_thread_self();
 	for (;;) {
@@ -706,7 +709,11 @@ worker(void *argument)
 		queue->running = NULL;
 		lx_os_wakeup(&queue->running);
 		while (queue->count == 0) {
-			lx_os_sleep(queue, idle_ns);
+			/* A display change alone queues no work. Recheck the hint
+			 * at every empty wait, including after a spurious wakeup. */
+			bool longer = always || (dark_only && lx_os_panel_dark());
+			int timed_out = lx_os_sleep(queue, longer ? idle_ns : SLICE_NS);
+			lx_os_wq_return(timed_out);
 		}
 		work = queue->waiting[queue->first];
 		queue->first = (queue->first + 1) % nitems(queue->waiting);
