@@ -1164,6 +1164,7 @@ test_health(void)
 	assert(!test_sample(&h, top, intf, lm, 1, k, true) && !top[6]);
 	assert(test_sample(&h, top, intf, lm, 2, k, true) == FB_HEALTH_UNDER);
 	assert(top[6] == ur && h.under == 1);
+	assert(h.top_or == (vs | ur));
 	top[6] = 0;
 	top[5] = vs;
 	intf[0x180/4] = ih;
@@ -1207,15 +1208,95 @@ test_health(void)
 	assert(!test_sample(&h,top,intf,lm,0,k,true) && h.missed == 2);
 	top[5] = ~0u;
 	assert(!test_sample(&h,top,intf,lm,1,k,true) && !top[6] && h.invalid == 1);
+	assert(h.top_or == (vs | ur));
 	h.active = false; /* after dark: do not date a pending error */
 	top[5] = ur;
 	assert(!test_sample(&h,top,intf,lm,455,k,true) && h.previous == 2 && h.under == 1);
+}
+
+static void
+test_link(void)
+{
+	uint32_t d[256] = {0}, old[256];
+	struct fb_link t = {0};
+	struct fb_link_window *w = &t.w;
+	const uint32_t period = 8248;
+	d[0x0c/4] = 0x33330301u; /* normal FIFO flags */
+	d[0x68/4] = 0x10;
+	d[0xb8/4] = 123;
+	d[0xbc/4] = 456;
+	assert(!fb_link_errors(&t,d,2) && w->reads == 1 && !w->errors);
+	assert(w->lp == 123 && w->hs == 456);
+	d[0x0c/4] = 0xfffffffe;
+	d[0x68/4] = 0xfffffff0;
+	d[0xc0/4] = 0x111f;
+	d[0xb4/4] = 0x111ff;
+	d[0x120/4] = 0x12345;
+	memcpy(old,d,sizeof(d));
+	assert(fb_link_errors(&t,d,0x80000004u));
+	assert(!fb_link_errors(&t,d,4) && w->errors == 2 && w->reads == 3);
+	assert(w->fifo == 0xcccc0480u && w->ack == 0x01938000u && w->timeout == 0x111 &&
+	    w->phy == 0x11111 && w->clk == 0x10000 && w->conflict == 0x80000000u);
+	assert(!t.prior);
+	struct fb_link sticky = {0};
+	assert(fb_link_errors(&sticky,d,4) && sticky.prior);
+	assert(!memcmp(old,d,sizeof(d))); /* ACK is shared. No DSI writes. */
+	fb_link_close(&t);
+	assert(t.bad_windows == 1 && t.windows == 1);
+	memset(w,0,sizeof(*w));
+	memset(d,0,sizeof(d));
+	assert(!fb_link_errors(&t,d,0));
+	/* DMA busy alone is a brightness command, not a frame. Three
+	 * transfers with idle on both sides, duration 4.8 / 7 / 6 ms. */
+	unsigned widths[] = {4800,7000,6000};
+	for (unsigned i=0; i<3; ++i) {
+		uint64_t at = 1000 + period*i;
+		assert(!fb_link_tick(&t,at,period,2200,2400,2));
+		for (unsigned j=0; j<widths[i]; j+=200)
+			assert(!fb_link_tick(&t,at+200+j,period,j/4,1+j/3,4));
+		for (unsigned j=widths[i]; j+200 < period; j+=200)
+			assert(!fb_link_tick(&t,at+200+j,period,1800,2400,0));
+	}
+	assert(w->te == 3 && w->wr == 3 && w->mdp.n == 3 && w->pp.n == 3);
+	assert(w->mdp.min == 4800 && w->mdp.max == 7000 && fb_link_median(&w->mdp) == 6000);
+	assert(w->mdp.uncertainty == 250 && !w->cross && !w->restart && !w->mdp.over);
+	fb_link_close(&t);
+	assert(t.windows==2 && t.bad_windows==1);
+	/* A second write pointer reset and TE edge inside a sampled busy
+	 * interval. Count the ambiguous burst, never a fake double time. */
+	t.valid=false;
+	fb_link_tick(&t,30000,period,2000,2400,0);
+	for (unsigned j=0; j<8; j++) fb_link_tick(&t,31000+j*1000,period,100+j*260,100+j*300,4);
+	fb_link_tick(&t,39000,period,0,100,4);
+	fb_link_tick(&t,40000,period,200,2400,0);
+	assert(w->cross==1 && w->restart==1 && w->mdp.n==3 && w->pp.n==3);
+	/* Overrun with no next start, then no TE for >2 periods. */
+	t.valid=false;
+	fb_link_tick(&t,41000,period,2000,2400,0);
+	for(unsigned j=0;j<10;j++) fb_link_tick(&t,42000+j*1000,period,0,100,4);
+	for(unsigned j=0;j<12;j++) fb_link_tick(&t,52000+j*1000,period,0,2400,0);
+	assert(w->mdp.n==4 && w->mdp.over==1 && w->late==1);
+	/* Drop partial measurements across descheduling, sleep, bad reads. */
+	fb_link_tick(&t,64000,period,0,100,4);
+	fb_link_tick(&t,85000,period,0,2400,0);
+	assert(w->gaps==1 && w->mdp.n==4 && w->late==1);
+	fb_link_tick(&t,85200,period,0,2400,~0u);
+	assert(!t.valid && w->invalid==1);
+	t.valid=false;
+	fb_link_tick(&t,98000,period,100,1234,4);
+	fb_link_tick(&t,98200,period,120,2400,0);
+	assert(w->mdp.n==4 && w->pp.n==4);
+	/* Sample skew alone can put the lower bound either side of TE. */
+	struct fb_link_edge e = {100,200,true};
+	assert(!fb_link_pulse(&w->mdp,&e,8600,8460,period,true,false,false));
+	assert(w->mdp.over==1 && w->mdp.near==1);
 }
 
 int
 main(void)
 {
 	test_health();
+	test_link();
 	test_flip_timeout();
 	test_ubwc_first_frame();
 	test_ubwc_auto();

@@ -273,7 +273,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `fb_filter` | fb_filter=0: the picture is scaled to the panel nearest neighbour, as it once was. |
 | `fb_flip` | Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through, soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). |
 | `fb_fps` | and second by second ("fps:" lines, fb_fps=1, the default): the frames shown in it, the time they moved (the frame-to-frame times under FRAME_PAUSE), the longest of those, how many were over 20 ms (a refresh missed at 60 a second) and over 34 (two missed) |
-| `fb_health` | fb_health=1 (K40, off by default) counts DPU underruns, clearing only TOP0 bit 26, and compares existing one-frame MISR signatures between flips. |
+| `fb_health` | fb_health=1 (K40, off by default) reports TOP0 status OR, underruns, passive MISR comparisons, DSI0 errors and MDP busy/write pointer times every 5 s, clearing only TOP0 bit 26. |
 | `fb_hwc` | fb_hwc=1 audits DMA0 and LM0 without writes. =2 enables checked full-screen two-plane BGRA on alioth at native 60 Hz with fb_swap_guard=2 and fb_swap_wait=1. |
 | `fb_hz` | 60 Hz (boot-arg fb_hz=N: at N), with one colour mode, 8-bit RGB. |
 | `fb_planes` | fb_planes=1 counts retained swap layers and native two-plane layout candidates on alioth (read only, default off). |
