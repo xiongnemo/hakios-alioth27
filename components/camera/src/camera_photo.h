@@ -31,17 +31,17 @@ static inline bool video_trace_option(const char *args) { return capture_trace_o
 
 #ifdef HAKIOS_IOS27
 static bool
-capture_trace_enabled(bool video)
+capture_option_enabled(const char *key)
 {
 	char args[2048] = "";
 	size_t n = sizeof(args) - 1;
 	struct stat st;
-	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && (video ? video_trace_option(args) : photo_trace_option(args)) &&
+	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && capture_trace_option(args, key) &&
 	    !stat(HAKIOS_CAMERA_DEVICE, &st) && S_ISCHR(st.st_mode) &&
 	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
 }
-static inline bool photo_trace_enabled(void) { return capture_trace_enabled(false); }
-static inline bool video_trace_enabled(void) { return capture_trace_enabled(true); }
+static inline bool photo_trace_enabled(void) { return capture_option_enabled("cam_photo_trace"); }
+static inline bool video_trace_enabled(void) { return capture_option_enabled("cam_video_trace"); }
 #endif
 
 /* At most eight timings per process. There is no oldest/nearest-frame

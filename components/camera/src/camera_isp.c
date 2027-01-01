@@ -1636,14 +1636,15 @@ isp_tune(struct isp *isp, float lux_index, float cct)
  * out of the GPU and the per-pixel arithmetic identical. */
 #include "camera_gpu.h"
 static bool
-gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f, bool textures)
+gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f, bool textures, bool video)
 {
 	if (!p || isp_reference || f->width != 4000 || f->height != 3000 || f->format != 1 ||
 	    f->stride != 5008 || f->black != 64 || f->bayer > 3 ||
 	    (isp->zoom != 1 && isp->zoom != 2)) return false;
 	uint32_t x0, y0, w, h;
-	crop(isp, f, CAM_W, CAM_H, &x0, &y0, &w, &h);
-	bool bilinear = w < CAM_W && h < CAM_H;
+	const unsigned width = video ? CAM_VIDEO_W : CAM_W, height = video ? CAM_VIDEO_H : CAM_H;
+	crop(isp, f, width, height, &x0, &y0, &w, &h);
+	bool bilinear = w < width && h < height;
 	struct pipe pipe;
 	pipe_init(isp, &pipe);
 	for (int i = 0; i < 9; ++i) {
@@ -1656,16 +1657,16 @@ gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f, b
 	p[11] = 0; /* Reused table. Only the live caller can enable the test card. */
 	if (textures) {
 		/* Construct the R8 view directly. No staging array or conversion. */
-		for (int i = 0; i < 4096; ++i) ((uint8_t *)(p+CAM_LUT))[i] = isp->gamma[i];
+		for (int i = 0; i < 4096; ++i) ((uint8_t *)(p + (video ? CAM_VIDEO_LUT : CAM_LUT)))[i] = isp->gamma[i];
 	} else {
 		for (int i = 0; i < 4096; ++i) p[CAM_GAMMA + i] = isp->gamma[i];
 	}
 
 	for (unsigned a = 0; a < 2; ++a) {
-		const unsigned out = a ? CAM_H : CAM_W, size = a ? h : w, start = a ? y0 : x0;
+		const unsigned out = a ? height : width, size = a ? h : w, start = a ? y0 : x0;
 		const unsigned max = a ? 1499 : 1999, grid = a ? LSC_H : LSC_W;
 		for (unsigned i = 0; i < out; ++i) {
-			int *row = a ? p + CAM_Y + i * (textures ? CAM_ROW_INTS : 53) : NULL;
+			int *row = a ? p + (video ? CAM_VIDEO_Y : CAM_Y) + i * (textures ? CAM_ROW_INTS : 53) : NULL;
 			int *d = a ? row + (textures ? 17*4 : 0) : p + CAM_X + i * 4;
 			unsigned u = isp->turned ? out - 1 - i : i;
 			if (bilinear) {
@@ -1703,12 +1704,12 @@ gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f, b
 bool
 isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
 {
-	return gpu_params(p, isp, f, false);
+	return gpu_params(p, isp, f, false, false);
 }
 
 #endif
 bool
-isp_gpu_tables(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
+isp_gpu_tables(int *p, const struct isp *isp, const struct hakios_camera_frame *f, bool video)
 {
-	return gpu_params(p, isp, f, true);
+	return gpu_params(p, isp, f, true, video);
 }

@@ -92,6 +92,42 @@ photo_app_install(void)
 }
 
 #ifdef HAKIOS_IOS27
+/* 24B119 CameraUI. For ordinary 720p30 and 1080p30 movies only,
+ * ask the native codec chooser for the same preference as Most
+ * Compatible. It still checks the available codecs before choosing.
+ * Leave the user's saved preferences and photo encoding alone. */
+typedef long (*video_choice_fn)(id, SEL, long, long, long, bool, bool);
+static video_choice_fn video_original_choice;
+
+static long
+video_choose(id self, SEL cmd, long config, long mode, long pro, bool external, bool pair)
+{
+	static unsigned logged;
+	long behavior = video_original_choice(self, cmd, config, mode, pro, external, pair);
+	if (mode != 1 || (config != 6 && config != 7) || pro || external || pair) return behavior;
+	long preference = behavior == 1 ? 0 : behavior;
+	unsigned bit = 1u << config;
+	if (!(__atomic_fetch_or(&logged, bit, __ATOMIC_RELAXED) & bit))
+		say("hakios: video app avc mode=%ld config=%ld behavior=%ld->%ld\n",
+		    mode, config, behavior, preference);
+	return preference;
+}
+
+static void
+video_avc_install(void)
+{
+	if (video_original_choice) return;
+	Method m = photo_method(objc_getClass("CAMUserPreferences"), sel_registerName(
+	    "videoEncodingBehaviorForConfiguration:mode:desiredProResVideoMode:outputToExternalStorage:"
+	    "frontRearSimultaneousVideoEnabled:"), "q48@0:8q16q24q32B40B44");
+	if (!m || !(video_original_choice = (video_choice_fn)method_getImplementation(m))) {
+		say("hakios: video app avc preference unavailable\n");
+		return;
+	}
+	method_setImplementation(m, (IMP)video_choose);
+	say("hakios: video app avc armed=1\n");
+}
+
 /* 24B119: CAMCaptureMovieFileOutput forwards this final notification
  * to its wrapped delegate. Observe just the outer call, once per file.
  * A completed movie can carry a warning. This says nothing about Photos. */

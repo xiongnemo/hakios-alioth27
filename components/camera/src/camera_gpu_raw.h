@@ -2,7 +2,8 @@
  * 1x: source step 2000/1504 or 1500/1128, rounded down, so adjacent
  * cells differ by 1 or 2 (the X table uses a 16.16 step). 2x: half
  * that, so 0 or 1. The extra bilinear tap at 2x makes the span at
- * most 2 either way. Reversal only swaps the two bases. Thus there
+ * most 2 either way. Video at 2x has an even smaller source step
+ * (1000/1920 in X). Reversal only swaps the two bases. Thus there
  * are at most 3 Bayer rows and 2 adjacent RAW10 groups per line.
  *
  * Group q starts at byte 5*q and consumes two words. The next starts

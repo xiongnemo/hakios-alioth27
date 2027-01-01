@@ -623,7 +623,7 @@ try_pixels(const uint32_t *raw, const struct isp *isp, const struct hakios_camer
 {
 	typedef void (*pair)(const uint32_t *, const int *, int, int, unsigned char *, unsigned char *, int);
 	const pair variants[CAM_PIPELINES] = { [CAM_C] = cam_c, [CAM_E] = cam_e };
-	CHECK(isp_gpu_tables(tables, isp, f), "texture views on shared storage");
+	CHECK(isp_gpu_tables(tables, isp, f, false), "texture views on shared storage");
 	tables[11] = p[11];
 	enum cam_program k = cam_program_for(isp->zoom);
 	CHECK(k == (isp->zoom == 1 ? CAM_C : CAM_E), "program for zoom %d", (int)isp->zoom);
@@ -718,6 +718,66 @@ scenario_gpu(void)
 	free(raw);
 }
 
+/* The video pool uses 16:9, video range and 60 x 68 complete groups.
+ * The last four thread rows, and row padding in both planes, are untouched.
+ * Use the actual CPU video path, not a rescaling of the full-range picture. */
+static void
+scenario_gpu_video(void)
+{
+	enum { pitch = 1984, yn = CAM_VIDEO_H*pitch, total = yn + yn/2 };
+	struct hakios_camera_frame f = { .width=4000, .height=3000, .stride=5008, .format=1, .black=64 };
+	uint32_t *raw = malloc(5008*3000);
+	uint8_t *cpu = malloc(total), *gpu = malloc(total);
+	int *tables = calloc(CAM_TEXTURE_WORDS, sizeof(int));
+	if (!raw || !cpu || !gpu || !tables) abort();
+	unsigned seed = 196;
+	for (int i = 0; i < 5008*750; ++i) raw[i] = seed = 1664525u*seed + 1013904223u;
+	struct isp isp;
+	isp_init(&isp);
+	isp.digital = 1.38f;
+	isp.wb[2] = 2.32f;
+	isp.ccm[0][2] = -0.26f;
+	for (int c = 0; c < 3; ++c)
+		for (int y = 0; y < 13; ++y) for (int x = 0; x < 17; ++x)
+			isp.lsc.gain[c][y][x] = (87 + x*2 + y*3 + c*12) / 100.0f;
+	CHECK(strstr(cam_vc_source,"tid.y >= 540u") && strstr(cam_vc_source,"16829*rgb") &&
+	    !strstr(cam_vc_source,"raw_two") && strstr(cam_ve_source,"raw_two") &&
+	    strstr(cam_ve_source,"tid.y >= 540u") && strstr(cam_ve_source,"-24103*sums"), "1080p programs");
+	for (int j = 0; j < 10; ++j) {
+		isp.zoom = (j & 4 || j == 9) ? 2 : 1;
+		isp.turned = j & 1;
+		isp.lsc.on = j % 3 != 0;
+		f.bayer = j & 3;
+		memset(cpu, 0xc2, total);
+		memset(gpu, 0xc2, total);
+		if (j < 8) {
+			enum isp_path path = isp_render_nv12(&isp, &f, (void *)raw, cpu, pitch, cpu+yn, pitch,
+			    CAM_VIDEO_W, CAM_VIDEO_H, 0, CAM_VIDEO_H, true);
+			CHECK(path == (isp.zoom == 1 ? ISP_NEAREST : ISP_BILINEAR), "16:9 path %d", j);
+		} else {
+			unsigned bar = j == 8 ? 1872 : 0;
+			for (int y = 0; y < CAM_VIDEO_H; ++y) for (unsigned x = 0; x < CAM_VIDEO_W; ++x)
+				cpu[y*pitch+x] = x >= bar && x < bar+48 ? 250 : 90+8*((x/64+5*(y/64)) & 15);
+			for (int y = 0; y < CAM_VIDEO_H/2; ++y) memset(cpu+yn+y*pitch, 128, CAM_VIDEO_W);
+		}
+		/* Alternate the layout on the single shared backing store. */
+		CHECK(isp_gpu_tables(tables, &isp, &f, false) && isp_gpu_tables(tables, &isp, &f, true),
+		    "1080p texture views, case %d", j);
+		if (j >= 8) tables[11] = j == 8 ? 1873 : 1;
+		void (*program)(const uint32_t *, const int *, int, int, unsigned char *, unsigned char *, int) =
+		    cam_program_for(isp.zoom) == CAM_C ? cam_vc : cam_ve;
+		for (int row = 0; row < 68*8; ++row) for (int x = 0; x < 60*16; ++x)
+			program(raw,tables,x*2,row*2,gpu,gpu+yn,pitch);
+		CHECK(!memcmp(cpu,gpu,yn), "420v luma and padding, case %d", j);
+		CHECK(!memcmp(cpu+yn,gpu+yn,yn/2), "420v chroma and padding, case %d", j);
+		program(NULL,NULL,0,1080,NULL,NULL,0);
+	}
+	free(tables);
+	free(cpu);
+	free(gpu);
+	free(raw);
+}
+
 /* The first picture, and a room too dark to say anything about its light: daylight's gains of this very sensor, not none
  * (a raw picture without them is green). */
 static void
@@ -753,6 +813,7 @@ main(int argc, char **argv)
 		{ "cadence", scenario_cadence },
 		{ "continuous", scenario_continuous },
 		{ "gpu", scenario_gpu },
+		{ "gpu_video", scenario_gpu_video },
 		{ "first_white", scenario_first_white },
 	};
 

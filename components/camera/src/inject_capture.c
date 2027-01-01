@@ -647,7 +647,8 @@ camera_init(void)
 	IMP gnr = (IMP)gnr_render;
 #ifdef HAKIOS_IOS27
 	bool trace_photo = photo_trace_enabled();
-	if (video_trace_enabled()) video_install();
+	bool movie_trace = video_trace_enabled(), drain = capture_option_enabled("cam_video_drain");
+	if (movie_trace || drain) video_install(movie_trace, drain);
 	if (trace_photo) gnr = (IMP)photo_gnr;
 #endif
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", gnr, NULL);

@@ -48,8 +48,89 @@ finish(struct error *error, const char *expected)
 
 #include "../components/camera/src/camera_video.h"
 
+/* vid2 had 14 more inputs in the log after the camera went idle.
+ * Give each 900 ms in a deliberately slow model. Keep a bounded tail,
+ * preserve the PTS of the last frame and feed no duplicate sample. */
+static void
+drain_test(void)
+{
+	const uint64_t stop = UINT64_C(400000000000);
+	for (unsigned hz = 15; hz <= 30; hz += 15) {
+		unsigned kept = 0;
+		for (int i = 13; i >= 0; --i) {
+			uint64_t pts = stop - i * UINT64_C(1000000000) / hz;
+			bool late = video_backlog(stop, pts, 1920, 1080, 0x34323076, 1);
+			if (!i) CHECK(!late);
+			kept += !late;
+		}
+		CHECK(kept && kept * 900 < 10000);
+	}
+	const uint64_t pts = stop - UINT64_C(900000000);
+	CHECK(video_backlog(stop, pts, 1280, 720, 0x34323076, 1));
+	CHECK(!video_backlog(stop, stop - UINT64_C(100000000), 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, stop + 1, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(0, pts, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, 0, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, 100, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323066, 1));
+	CHECK(!video_backlog(stop, pts, 3840, 2160, 0x34323076, 1));
+	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323076, 0));
+	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323076, 2));
+}
+
+typedef long (*choice_fn)(id, SEL, long, long, long, bool, bool);
+static long choice = 1;
+static unsigned asked;
+
+static long
+native_choice(id self, SEL cmd, long config, long mode, long pro, bool external, bool pair)
+{
+	CHECK(self == &controller && cmd == controller.methods[0].sel);
+	(void)config; (void)mode; (void)pro; (void)external; (void)pair;
+	++asked;
+	return choice;
+}
+
+static void
+avc_test(void)
+{
+	controller = (struct owner){ "CAMUserPreferences", 2, {
+		{ "videoEncodingBehaviorForConfiguration:mode:desiredProResVideoMode:outputToExternalStorage:frontRearSimultaneousVideoEnabled:",
+		    "q48@0:8q16q24q32B40i44", (IMP)native_choice },
+		{ "photoEncodingBehavior", "q16@0:8", (IMP)begin }
+	} };
+	Method m = controller.methods;
+	video_avc_install();
+	CHECK(m->fn == (IMP)native_choice);
+	m->abi = "q48@0:8q16q24q32B40B44";
+	inherited = true;
+	video_avc_install();
+	CHECK(m->fn == (IMP)native_choice);
+	inherited = false;
+	video_avc_install();
+	video_avc_install();
+	choice_fn choose = (choice_fn)m->fn;
+	CHECK(choose(&controller, m->sel, 7, 1, 0, false, false) == 0);
+	CHECK(choose(&controller, m->sel, 6, 1, 0, false, false) == 0);
+	CHECK(asked == 2 && m[1].fn == (IMP)begin);
+	for (int cfg = -1; cfg < 16; ++cfg) {
+		for (int mode = 0; mode < 14; ++mode) {
+			if (mode == 1 && (cfg == 6 || cfg == 7)) continue;
+			CHECK(choose(&controller, m->sel, cfg, mode, 0, false, false) == 1);
+		}
+	}
+	CHECK(choose(&controller, m->sel, 7, 1, 1, false, false) == 1);
+	CHECK(choose(&controller, m->sel, 7, 1, 0, true, false) == 1);
+	CHECK(choose(&controller, m->sel, 7, 1, 0, false, true) == 1);
+	for (choice = -1; choice <= 3; ++choice) {
+		if (choice != 1) CHECK(choose(&controller, m->sel, 7, 1, 0, false, false) == choice);
+	}
+}
+
 int main(void)
 {
+	avc_test();
+	drain_test();
 	CHECK(video_trace_option("cam_photo_trace=0 cam_video_trace=1"));
 	CHECK(!video_trace_option("cam_video_trace=1 cam_video_trace=0"));
 	struct video_window w = {0}, done;

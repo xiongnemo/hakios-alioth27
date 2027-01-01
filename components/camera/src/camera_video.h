@@ -45,12 +45,25 @@ video_period_ms(const struct video_counts *c)
 	    (c->last - c->first) / ((c->frames - 1) * 1e6) : 0;
 }
 
+/* Only while BWGraph is stopping. Keep the final 100 ms relative
+ * to stop, not relative to the time a slow encoder reaches a frame.
+ * The K40 timestamps come from CMClockMakeHostTimeFromSystemUnits.
+ * Unknown timestamps, timebases and non-movie formats pass through. */
+static bool
+video_backlog(uint64_t stop, uint64_t pts, int width, int height, uint32_t format, int64_t count)
+{
+	return count == 1 && format == 0x34323076 /* 420v */ &&
+	    ((width == 1920 && height == 1080) || (width == 1280 && height == 720)) &&
+	    pts && stop > pts && stop - pts > UINT64_C(100000000) && stop - pts < UINT64_C(120000000000);
+}
+
 #ifdef __APPLE__
 #include <dlfcn.h>
 
 static pthread_mutex_t video_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct video_window video_stats;
 static IMP video_renders[2], video_drops[2], video_release;
+static bool video_trace, video_drain;
 static SEL video_getter, video_is_video;
 static unsigned video_releasing;
 static CFTypeRef video_last; /* comparison only, forgotten before release */
@@ -145,10 +158,104 @@ video_session(id self)
 	CFRelease(session);
 }
 
+/* BWGraph's stop: waits on a group containing the file sink. A
+ * backlog at the video compressor can consume that entire deadline.
+ * Do not extend the deadline, change a writer or suppress the timeout.
+ * Arm only after a real compressed video sample reached the standard
+ * QuickTime sink in Camera's own graph. Associations die with the graph.
+ * No pointer to a sample, writer or graph is held by the service here. */
+static char video_has_movie, video_stopping;
+static IMP video_stop_original;
+static Class video_drop_class;
+static SEL video_drop_make, video_drop_handle;
+
+static bool
+video_plain_movie(id sink, CMSampleBufferRef sample)
+{
+	if (!sample || !CMSampleBufferDataIsReady(sample) || !hakios_camera_single_live()) return false;
+	CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
+	if (!fmt || CMFormatDescriptionGetMediaType(fmt) != kCMMediaType_Video) return false;
+	uint32_t codec = CMFormatDescriptionGetMediaSubType(fmt);
+	if (codec != 'avc1' && codec != 'hvc1') return false;
+	CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt);
+	if (!(d.width == 1920 && d.height == 1080) && !(d.width == 1280 && d.height == 720)) return false;
+	for (unsigned i = 0; i < 4; ++i) {
+		static const char *const flags[] = { "irisSampleReferenceMoviesEnabled", "cinematicVideoEnabled",
+		    "stereoVideoCaptureEnabled", "frontRearSimultaneousVideoRecording" };
+		SEL sel = sel_registerName(flags[i]);
+		if (!types_are(class_getInstanceMethod(object_getClass(sink), sel), "B@:") ||
+		    ((bool (*)(id, SEL))objc_msgSend)(sink, sel)) return false;
+	}
+	id client = graph_object(sink, "clientApplicationID");
+	if (!client) client = graph_object(graph_object(sink, "graph"), "clientApplicationID");
+	return client && CFEqual((CFTypeRef)client, CFSTR("com.apple.camera"));
+}
+
+static bool
+video_stop(id graph, SEL cmd, id *error)
+{
+	typedef bool (*stop_fn)(id, SEL, id *);
+	if (!objc_getAssociatedObject(graph, &video_has_movie))
+		return ((stop_fn)video_stop_original)(graph, cmd, error);
+	uint64_t stamp = photo_key(CMClockGetTime(CMClockGetHostTimeClock()));
+	CFNumberRef marker = stamp ? CFNumberCreate(NULL, kCFNumberSInt64Type, &stamp) : NULL;
+	if (marker) {
+		objc_setAssociatedObject(graph, &video_stopping, (id)marker, OBJC_ASSOCIATION_RETAIN);
+		CFRelease(marker);
+	}
+	say("hakios: video drain stop armed=%d\n", !!objc_getAssociatedObject(graph, &video_stopping));
+	bool ok;
+#ifdef __OBJC__
+	@try {
+#endif
+		ok = ((stop_fn)video_stop_original)(graph, cmd, error);
+#ifdef __OBJC__
+	} @finally {
+#endif
+		objc_setAssociatedObject(graph, &video_stopping, nil, OBJC_ASSOCIATION_ASSIGN);
+		objc_setAssociatedObject(graph, &video_has_movie, nil, OBJC_ASSOCIATION_ASSIGN);
+#ifdef __OBJC__
+	}
+#endif
+	say("hakios: video drain stop returned ok=%d\n", ok);
+	return ok;
+}
+
+static bool
+video_drain_late(id self, CMSampleBufferRef sample, id input)
+{
+	id graph = graph_object(self, "graph");
+	id marker = graph ? objc_getAssociatedObject(graph, &video_stopping) : nil;
+	uint64_t stop = 0;
+	if (!marker || !sample || !input || !CFNumberGetValue((CFNumberRef)marker, kCFNumberSInt64Type, &stop) ||
+	    !CMSampleBufferDataIsReady(sample) || !CMSampleBufferGetImageBuffer(sample)) return false;
+	CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
+	if (!fmt || CMFormatDescriptionGetMediaType(fmt) != kCMMediaType_Video) return false;
+	CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+	CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt);
+	if (!video_backlog(stop, photo_key(pts), d.width, d.height, CMFormatDescriptionGetMediaSubType(fmt),
+	    CMSampleBufferGetNumSamples(sample))) return false;
+	/* 24B119 BWDroppedSampleReasonLateFrame = @"LateFrame". Native
+	 * handleDroppedSample:forInput: forwards the event to the sink.
+	 * Preserve the timestamp and the original EOS/configuration messages. */
+	id dropped = ((id (*)(id, SEL, id, CMTime))objc_msgSend)((id)video_drop_class,
+	    video_drop_make, (id)CFSTR("LateFrame"), pts);
+	if (!dropped) return false;
+	((void (*)(id, SEL, id, id))objc_msgSend)(self, video_drop_handle, dropped, input);
+	((void (*)(id, SEL))objc_msgSend)(dropped, sel_registerName("release"));
+	static unsigned seen;
+	unsigned n = __atomic_add_fetch(&seen, 1u, __ATOMIC_RELAXED);
+	if (n == 1 || !(n % 30))
+		say("hakios: video drain late=%u age_ms=%llu\n", n,
+		    (unsigned long long)((stop - photo_key(pts)) / 1000000));
+	return true;
+}
+
 static void
 video_compress(id self, SEL cmd, CMSampleBufferRef sample, id input)
 {
-	video_sample(VIDEO_ENCODE, sample);
+	if (video_drain && video_drain_late(self, sample, input)) return;
+	if (video_trace) video_sample(VIDEO_ENCODE, sample);
 	((void (*)(id, SEL, CMSampleBufferRef, id))video_renders[0])(self, cmd, sample, input);
 	video_session(self);
 }
@@ -156,7 +263,14 @@ video_compress(id self, SEL cmd, CMSampleBufferRef sample, id input)
 static void
 video_sink(id self, SEL cmd, CMSampleBufferRef sample, id input)
 {
-	video_sample(VIDEO_FILE, sample);
+	if (video_drain) {
+		id graph = graph_object(self, "graph");
+		if (graph && !objc_getAssociatedObject(graph, &video_has_movie) && video_plain_movie(self, sample)) {
+			objc_setAssociatedObject(graph, &video_has_movie, (id)kCFBooleanTrue, OBJC_ASSOCIATION_RETAIN);
+			say("hakios: video drain confirmed movie\n");
+		}
+	}
+	if (video_trace) video_sample(VIDEO_FILE, sample);
 	((void (*)(id, SEL, CMSampleBufferRef, id))video_renders[1])(self, cmd, sample, input);
 }
 
@@ -176,17 +290,30 @@ video_drop_sink(id self, SEL cmd, id sample, id input)
 }
 
 static void
-video_install(void)
+video_install(bool trace, bool drain)
 {
 	const char *enc = "BWVideoCompressorNode", *file = "BWQuickTimeMovieFileSinkNode";
 	SEL get = sel_registerName("_compresessionSession"), is_video = sel_registerName("mediaTypeIsVideo");
-	if (types_are(class_getInstanceMethod(objc_getClass(enc), get), "^{}@:") &&
+	video_trace = trace;
+	if (trace && types_are(class_getInstanceMethod(objc_getClass(enc), get), "^{}@:") &&
 	    replace(enc, "_releaseCompressionSession", "v@:", (IMP)video_session_end, &video_release))
 		video_getter = get;
 	if (types_are(class_getInstanceMethod(objc_getClass("BWNodeInput"), is_video), "B@:"))
 		video_is_video = is_video;
 	bool a = replace(enc, "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)video_compress, &video_renders[0]);
 	bool b = replace(file, "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)video_sink, &video_renders[1]);
+	if (drain && a && b) {
+		video_drop_class = objc_getClass("BWDroppedSample");
+		video_drop_make = sel_registerName("newDroppedSampleWithReason:pts:");
+		video_drop_handle = sel_registerName("handleDroppedSample:forInput:");
+		Method make = video_drop_class ? class_getClassMethod(video_drop_class, video_drop_make) : NULL;
+		const char *abi = make ? method_getTypeEncoding(make) : NULL;
+		video_drain = abi && !strcmp(abi, "@48@0:8@16{?=qiIq}24") &&
+		    types_are(class_getInstanceMethod(objc_getClass(enc), video_drop_handle), "v@:@@") &&
+		    replace("BWGraph", "stop:", "B@:^@", (IMP)video_stop, &video_stop_original);
+	}
+	if (drain) say("hakios: video drain enabled=%d\n", video_drain);
+	if (!trace) return;
 	bool c = replace(enc, "handleDroppedSample:forInput:", "v@:@@", (IMP)video_drop_encoder, &video_drops[0]);
 	bool d = video_is_video && replace(file, "handleDroppedSample:forInput:", "v@:@@", (IMP)video_drop_sink, &video_drops[1]);
 	say("hakios: video armed compressor=%d sink=%d drops=%d/%d session=%d\n", a, b, c, d, !!video_getter);
