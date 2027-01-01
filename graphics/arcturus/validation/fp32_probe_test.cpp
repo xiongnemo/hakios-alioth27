@@ -956,3 +956,11 @@ TEST(small_tile_caps_default_to_one_and_never_enable_the_route) {
     CHECK_EQ(hm_small_cap("metal_small_tile_draws=4", nullptr, "metal_small_tile_draws", 4), 4u);
     CHECK(!hm_a650_way(0x06050002, "backboardd", "metal_small_tile_max=2", nullptr, "metal_small_tile", false));
 }
+
+TEST(camera_try_counts_require_both_the_exact_switch_and_raw_preview) {
+    CHECK(hm_camera_counts_requested(true, "x cam_gpu_try=1 y"));
+    CHECK(!hm_camera_counts_requested(false, "cam_gpu_try=1"));
+    for (auto bad : {"", "cam_gpu_try", "cam_gpu_try=", "cam_gpu_try=0", "cam_gpu_try=10", "xcam_gpu_try=1",
+                     "cam_gpu_try=1 cam_gpu_try=1"})
+        CHECK(!hm_camera_counts_requested(true, bad));
+}

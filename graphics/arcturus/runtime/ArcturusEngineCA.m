@@ -4641,7 +4641,7 @@ hm_trace_surface_use(ArcturusTexture *texture, const char *where)
 
 static bool hm_archive;
 static bool hm_apple3;
-static bool hm_cam_raw;
+static bool hm_cam_raw, hm_cam_counts;
 static bool hm_nocopy;     /* metal_nocopy */
 static bool hm_upload_ro;  /* metal_upload_ro */
 static bool hm_upload_view; /* metal_upload_view */
@@ -4811,6 +4811,7 @@ hm_device_policy(uint32_t chip)
 					hm_print("metal-recipe: private A1 inputs for %s (RAM only)\n", name);
 			}
 			hm_cam_raw = hm_camera_raw_requested(chip, name, args);
+			hm_cam_counts = hm_camera_counts_requested(hm_cam_raw, args);
 			hm_nocopy = hm_nocopy_requested(chip, name, args);
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);
@@ -6005,6 +6006,11 @@ hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *val
 		}
 		if (kernel != NULL) {
 			hm_dump_function("cs", function, "metal_dump=fn", constants, count);
+			if (hm_cam_counts) {
+				char line[192];
+				if (arcturus_engine_camera_stats(kernel, [[function name] UTF8String], line, sizeof(line)))
+					hm_print("%s\n", line);
+			}
 		}
 	}
 	if (kernel == NULL) {

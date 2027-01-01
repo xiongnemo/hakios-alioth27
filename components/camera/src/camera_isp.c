@@ -1610,8 +1610,8 @@ isp_tune(struct isp *isp, float lux_index, float cct)
  * separable tables once here keeps floats (including FMA contraction)
  * out of the GPU and the per-pixel arithmetic identical. */
 #include "camera_gpu.h"
-bool
-isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
+static bool
+gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f, bool textures)
 {
 	if (!p || isp_reference || f->width != 4000 || f->height != 3000 || f->format != 1 ||
 	    f->stride != 5008 || f->black != 64 || f->bayer > 3 ||
@@ -1629,13 +1629,19 @@ isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *
 	p[9] = f->bayer;
 	p[10] = bilinear;
 	p[11] = 0; /* Reused table. Only the live caller can enable the test card. */
-	for (int i = 0; i < 4096; ++i) p[CAM_GAMMA + i] = isp->gamma[i];
+	if (textures) {
+		/* Construct the R8 view directly. No staging array or conversion. */
+		for (int i = 0; i < 4096; ++i) ((uint8_t *)(p+CAM_LUT))[i] = isp->gamma[i];
+	} else {
+		for (int i = 0; i < 4096; ++i) p[CAM_GAMMA + i] = isp->gamma[i];
+	}
 
 	for (unsigned a = 0; a < 2; ++a) {
 		const unsigned out = a ? CAM_H : CAM_W, size = a ? h : w, start = a ? y0 : x0;
 		const unsigned max = a ? 1499 : 1999, grid = a ? LSC_H : LSC_W;
 		for (unsigned i = 0; i < out; ++i) {
-			int *d = p + (a ? CAM_Y + i * 53 : CAM_X + i * 4);
+			int *row = a ? p + CAM_Y + i * (textures ? CAM_ROW_INTS : 53) : NULL;
+			int *d = a ? row + (textures ? 17*4 : 0) : p + CAM_X + i * 4;
 			unsigned u = isp->turned ? out - 1 - i : i;
 			if (bilinear) {
 				float v = start + (u + 0.5f) * size / out - 0.5f;
@@ -1660,10 +1666,22 @@ isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *
 					float gain = isp->lsc.on ? isp->lsc.gain[c][seg][x] * (1 - t) +
 					    isp->lsc.gain[c][seg + 1][x] * t : 1;
 					if (!(gain >= 0 && gain <= 16)) return false;
-					d[2 + c * LSC_W + x] = (int)(gain * 4096 + 0.5f);
+					row[textures ? 4*x+c : 2+c*LSC_W+x] = (int)(gain * 4096 + 0.5f);
 				}
 			}
 		}
 	}
 	return true;
+}
+
+bool
+isp_gpu_params(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
+{
+	return gpu_params(p, isp, f, false);
+}
+
+bool
+isp_gpu_tables(int *p, const struct isp *isp, const struct hakios_camera_frame *f)
+{
+	return gpu_params(p, isp, f, true);
 }

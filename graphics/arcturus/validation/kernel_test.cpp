@@ -11,6 +11,8 @@
 #include <string>
 
 #include "arcturus-engine/kernel.hpp"
+#include "arcturus-engine/camera_stats.h"
+#include "fixtures/ptr_phi_air.hpp"
 #include "test.hpp"
 
 // The same kernel twice: fill_id is the text one, fill_id_air the one ir3
@@ -474,4 +476,38 @@ TEST(stage_fixtures_hold_the_kernel_invariants) {
     CHECK_EQ(kernels::tri_flat_vs_air.k.immediates[1], 0xbf800000u);
     CHECK_EQ(kernels::tri_flat_vs_air.k.driverParamsOffsetVec4, -1);   // no first_vertex/base_instance read: none
     CHECK_EQ(kernels::tri_flat_fs_air.k.numImmediates, 0u);
+}
+
+TEST(camera_stats_match_the_ir3_listings_and_reject_other_functions) {
+    using arcturus::engine::cameraStats;
+    char line[192];
+    CHECK(cameraStats(kernels::tex_copy_air, "cam_b", line, sizeof(line)));
+    CHECK(!strcmp(line, "cam-gpu ir3 cam_b slots=26 instr=32 nop=6 cat=7/1/22/0/0/1/1/0 ldib=0 isam=1 stib=1 full=3 half=0 wave=64 pre=0"));
+    CHECK(cameraStats(kernels::ptr_phi_air, "cam_raw", line, sizeof(line)));
+    CHECK(strstr(line, "instr=49 nop=22 cat=23/0/20/2/0/0/4/0 ldib=2 isam=0 stib=2") != nullptr);
+    CHECK(cameraStats(kernels::tex_sample_gid_air, "cam_read", line, sizeof(line)));
+    CHECK(strstr(line, "instr=54 nop=16 cat=17/4/29/2/0/1/1/0 ldib=0 isam=0 stib=1") != nullptr);
+    CHECK(strstr(line, " pre=29") != nullptr);
+    CHECK(cameraStats(kernels::tex_fill_h_air, "cam_write", line, sizeof(line)));
+    CHECK(strstr(line, "instr=44 nop=12 cat=13/6/24/0/0/0/1/0 ldib=0 isam=0 stib=1") != nullptr);
+    Kernel k = kernels::end_only;
+    k.doubleThreadsize = true;
+    uint32_t data[64] = {0, 0x03000000};
+    data[33] = 0xa0403f06; // an ISAML-looking word outside the program
+    k.words = data;
+    k.numWords = 64;
+    k.constantDataOffset = 128;
+    k.constantDataSize = 128;
+    for (auto name : {"cam_c", "cam_d", "cam_e"}) {
+        CHECK(cameraStats(k, name, line, sizeof(line)));
+        CHECK(strstr(line, "slots=1 instr=1 nop=0 cat=1/0/0/0/0/0/0/0 ldib=0 isam=0 stib=0 full=0 half=0 wave=128") != nullptr);
+    }
+    CHECK(!cameraStats(k, nullptr, line, sizeof(line)));
+    CHECK(!cameraStats(k, "cam_raw_more", line, sizeof(line)));
+    CHECK(!cameraStats(k, "cam_raw", line, 10));
+    k.numWords = 30;
+    CHECK(!cameraStats(k, "cam_raw", line, sizeof(line)));
+    k.numWords = 64;
+    k.constantDataOffset = 32;
+    CHECK(!cameraStats(k, "cam_raw", line, sizeof(line)));
 }

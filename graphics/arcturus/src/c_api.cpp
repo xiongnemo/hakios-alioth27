@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/camera_stats.h"
 #include "arcturus-engine/cover.hpp"
 #include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/patch.hpp"
@@ -665,6 +666,9 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile(arcturus_engine_library* 
 
 void arcturus_engine_kernel_free(arcturus_engine_kernel* k) { delete k; }
 const char* arcturus_engine_kernel_name(arcturus_engine_kernel* k) { return k->kernel->name.c_str(); }
+int arcturus_engine_camera_stats(arcturus_engine_kernel* k, const char* name, char* line, size_t capacity) {
+    return k && k->kernel && cameraStats(k->kernel->kernel, name, line, capacity);
+}
 unsigned arcturus_engine_kernel_resource_count(arcturus_engine_kernel* k) { return unsigned(k->kernel->resources.size()); }
 
 uint64_t arcturus_engine_device_allocated_bytes(arcturus_engine_device* d) { return d != nullptr && d->gpu ? d->gpu->allocatedBytes() : 0; }
