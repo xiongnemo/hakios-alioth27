@@ -1463,8 +1463,8 @@ motion_tick(void)
 				static mach_timebase_info_data_t unit;
 
 				if (unit.denom == 0) mach_timebase_info(&unit);
-				/* (a microsecond more than the interval: the server divides too) */
-				if (!motion_pace(&motion.pace[s], (motion.sensor_ours[s]->report_interval + 1) * 1000ull * unit.denom / unit.numer, &time)) {
+				/* (a microsecond more than the 10 ms: the server divides too) */
+				if (!motion_pace(&motion.pace[s], 10001000ull * unit.denom / unit.numer, &time)) {
 					continue;
 				}
 			}

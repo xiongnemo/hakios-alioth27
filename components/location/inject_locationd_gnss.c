@@ -42,6 +42,7 @@
 #include <sys/sysctl.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include "../../userland/userland/src/motion_pace.h"
 
 extern int proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t buffersize);
 extern bool $s7CoreGPS11isAvailableSbyF(void) __asm__("_$s7CoreGPS11isAvailableSbyF");
@@ -124,6 +125,10 @@ hk_coregps_is_available(void)
  *      0x1011ea9b8  tbnz w0, #5, ...  -> nop             (9 axes)
  *      0x1011eaaa4, 0x1011eb224, 0x1011e9bf0  tbnz w0, #9, ...  -> nop   (the gyroscope alone, in its three places)
  *    Stopping a mode picks its object from its own fields, not from the mask: nothing else to change.
+ *    Both it and the compass count a gyroscope's sample as long as the interval they asked for, 5 ms here and 20 there.
+ *    Where the sensor hub gives one rate to everybody (motion_pace.h: the K40), both are made 10:
+ *      0x1006370e4  fcsel d0, d1, d0, ne  -> ldr d0, [x21]     (CLSensorFusionService: the accelerometer's 10 ms)
+ *      0x101bc79fc  the upper half of CLCompass6's 0.02        -> that of 0.01 (one load reads it, at 0x10081a918)
  *
  * 9. Fitness tracking. Whether locationd counts steps at all (CLMotionCoprocessor's byte 0x493, the step notifier's
  *    "enabled") is decided at 0x1003cb744: the Fitness Tracking switch AND the device's activation ("#SystemState,
@@ -165,7 +170,10 @@ static const struct patch patches[] = {
 	{ "orientationconfig", 0x1004a7af4ULL, 10,
 	  { 0x52800068, 0xf90013e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401, 0x52800063 },
 	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
+	{ "fusionrate",  0x1006370e4ULL, 1, { 0x1e601c20 },             { 0xfd4002a0 } },
+	{ "compassrate", 0x101bc79fcULL, 1, { 0x3f947ae1 },             { 0x3f847ae1 } },
 };
+#define RATE_PATCHES 2          /* the last ones: only with the one rate */
 
 static intptr_t locationd_slide;
 static bool locationd_found;
@@ -192,7 +200,13 @@ apply_patches(void)
 	}
 	locationd_slide = slide;
 	locationd_found = true;
-	for (size_t k = 0; k < sizeof(patches) / sizeof(patches[0]); k++) {
+	char args[4096] = "";
+	size_t room = sizeof(args) - 1;
+	size_t many = sizeof(patches) / sizeof(patches[0]);
+	if (sysctlbyname("kern.bootargs", args, &room, NULL, 0) != 0 || !motion_rate_wanted(args)) {
+		many -= RATE_PATCHES;
+	}
+	for (size_t k = 0; k < many; k++) {
 		const struct patch *p = &patches[k];
 		size_t size = p->n * sizeof(uint32_t);
 		uint64_t at = p->vmaddr + (uint64_t)slide;

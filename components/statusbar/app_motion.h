@@ -28,7 +28,19 @@ static const struct motion_word {
 };
 #define MOTION_WORDS (sizeof(motion_words) / sizeof(motion_words[0]))
 
+/* CLSensorFusionService's own constructor: the gyroscope's interval, 5 ms, made the accelerometer's, 10 (fcsel d0, d1, d0, ne
+ * -> ldr d0, [x21], stored just before). Only with the one rate for everybody: userland/userland/src/motion_pace.h. */
+static const struct motion_word motion_rate_word = { 0x1a8774d28ULL, 0x1e601c20, 0xfd4002a0 };
+
 enum motion_state { MOTION_OTHER_BUILD, MOTION_AS_SHIPPED, MOTION_DONE };
+
+/* Whether the word of the rate can be changed as well: it is the known one, inside the cache. */
+static inline int
+motion_rate_look(uintptr_t slide, uintptr_t start, size_t length)
+{
+	uintptr_t at = (uintptr_t)motion_rate_word.at + slide;
+	return length >= 4 && at >= start && at - start <= length - 4 && *(const uint32_t *)at == motion_rate_word.was;
+}
 
 /* SLIDE and RANGE: where the cache is mapped here and how long it is. Nothing is read outside it. */
 static inline enum motion_state

@@ -19,6 +19,7 @@
 #include <mach/vm_prot.h>
 #include "rate_policy.h"
 #include "app_motion.h"
+#include "../../userland/userland/src/motion_pace.h"
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -271,11 +272,14 @@ motion_start(const char *args)
 	uintptr_t slide = start - 0x180000000UL;
 	enum motion_state state = motion_look(slide, start, length);
 	unsigned done = 0;
-	for (unsigned i = 0; state == MOTION_AS_SHIPPED && i < MOTION_WORDS; i++) {
-		uint32_t *at = (uint32_t *)((uintptr_t)motion_words[i].at + slide);
+	/* (the rate's word after the five, and only where the hub gives that rate) */
+	unsigned words = MOTION_WORDS + (motion_rate_wanted(args) && motion_rate_look(slide, start, length));
+	for (unsigned i = 0; state == MOTION_AS_SHIPPED && i < words; i++) {
+		const struct motion_word *word = i < MOTION_WORDS ? &motion_words[i] : &motion_rate_word;
+		uint32_t *at = (uint32_t *)((uintptr_t)word->at + slide);
 		vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
 		if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) break;
-		*at = motion_words[i].now;
+		*at = word->now;
 		vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
 		sys_icache_invalidate(at, 4);
 		done++;
@@ -283,7 +287,7 @@ motion_start(const char *args)
 	/* (a line for every program only when it was asked for by name) */
 	int fd = statusbar_option(args, "app_motion=") == 1 ? open("/dev/console", O_WRONLY | O_NOCTTY) : -1;
 	if (fd >= 0) {
-		dprintf(fd, "app-motion: %s[%d] state=%d changed=%u of %u\n", getprogname(), getpid(), (int)state, done, (unsigned)MOTION_WORDS);
+		dprintf(fd, "app-motion: %s[%d] state=%d changed=%u of %u\n", getprogname(), getpid(), (int)state, done, words);
 		close(fd);
 	}
 }

@@ -1478,7 +1478,7 @@ hakios_ssc_slpi_open(const struct hakios_qrtr_ops *ops, uint32_t light_hz, enum 
 		uint32_t allowed = use == HAKIOS_SSC_LOOK ? ~0u : SLPI_STARTED_BITS;
 		uint32_t mag = 0, rate = 1;
 
-		/* Boot-arg motion_rate=0 keeps the K40's accelerometer and gyroscope at 50 Hz, whatever programs ask for (default 1: 100 and 200 Hz while one fuses them). */
+		/* Boot-arg motion_rate=0 keeps the K40's accelerometer and gyroscope at 50 Hz, whatever programs ask for (default 1: 100 Hz while one adds them up, and CoreMotion counts them so: motion_pace.h). */
 		PE_parse_boot_argn("motion_rate", &rate, sizeof(rate));
 		/* Boot-arg slpi_mag=1 enables the K40 magnetometer at 50 Hz on demand with slpi_step=8 (default off). */
 		if (use == HAKIOS_SSC_GIVE && PE_parse_boot_argn("slpi_mag", &mag, sizeof(mag)) && mag == 1) {

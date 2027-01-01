@@ -43,6 +43,14 @@ main(void)
 		assert((motion_words[i].was & 0xff00001f) == 0x37000000 && (bit == 4 || bit == 5 || bit == 9));
 		assert(motion_words[i].now == (i ? 0xd503201f : 0x14000003));
 	}
+	/* the gyroscope's interval made the accelerometer's: the known word, inside the cache, and a load from the same object */
+	uint32_t *r = (uint32_t *)(cache + (motion_rate_word.at - FIRST));
+	assert(!motion_rate_look(slide, start, SIZE));
+	*r = motion_rate_word.was;
+	assert(motion_rate_look(slide, start, SIZE) && !motion_rate_look(slide, start, motion_rate_word.at - FIRST + 3) && !motion_rate_look(slide, start, 0));
+	assert(motion_rate_word.now == (0xfd400000u | 21 << 5));
+	*r = motion_rate_word.now;
+	assert(!motion_rate_look(slide, start, SIZE));
 	/* on wherever the phone's sensors are, app_motion=0 takes it away; asked for, also without them */
 	assert(motion_wanted("cpus=7 sensors=1 slpi=1") && motion_wanted("sensors=1 app_motion=1") && motion_wanted("app_motion=1"));
 	assert(!motion_wanted("sensors=1 app_motion=0") && !motion_wanted("cpus=7") && !motion_wanted(""));

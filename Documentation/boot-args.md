@@ -231,7 +231,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 
 | Argument | What the source says |
 | --- | --- |
-| `motion_rate` | motion_rate=0 keeps the K40's accelerometer and gyroscope at 50 Hz, whatever programs ask for (default 1: 100 and 200 Hz while one fuses them). |
+| `motion_rate` | motion_rate=0 keeps the K40's accelerometer and gyroscope at 50 Hz, whatever programs ask for (default 1: 100 Hz while one adds them up, and CoreMotion counts them so: motion_pace.h). |
 | `sensors` | The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the audio DSP up (adsp=1), on whose router the hub is QMI service 400. |
 | `slpi_mag` | slpi_mag=1 enables the K40 magnetometer at 50 Hz on demand with slpi_step=8 (default off). |
 
