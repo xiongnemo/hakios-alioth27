@@ -146,6 +146,28 @@ int main(void)
 	front.bayer = 0; CHECK(!hakios_camera_loan_shape(&front)); front.bayer = 2;
 	front.sensor = 0; CHECK(!hakios_camera_loan_shape(&front)); front.sensor = 1;
 	front.chip[5] = '3'; CHECK(!hakios_camera_loan_shape(&front)); front.chip[5] = '2';
+	const struct hakios_camera_frame wide = { .magic = HAKIOS_CAMERA_MAGIC, .width = 3280, .height = 2464,
+	    .header_bytes = sizeof(wide), .stride = 4112, .format = 1, .chip = "IMX355", .sensor = 2,
+	    .line_ns = 13292, .sequence = 10, .unused = HAKIOS_CAMERA_LOAN, .bayer = 0, .gain_unity = 256, .gain_max = 4096,
+	    .frame_lines_min = 2506, .darwin_front = HAKIOS_CAMERA_NONE, .focus = HAKIOS_CAMERA_NO_FOCUS, .margin = 40 };
+	CHECK(hakios_camera_loan_shape(&wide));
+	for (unsigned i = 0; i < 18; i++) {
+		struct hakios_camera_frame o = wide;
+		uint32_t *const word[] = { &o.width, &o.height, &o.stride, &o.format, &o.bayer, &o.line_ns, &o.gain_unity, &o.gain_max,
+		    &o.frame_lines_min, &o.margin, &o.focus, &o.header_bytes };
+
+		if (i < 12) ++*word[i];
+		else if (i < 14) o.sensor = i - 12;             /* (its picture under another's number) */
+		else if (i == 14) o.sensor = 3;
+		else if (i == 15) o.chip[3] = '5';              /* IMX555 */
+		else if (i == 16) o.upside_down = 1;
+		else o.unused = 0;
+		CHECK(!hakios_camera_loan_shape(&o));
+	}
+	struct hakios_camera_frame either = wide;
+	either.darwin_front = 1;                                /* (the front module is there too) */
+	CHECK(hakios_camera_loan_shape(&either));
+	CHECK(hakios_camera_raw_bytes(0) == 15024000 && hakios_camera_raw_bytes(1) == 6301120 && hakios_camera_raw_bytes(2) == 10131968);
 	CHECK(kona_live());
 	fake = true; CHECK(!kona_live()); fake = false;
 	level = 4; CHECK(!kona_live()); level = 5;
@@ -225,7 +247,7 @@ int main(void)
 	CHECK(!kona_camera_open(&who) && !kona_loan.sensor);
 	lck_mtx_lock(&darwin_lock);
 	id++; CHECK(kona_select_live(&pick) == EPERM); id--;
-	pick.a = 2; CHECK(kona_select_live(&pick) == EINVAL); pick.a = 1;
+	pick.a = 3; CHECK(kona_select_live(&pick) == EINVAL); pick.a = 1;
 	pick.b = 0; CHECK(kona_select_live(&pick) == EINVAL); pick.b = ~0u;
 	pick.c = 1; CHECK(kona_select_live(&pick) == EINVAL); pick.c = 0;
 	pick.d = 1; CHECK(kona_select_live(&pick) == EINVAL); pick.d = 0;
@@ -258,6 +280,37 @@ int main(void)
 	void *front_ring = kona_storage_detach();
 	lck_mtx_unlock(&darwin_lock);
 	hakios_cam_drop(front_ring);
+	ring = 0;
+	calls = 0;
+	kona_camera_close();
+	CHECK(!kona_camera_open(&who) && !kona_loan.sensor && !kona_loan.selected && !refs);
+
+	/* The ultra-wide module the same way: its own shape, and neither of the other two's. */
+	pick.a = 2;
+	lck_mtx_lock(&darwin_lock);
+	CHECK(!kona_select_live(&pick) && kona_loan.sensor == 2 && kona_select_live(&pick) == EBUSY);
+	lck_mtx_unlock(&darwin_lock);
+	CHECK(ring_frame_bytes == HAKIOS_CAMERA_FRONT_RAW && !kona_storage_alloc(&ring) && !refs);
+	ring_frame_bytes = HAKIOS_CAMERA_WIDE_RAW;
+	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
+	ring_bytes = RING * ring_place_bytes;
+	CHECK(round_page(ring_frame_bytes) == 10141696 && kona_storage_alloc(&ring) && refs == 1);
+	lck_mtx_lock(&darwin_lock);
+	darwin_readers = 1;
+	place[2].state = PLACE_READING;
+	CHECK(lend(&f) == EIO && lend(&front) == EIO && !maps);
+	struct hakios_camera_frame lent = wide;
+	CHECK(!lend(&lent) && maps && hakios_camera_lease_valid(&reply.reply) && reply.reply.bytes == HAKIOS_CAMERA_WIDE_RAW);
+	reply.reply.bytes = HAKIOS_CAMERA_RAW; CHECK(!hakios_camera_lease_valid(&reply.reply));
+	loan = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_GPU, .a = (uint32_t)reply.reply.token, .b = (uint32_t)(reply.reply.token >> 32), .c = 2, .d = 17 };
+	CHECK(kona_lease_gpu(&loan) == EPERM && !kona_loan.gpu);
+	loan.command = HAKIOS_CAMERA_RELEASE;
+	loan.d = 0;
+	CHECK(!kona_lease_release(&loan) && !maps && place[2].state == PLACE_FREE);
+	darwin_readers = 0;
+	void *wide_ring = kona_storage_detach();
+	lck_mtx_unlock(&darwin_lock);
+	hakios_cam_drop(wide_ring);
 	ring = 0;
 	calls = 0;
 	kona_camera_close();

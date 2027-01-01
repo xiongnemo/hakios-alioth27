@@ -84,6 +84,18 @@ int main(void)
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1 cam_front=0", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_front=1", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 cam_fake=1 cam_front=1", &r));
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1", &r) && !r.front && !r.wide);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=1", &r) && r.wide && !r.front && r.gpu);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=0", &r) && !r.wide);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam_wide=1 cam=5 cam_front=1 alioth_cam_nom=1", &r) && r.wide && r.front);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=1 cam_lens=0", &r) && r.wide);
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=2", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=01", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=1 cam_wide=1", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=1 cam_lens=2", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_wide=1", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 cam_fake=1 cam_wide=1", &r));
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_video_trace=1 cam_photo_trace=1", &r));
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_video_trace=0", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_video_trace=1 cam_video_trace=1", &r));

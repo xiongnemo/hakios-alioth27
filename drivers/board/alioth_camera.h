@@ -498,7 +498,7 @@ kona_phy_map(void)
 static bool
 kona_take(unsigned sensor)
 {
-	if (sensor >= sensor_count || sensor > 1) return false;
+	if (sensor >= sensor_count || sensor > 2 || !(kona_there & 1u << sensor)) return false;
 	if (kona_part == &alioth_cam_parts[sensor] && hw_index == sensor && ctab) return true;
 	if (kprog.last || kprog.quarantine || kona_dma.active || kona_dma.quarantine || ring || page_tables ||
 	    kp.active || darwin_sensor_on || broken || leaving) return false;
@@ -556,16 +556,20 @@ kona_thread(__unused void *parameter, __unused wait_result_t result)
 	kona_part = &alioth_cam_parts[kr.lens];
 	kona_describe(0, kona_part);
 	sensor_count = 1;
-	if (kr.front && level == 5) {
-		/* (its file is held against its row now, before anybody may ask for it: without one there is no second sensor) */
+	kona_there = 1;
+	for (unsigned i = 1; i <= 2 && level == 5; i++) {
+		if (!(i == 1 ? kr.front : kr.wide)) continue;
+		/* (its file is held against its row now, before anybody may ask for it: without one there is no such sensor) */
+		const struct alioth_cam_part *part = &alioth_cam_parts[i];
 		uint64_t size = 0;
-		const void *file = hakios_wifi_file(alioth_cam_parts[1].tab, &size);
+		const void *file = hakios_wifi_file(part->tab, &size);
 
-		if (file != NULL && alioth_cam_table_valid(&alioth_cam_parts[1], file, size)) {
-			kona_describe(1, &alioth_cam_parts[1]);
-			sensor_count = 2;
+		if (file != NULL && alioth_cam_table_valid(part, file, size)) {
+			kona_describe(i, part);
+			kona_there |= 1u << i;
+			sensor_count = i + 1;
 		} else {
-			say("camera: %s table missing or rejected: no front camera in this run\n", alioth_cam_parts[1].at.chip);
+			say("camera: %s table missing or rejected: no %s camera in this run\n", part->at.chip, part->name);
 		}
 	}
 	select_sensor(0);

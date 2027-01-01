@@ -109,7 +109,7 @@ static int
 kona_select_live(const struct hakios_camera_command *c)
 {
 	if (!kona_owner()) return EPERM;
-	if (c->bytes || c->b != ~0u || c->c || c->d || c->a > 1) return EINVAL;
+	if (c->bytes || c->b != ~0u || c->c || c->d || c->a > 2) return EINVAL;
 	if (broken || leaving) return EIO;
 	if (kona_loan.selected || kona_loan.serving || darwin_wanted || darwin_streaming ||
 	    darwin_readers || kona_loan.memory || kona_loan.publishing || kona_loan.map || kona_loan.gpu) return EBUSY;
@@ -151,7 +151,7 @@ kona_can_retry(bool restored)
 static bool
 kona_storage_alloc(vm_offset_t *out)
 {
-	const uint64_t bytes = kona_loan.sensor ? HAKIOS_CAMERA_FRONT_RAW : HAKIOS_CAMERA_RAW;
+	const uint64_t bytes = hakios_camera_raw_bytes(kona_loan.sensor);
 	if (PAGE_SIZE != HAKIOS_CAMERA_PAGE || ring_frame_bytes != bytes ||
 	    ring_place_bytes != round_page(bytes) + PLACE_SPARE ||
 	    ring_bytes != RING * ring_place_bytes || ring_bytes > (48u << 20)) return false;
@@ -267,7 +267,7 @@ kona_lease_release(const struct hakios_camera_command *c)
 static int
 kona_lend(const struct hakios_camera_frame *f, unsigned slot, struct uio *uio)
 {
-	const uint32_t bytes = kona_loan.sensor ? HAKIOS_CAMERA_FRONT_RAW : HAKIOS_CAMERA_RAW;
+	const uint32_t bytes = hakios_camera_raw_bytes(kona_loan.sensor);
 	const uint64_t size = round_page((uint64_t)bytes);
 	const uint64_t offset = slot * ring_place_bytes;
 	int e = kona_check_read((uint64_t)uio_resid(uio));

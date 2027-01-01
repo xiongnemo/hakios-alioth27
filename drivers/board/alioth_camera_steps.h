@@ -10,7 +10,7 @@ enum kona_step {
 struct kona_request {
 	unsigned cam, limit, last;
 	unsigned lens;          /* Android's cell: 0 main, 1 front, 2 ultra-wide, 3 macro */
-	bool fake, nom, gpu, bars, front;
+	bool fake, nom, gpu, bars, front, wide;
 };
 static inline bool
 kona_request_parse(const char *s, struct kona_request *r)
@@ -31,7 +31,8 @@ kona_request_parse(const char *s, struct kona_request *r)
 		    KONA_KEY("cam_43") ? 256 : KONA_KEY("cam_photo_trace") ? 512 : KONA_KEY("cam_gpu") ? 1024 :
 		    KONA_KEY("cam_lens") ? 2048 : KONA_KEY("cam_bars") ? 4096 : KONA_KEY("cam_video_trace") ? 8192 :
 		    KONA_KEY("cam_front") ? 16384 : KONA_KEY("cam_video_drain") ? 32768 :
-		    KONA_KEY("cam_video_avc") ? 65536 : KONA_KEY("cam_gpu_video") ? 131072 : 0;
+		    KONA_KEY("cam_video_avc") ? 65536 : KONA_KEY("cam_gpu_video") ? 131072 :
+		    KONA_KEY("cam_wide") ? 262144 : 0;
 		/* the capture service's and the Camera application's own switches (components/camera): nothing of the hardware's */
 		bool user = KONA_KEY("cam_noprimary") || KONA_KEY("cam_noover") || KONA_KEY("cam_preview_trace") ||
 		    KONA_KEY("cam_graph_trace") || KONA_KEY("cam_zoom");
@@ -53,9 +54,10 @@ kona_request_parse(const char *s, struct kona_request *r)
 		if (bit == 1024) r->gpu = x == 1;
 		if (bit == 2048) r->lens = x;
 		if (bit == 4096) r->bars = x;
-		if (bit == 16384) {
+		if (bit == 16384 || bit == 262144) {
 			if (x > 1) return false;
-			r->front = x != 0;
+			if (bit == 16384) r->front = x != 0;
+			else r->wide = x != 0;
 		}
 		if (bit == 2) r->cam = x;
 		if (bit == 4) step = x;
@@ -68,9 +70,9 @@ kona_request_parse(const char *s, struct kona_request *r)
 	}
 	if ((seen & 3) != 3 || !r->cam || r->cam > 5 || (r->fake && r->cam != 5) ||
 	    r->nom != (r->cam >= 3 && !r->fake) || ((seen & 4) && !step)) return false;
-	/* cam_lens is a single-module test. The two live ports use an
+	/* cam_lens is a single-module test. The live ports use an
 	 * explicit selection per open, never a forced diagnostic lens. */
-	if (r->front && (r->cam != 5 || r->fake || r->lens)) return false;
+	if ((r->front || r->wide) && (r->cam != 5 || r->fake || r->lens)) return false;
 	if ((r->lens && (r->cam == 3 || r->cam == 5)) || (r->bars && (r->cam != 4 || step))) return false;
 	/* The lease command is only for a real main-camera stream. Keep
 	 * cam_gpu=0 (off) and 2 (CPU timings) distinct from an absent key. */

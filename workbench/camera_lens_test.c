@@ -55,7 +55,7 @@ static bool reader_comes(void);
 /* ---- memory the camera can reach ------------------------------------------------------------------------------- */
 
 #define MEMORY          0x20000000ul
-#define MEMORY_BYTES    (96u << 20)
+#define MEMORY_BYTES    (208u << 20)            /* (five live sessions of the three, none of it given back) */
 static size_t memory_used;
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
@@ -78,16 +78,18 @@ void kmem_free(void *map __unused, vm_offset_t address __unused, vm_size_t size 
 static const uint8_t *table_file;
 static uint64_t table_size;
 static char table_name[32];
-static const uint8_t *front_file;                       /* the front module's own, where the main one is served as well */
-static uint64_t front_size;
+static const uint8_t *other_file[3];                    /* the front and the ultra-wide module's own, where the main one is served as well */
+static uint64_t other_size[3];
 
 const uint8_t *
 hakios_wifi_file(const char *name, uint64_t *size)
 {
 	snprintf(table_name, sizeof(table_name), "%s", name);
-	if (front_file && strstr(name, "s5k3t2")) {
-		*size = front_size;
-		return front_file;
+	for (unsigned i = 1; i < 3; i++) {
+		if (other_file[i] && strstr(name, i == 1 ? "s5k3t2" : "imx355")) {
+			*size = other_size[i];
+			return other_file[i];
+		}
 	}
 	*size = table_size;
 	return table_file;
@@ -159,6 +161,7 @@ amiss(const char *what, uint64_t where)
 	}
 }
 
+#define MODULES_ARE
 #include "alioth_modules.h"
 
 static const struct module *lens = &modules[0];         /* the one the scenario asks for: the others must stay dark */
@@ -875,9 +878,12 @@ frames_until_now(void)
 	}
 }
 
+static void header_read(void);
+
 static void
 way_out(void)
 {
+	header_read();
 	if (leave_at && frames_made >= leave_at) {
 		leave_at = 0;
 		hakios_camera_quiesce();
@@ -1203,6 +1209,44 @@ same_as_before(const char *args, unsigned reads, unsigned writes, uint64_t hash,
 static const unsigned *asks;                            /* the sensors its readers want, one session after another; ~0u: no more */
 static unsigned sessions;
 
+/* what the capture service does before its first read: a new open's state, then the module by its number, as a program writes it */
+static int
+pick(unsigned sensor)
+{
+	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor, .b = ~0u };
+	struct uio uio = { (char *)&c, sizeof(c), true, 0 };
+
+	fake_uid = KONA_CAMERA_UID;
+	kona_loan.sensor = 0;
+	kona_loan.selected = false;
+	kona_loan.owner = proc_uniqueid(current_proc());
+	kona_loan.version = proc_pidversion(current_proc());
+	darwin_open = true;
+	return camdev_write(0, &uio, 0);
+}
+
+/* ... and its first read, of a header alone, once the driver has a frame to tell of: between two looks of its thread's */
+static struct hakios_camera_frame header[3];
+static unsigned headers, header_from;
+
+static void
+header_read(void)
+{
+	bool ready = false;
+
+	for (unsigned i = 0; i < RING; i++) {
+		ready |= place[i].state == PLACE_READY && place[i].sequence > darwin_given;
+	}
+	if (!header_from || frames_made < header_from || !ready || !darwin_open || headers >= 3) {
+		return;
+	}
+	struct uio uio = { (char *)&header[headers], sizeof(header[0]), false, 0 };
+
+	CHECK(camdev_read(0, &uio, 0) == 0 && uio.resid == 0, "session %u: no header", sessions);
+	headers++;
+	header_from = frames_wanted + 2;                /* (the next session's) */
+}
+
 static bool
 reader_comes(void)
 {
@@ -1223,9 +1267,11 @@ reader_comes(void)
 	frames_wanted = frames_made + 6;
 	snprintf(line, sizeof(line), "session %u: sensor %u\n", sessions, (unsigned)(lens - modules));
 	CHECK(!kona_loan.serving && !darwin_open, "%s while the last is served", line);
-	kona_loan.sensor = (unsigned)(lens - modules);
-	kona_loan.selected = true;
-	darwin_open = darwin_wanted = true;
+	lck_mtx_unlock(&darwin_lock);                   /* (a process of its own: the service's thread sleeps without the lock) */
+	CHECK(pick((unsigned)(lens - modules)) == 0, "%s refused", line);
+	lck_mtx_lock(&darwin_lock);
+	CHECK(kona_loan.sensor == (unsigned)(lens - modules) && kona_loan.selected, "%s not taken down", line);
+	darwin_wanted = true;
 	return true;
 }
 
@@ -1240,34 +1286,78 @@ said(const char *what)
 	return n;
 }
 
-static void
-two_modules(void)
-{
-	static uint8_t front[sizeof(table)];
+#define LIVE            "alioth_cam=1 cam=5 alioth_cam_nom=1"
+static unsigned in_order(unsigned from, const struct step *s, bool keeps_digital, const char *what);
+static void untouched(const char *what);
 
-	make_table(&modules[1]);
-	memcpy(front, table, sizeof(front));
-	front_size = table_at;
+static void
+all_modules(void)
+{
+	static uint8_t file[3][sizeof(table)] __attribute__((aligned(8)));
+
+	for (unsigned i = 1; i < 3; i++) {
+		make_table(&modules[i]);
+		memcpy(file[i], table, sizeof(table));
+		other_size[i] = table_at;
+	}
 	phone(&modules[0]);
-	front_file = front;
+	other_file[1] = file[1];
+	other_file[2] = file[2];
 }
 
 static void
-in_turn(const unsigned *order, unsigned n, unsigned fronts)
+in_turn(const char *args, const unsigned *order)
 {
-	two_modules();
+	unsigned n = 0, of[3] = { 0 };
+
+	all_modules();
+	for (; order[n] != ~0u; n++) {
+		of[order[n]]++;
+	}
 	asks = order;
-	boot("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1");
+	boot(args);
 	CHECK(sessions == n, "%u sessions, not %u:\n%s", sessions, n, log_text);
 	CHECK(said("ok=1 restored=1 quarantine=0") == n && !broken, "not every session whole and put back:\n%s", log_text);
-	CHECK(said("S5K3T2 mclk3 XO /1 running id=0x3142 verified=1") == fronts &&
-	    said("running id=0x0582 verified=1") == n - fronts, "not the sensors asked for:\n%s", log_text);
+	CHECK(said("S5K3T2 mclk3 XO /1 running id=0x3142 verified=1") == of[1] && said("IMX355 mclk2 XO /1 running id=0x0355 verified=1") == of[2] &&
+	    said("running id=0x0582 verified=1") == of[0], "not the sensors asked for:\n%s", log_text);
 	CHECK(frames_made == 6 * n && !faults, "%u frames, %u accesses the phone would not have taken", frames_made, faults);
 	all_back();
 }
 
-static void switch_front(void) { in_turn((const unsigned[]){ 1, 0, 1, ~0u }, 3, 2); }
-static void switch_back(void) { in_turn((const unsigned[]){ 0, 1, ~0u }, 2, 1); }
+static void switch_front(void) { in_turn(LIVE " cam_front=1", (const unsigned[]){ 1, 0, 1, ~0u }); }
+static void switch_back(void) { in_turn(LIVE " cam_front=1", (const unsigned[]){ 0, 1, ~0u }); }
+static void switch_wide(void) { in_turn(LIVE " cam_wide=1", (const unsigned[]){ 2, 0, 2, ~0u }); }
+/* (0.5x, the front one from there, back to 0.5x, and the main one) */
+static void switch_all(void) { in_turn(LIVE " cam_front=1 cam_wide=1", (const unsigned[]){ 0, 2, 1, 2, 0, ~0u }); }
+
+/* The modules with the timing of the phone's own files: what the driver says of each is what the capture service takes of it, to the
+ * last number (hakios_camera_loan_shape()) -- a header it does not take is a dark viewfinder. */
+static void
+headers_taken(void)
+{
+	static const unsigned order[] = { 2, 0, 1, ~0u };
+	static const struct { unsigned fps_milli, line, frame, settle; uint32_t clock_hz; } fitted[] = {
+		{ 30130, 10880, 2064, 19, 248320000 }, { 30020, 3672, 2506, 14, 691200000 },
+	};
+
+	for (unsigned i = 0; i < 2; i++) {
+		modules[i + 1].fps_milli = fitted[i].fps_milli;
+		modules[i + 1].line = fitted[i].line;
+		modules[i + 1].frame = fitted[i].frame;
+		modules[i + 1].settle = fitted[i].settle;
+		modules[i + 1].clock_hz = fitted[i].clock_hz;
+	}
+	header_from = 2;
+	in_turn(LIVE " cam_front=1 cam_wide=1", order);
+	CHECK(headers == 3, "%u headers", headers);
+	for (unsigned i = 0; i < headers; i++) {
+		const struct hakios_camera_frame *f = &header[i];
+
+		CHECK(f->sensor == order[i] && !strncmp(f->chip, modules[order[i]].chip, sizeof(f->chip)), "session %u: %.12s", i + 1, f->chip);
+		CHECK(hakios_camera_loan_shape(f), "session %u, %.12s: %ux%u stride %u, %u lines of %u ns, gain %u to %u, darwin %u/%u: not taken", i + 1,
+		    f->chip, f->width, f->height, f->stride, f->frame_lines_min, f->line_ns, f->gain_unity, f->gain_max, f->darwin_back, f->darwin_front);
+	}
+}
 
 /* without the front module's file there is no second sensor, and the main one is served as ever */
 static void
@@ -1275,13 +1365,66 @@ no_front_file(void)
 {
 	static const unsigned order[] = { 0, ~0u };
 
-	two_modules();
-	front_size--;
+	all_modules();
+	other_size[1]--;
 	asks = order;
-	boot("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1");
+	boot(LIVE " cam_front=1");
 	CHECK(logged("S5K3T2 table missing or rejected: no front camera in this run") && sensor_count == 1, "taken:\n%s", log_text);
 	CHECK(sessions == 1 && said("ok=1 restored=1 quarantine=0") == 1 && !faults, "the main one not served:\n%s", log_text);
 	CHECK(!kona_take(1) && kona_part == &alioth_cam_parts[0] && hw_index == 0, "a sensor without its file taken");
+	all_back();
+}
+
+/* ... and so for the ultra-wide one's, with the front one there: the two do not stand or fall together */
+static void
+no_wide_file(void)
+{
+	static const unsigned order[] = { 1, 0, ~0u };
+
+	all_modules();
+	other_size[2]--;
+	asks = order;
+	boot(LIVE " cam_front=1 cam_wide=1");
+	CHECK(logged("IMX355 table missing or rejected: no ultra-wide camera in this run") && kona_there == 3, "taken:\n%s", log_text);
+	CHECK(sessions == 2 && said("ok=1 restored=1 quarantine=0") == 2 && !faults, "the other two not served:\n%s", log_text);
+	CHECK(pick(2) == ENXIO && !kona_loan.selected && !kona_take(2) && kona_part == &alioth_cam_parts[0], "a sensor without its file taken");
+	all_back();
+}
+
+/* cam_wide=1 alone is not cam_front=1, and the other way round: a module nobody asked for at the start is never switched to */
+static void
+not_asked_for(void)
+{
+	all_modules();
+	asks = (const unsigned[]){ 2, ~0u };
+	boot(LIVE " cam_wide=1");
+	CHECK(sessions == 1 && kona_there == 5 && !logged("S5K3T2"), "the front one touched:\n%s", log_text);
+	CHECK(pick(1) == ENXIO && pick(3) == ENXIO && pick(~0u) == ENXIO && !kona_loan.selected && !kona_take(1), "a sensor that is none");
+	CHECK(pick(0) == 0 && pick(2) == 0 && kona_loan.sensor == 2, "the two there refused");
+	all_back();
+}
+
+/* without either word there is no choosing at all, whoever asks */
+static void
+no_choice(void)
+{
+	all_modules();
+	boot(LIVE);
+	CHECK(kona_there == 1 && pick(0) == EPERM && pick(1) == EPERM && pick(2) == EPERM && !kona_loan.selected, "a choice");
+	CHECK(!logged("S5K3T2") && !logged("IMX355"), "another module named:\n%s", log_text);
+	untouched("no choice");
+}
+
+/* the kernel leaves in the middle of the ultra-wide's live frames: the same way down as the main one's */
+static void
+wide_gone(void)
+{
+	all_modules();
+	asks = (const unsigned[]){ 0, 2, ~0u };
+	leave_at = 9;
+	boot(LIVE " cam_wide=1");
+	CHECK(sessions == 2 && frames_made == 9 && !faults, "%u sessions, %u frames, %u faults", sessions, frames_made, faults);
+	CHECK(in_order(in_order(0, lens->up, false, "up"), lens->down, false, "down") == happenings, "%s: other steps than its file's", lens->chip);
 	all_back();
 }
 
@@ -1289,17 +1432,18 @@ no_front_file(void)
 static void
 no_switch_running(void)
 {
-	two_modules();
+	all_modules();
 	asks = (const unsigned[]){ 0, ~0u };
-	boot("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1");
-	CHECK(sensor_count == 2 && sessions == 1, "no second sensor:\n%s", log_text);
+	boot(LIVE " cam_front=1 cam_wide=1");
+	CHECK(kona_there == 7 && sessions == 1, "no second and third sensor:\n%s", log_text);
 	kprog.last = K_START;
-	CHECK(!kona_take(1) && kona_part == &alioth_cam_parts[0], "switched under a started session");
+	CHECK(!kona_take(1) && !kona_take(2) && kona_part == &alioth_cam_parts[0], "switched under a started session");
 	kprog.last = 0;
 	ring = MEMORY;
-	CHECK(!kona_take(1) && kona_part == &alioth_cam_parts[0], "switched over the ring");
+	CHECK(!kona_take(1) && !kona_take(2) && kona_part == &alioth_cam_parts[0], "switched over the ring");
 	ring = 0;
-	CHECK(!kona_take(2) && !kona_take(~0u), "a sensor that is none");
+	CHECK(!kona_take(3) && !kona_take(~0u), "a sensor that is none");
+	CHECK(kona_take(2) && kona_part == &alioth_cam_parts[2] && hw_index == 2 && darwin_mode->width == 3280 && kona_phy == 2, "not switched at rest");
 	CHECK(kona_take(1) && kona_part == &alioth_cam_parts[1] && hw_index == 1 && darwin_mode->width == 2592 && kona_phy == 4, "not switched at rest");
 	CHECK(kona_take(0) && kona_part == &alioth_cam_parts[0] && hw_index == 0 && darwin_mode->width == 4000 && kona_phy == 1, "not switched back");
 }
@@ -1803,7 +1947,9 @@ main(int argc, char **argv)
 		{ "front_leaving", front_leaving }, { "ultra_leaving", ultra_leaving }, { "macro_leaving", macro_leaving }, { "arguments", arguments },
 		{ "another_board", another_board }, { "another_file", another_file }, { "another_step", another_step },
 		{ "no_such_picture", no_such_picture }, { "switch_front", switch_front }, { "switch_back", switch_back },
-		{ "no_front_file", no_front_file }, { "no_switch_running", no_switch_running },
+		{ "no_front_file", no_front_file }, { "no_switch_running", no_switch_running }, { "switch_wide", switch_wide },
+		{ "switch_all", switch_all }, { "headers_taken", headers_taken }, { "no_wide_file", no_wide_file },
+		{ "not_asked_for", not_asked_for }, { "no_choice", no_choice }, { "wide_gone", wide_gone },
 	};
 
 	if (argc < 2) {

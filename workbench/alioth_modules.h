@@ -22,7 +22,10 @@ struct module {
 	uint32_t clock_hz;
 };
 #define END { 0xff, 0, 0 }
-static const struct module modules[4] = {
+#ifndef MODULES_ARE
+#define MODULES_ARE const               /* (a test that gives a module the phone's own timing has them to write) */
+#endif
+static MODULES_ARE struct module modules[4] = {
 	{ "IMX582", "camera-imx582.tab", 0x10, 0x16, 0x0582, 101, 93, 0, 1, 4,
 	  { { 1, 0x4600, NULL, 2900 }, { 6, 0x4500, NULL, 1800 }, { 2, 0x4100, NULL, 1100 }, { 3, 0, "ldoc5", 1800 } },
 	  { { 8, 0, 1 }, { 1, 1, 0 }, { 6, 1, 0 }, { 2, 1, 0 }, { 3, 1, 1 }, { 0, 1, 1 }, { 8, 1, 2 }, END },
