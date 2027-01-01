@@ -417,7 +417,8 @@ service_properties(const struct service_session *s)
 		{ 0x2006008, 1, { 1 } },
 		{ 0x2006001, 2, { a->bitrate, 0 } },
 		{ 0x2005004, 1, { 0x1000003 } },                        /* HFI_RATE_CONTROL_VBR_CFR: no picture is left out */
-		{ 0x2005002, 2, { 2, 0 }, hevc },                       /* HFI_H264_ENTROPY_CABAC */
+		{ 0x2005002, 2, { 2, 1 }, hevc },                       /* HFI_H264_ENTROPY_CABAC, and its HFI_H264_CABAC_MODEL_0, which is 1: with
+		                                                         * 0 the phone wrote pictures that no decoder takes after the first */
 		{ 0x2006002, 1, { 1 } },                                /* every I picture needs no other */
 		{ 0x2006003, 2, { keys, 0 } },                          /* P pictures between two of those, and no B */
 		{ 0x2005009, 16, { 0x010101, 0xff, 7, 0, 0, 0, 0x333333, 0xff, 7, 0, 0, 0, 0, 0, 0, 0 } },

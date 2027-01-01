@@ -158,7 +158,7 @@ main(int argc, char **argv)
 	CMVideoFormatDescriptionRef description = NULL;
 	VTDecompressionSessionRef decoder = NULL;
 	uint64_t given[8] = { 0 }, total = 0, busy = 0, longest = 0, began;
-	uint32_t taken = 0, keys = 0, largest = 0;
+	uint32_t taken = 0, keys = 0, largest = 0, said_units = 0;
 	uint8_t *with_lengths;
 	int error;
 
@@ -236,12 +236,25 @@ main(int argc, char **argv)
 		    CMSampleBufferCreateReady(NULL, block, description, 1, 0, NULL, 1, &bytes, &sample) != noErr) {
 			return fail("a sample", ENOMEM);
 		}
+		const unsigned before = wrong;
+
 		error = (int)VTDecompressionSessionDecodeFrame(decoder, sample, 0, (void *)(uintptr_t)n, NULL);
 		if (error != 0) {
 			printf("video_check: picture %u: the decoder says %d\n", n, error);
 			wrong++;
 		}
 		VTDecompressionSessionWaitForAsynchronousFrames(decoder);
+		if (wrong != before && said_units++ < 3) {
+			struct video_nal unit;
+			uint32_t at = 0;
+
+			printf("video_check: picture %u, its units:", n);
+			while (video_next_nal(u.room, t.bytes, &at, &unit)) {
+				printf(" %u (%u: %02x %02x %02x %02x)", hevc ? unit.at[0] >> 1 & 0x3f : unit.at[0] & 0x1f, unit.bytes, unit.at[0], unit.at[1],
+				    unit.bytes > 2 ? unit.at[2] : 0, unit.bytes > 3 ? unit.at[3] : 0);
+			}
+			printf("\n");
+		}
 		CFRelease(sample);
 		CFRelease(block);
 	}

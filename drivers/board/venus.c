@@ -28,8 +28,8 @@
  *
  * Numbers and order: the phone's tree (kona.dtsi, kona-vidc.dtsi), its own kernel (techpack/video: hfi_iris2.c, hfi_common.c;
  * videocc-kona.c; subsys-pil-tz.c) and Linux (v6.12 videocc-sm8250.c, gcc-sm8250.c, interconnect/qcom/sm8250.c; v6.18
- * media/platform/qcom/iris, which encodes on this SoC). Which is from where is said at each. Not one of them has been tried
- * with this kernel yet.
+ * media/platform/qcom/iris, which encodes on this SoC). Which is from where is said at each. All five steps have run on the
+ * phone (2027-01-02).
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -563,6 +563,15 @@ unit_on(void)
 	announce("touch the unit's own registers for the first time");
 	up.unit = true;
 	unit_wr(U_PRESET, 0);
+	/* The wrapper that is always on keeps what unit_quiet() told it, through the domain's off and on: a bus that is still at
+	 * rest when the firmware is started again. Linux's driver for the next unit (iris_vpu3x.c) lets it go as well. */
+	if (unit_rd(U_NOC) != 0) {
+		say("venus: %u: the unit's bus was still told to rest (%#x, %#x): let go\n", step, unit_rd(U_NOC), unit_rd(U_NOC_IS));
+		unit_wr(U_NOC, 0);
+		if (!unit_wait(U_NOC_IS, 1, 0, 2000)) {
+			say("venus: %u: THE UNIT'S BUS STAYS AT REST: %#x\n", step, unit_rd(U_NOC_IS));
+		}
+	}
 	return true;
 }
 

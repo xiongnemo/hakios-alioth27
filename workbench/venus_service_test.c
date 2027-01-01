@@ -256,7 +256,7 @@ programs_told(const uint32_t *p, uint32_t words)
 		} else if (p[4] == 0x1005) {
 			CHECK(words == 7 && (s->codec == 2 ? p[5] == 4 && (p[6] == 0x800 || p[6] == 0x8000) : p[5] == 1 && p[6] >> 28 == 1), "the profile: %u, %#x", p[5], p[6]);
 		} else if (p[4] == 0x2005002) {
-			CHECK(s->codec == 2, "entropy coding is H.264's to choose");
+			CHECK(s->codec == 2 && p[5] == 2 && p[6] == 1, "entropy coding is H.264's to choose, and CABAC's first model is 1");
 		} else if (p[4] == 0x2006001) {
 			s->bitrate = p[5];
 		} else if (p[4] == 0x2006003) {

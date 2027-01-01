@@ -535,7 +535,10 @@ cc_write(uint32_t at, uint32_t value)
 			CHECK(at != 0xbf8 || !used_unit || rested, "the unit's domain collapsed before its bus has come to rest");
 			CHECK(fw_state < FW_WAITS, "the domain taken from a firmware that runs");
 			if (at == 0xbf8) {
-				memset(unit_words, 0, sizeof(unit_words));      /* (and with it what its registers held) */
+				const uint32_t aon = unit_words[0xe0000 / 4];
+
+				memset(unit_words, 0, sizeof(unit_words));      /* (and with it what its registers held) ... */
+				unit_words[0xe0000 / 4] = aon;                  /* ... but for the wrapper that is always on */
 				bell_on = false;
 			}
 		}
@@ -1182,7 +1185,7 @@ fw_begins(void)
 	const uint32_t size = unit_words[0xa0068 / 4];
 
 	CHECK(fw_state == FW_WAITS && protected_told, "told to begin before its time");
-	if (as.never_begins) {
+	if (as.never_begins || (unit_words[0xe0000 / 4] & 1)) {         /* (or its bus is still at rest) */
 		return;
 	}
 	region_at = unit_words[0xa0064 / 4];
@@ -1211,7 +1214,11 @@ unit_read(uint32_t at)
 	case 0xc0010:
 		CHECK(fw_state >= FW_WAITS, "TrustZone's part of the unit before there is a firmware");
 		return 1;
+	case 0xe0000:
 	case 0xe0004:
+		if (at == 0xe0000) {
+			return unit_words[at / 4];
+		}
 		return unit_words[0xe0000 / 4] & 1 && !as.never_rests;
 	case 0xb0058:
 		return unit_words[0xb0054 / 4];
@@ -1272,7 +1279,7 @@ unit_write(uint32_t at, uint32_t value)
 		a_message = false;
 		break;
 	case 0xe0000:
-		CHECK(value == 1 && fw_state < FW_WAITS, "the bus to rest, with the firmware gone");
+		CHECK(value <= 1 && fw_state < FW_WAITS, "the bus to rest or not, with no firmware");
 		break;
 	case 0xb0054:
 		rested = value == 0 && (unit_words[0xe0000 / 4] & 1);
