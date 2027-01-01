@@ -1210,7 +1210,7 @@ live_policy(struct stream *s, struct fmt formats[FORMATS], const char *args)
 #ifdef HAKIOS_IOS27
 	s->photo_trace = preview_option(args, "cam_photo_trace", 1);
 	s->video_trace = preview_option(args, "cam_video_trace", 1);
-	s->gpu_video = s->gpu_preview == 1 && preview_option(args, "cam_gpu_video", 1);
+	s->gpu_video = s->gpu_preview == 1 && preview_option_or(args, "cam_gpu_video", 1, 1);
 #endif
 	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
 	 * Keep the sensor, cadence and both FES scalers. Give the graph

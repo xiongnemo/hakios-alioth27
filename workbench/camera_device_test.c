@@ -1735,7 +1735,7 @@ scenario_imx582(void)
 	}
 	CHECK(pictures == 4 && large_previews == 3 && s->stills_given == 1, "three previews and one still");
 	CHECK(gpu_warms == (mode == 1), "only an armed rear stream prepares");
-	CHECK(warmed_video == video_enabled, "1080p prewarm requires opt-in and active GPU");
+	CHECK(warmed_video == (mode == 1 && (!video_pool || video_enabled)), "1080p is made ready with the GPU, unless its word is off");
 	CHECK(gpu_calls == (video_pool && !video_enabled ? 0u : gpu_result == CAM_RENDERED ? 2u : gpu_result == CAM_FALLBACK ? 1u : 0u),
 	    "GPU receives only previews, refused once per stream");
 	CHECK(trace_given == (unsigned)(strstr(camera_args, "cam_photo_trace=1") != NULL),
@@ -1764,7 +1764,8 @@ movie_pool(const char *args, bool enabled)
 	scenario_imx582();
 }
 static void scenario_gpu_video(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu_video=1", true); }
-static void scenario_gpu_video_default(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0", false); }
+static void scenario_gpu_video_default(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0", true); }
+static void scenario_gpu_video_word(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu_video=0", false); }
 static void scenario_gpu_video_profile(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu=2 cam_gpu_video=1", false); }
 static void scenario_gpu_video_off(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu=0 cam_gpu_video=1", false); }
 
@@ -2629,6 +2630,7 @@ static const struct {
 	{ "gpu_card", scenario_gpu_card },
 	{ "gpu_video", scenario_gpu_video },
 	{ "gpu_video_default", scenario_gpu_video_default },
+	{ "gpu_video_word", scenario_gpu_video_word },
 	{ "gpu_video_profile", scenario_gpu_video_profile },
 	{ "gpu_video_off", scenario_gpu_video_off },
 	{ "gpu_profile", scenario_gpu_profile },
