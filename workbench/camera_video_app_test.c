@@ -48,8 +48,39 @@ finish(struct error *error, const char *expected)
 
 #include "../components/camera/src/camera_video.h"
 
+/* vid2 had 14 more inputs in the log after the camera went idle.
+ * Give each 900 ms in a deliberately slow model. Keep a bounded tail,
+ * preserve the PTS of the last frame and feed no duplicate sample. */
+static void
+drain_test(void)
+{
+	const uint64_t stop = UINT64_C(400000000000);
+	for (unsigned hz = 15; hz <= 30; hz += 15) {
+		unsigned kept = 0;
+		for (int i = 13; i >= 0; --i) {
+			uint64_t pts = stop - i * UINT64_C(1000000000) / hz;
+			bool late = video_backlog(stop, pts, 1920, 1080, 0x34323076, 1);
+			if (!i) CHECK(!late);
+			kept += !late;
+		}
+		CHECK(kept && kept * 900 < 10000);
+	}
+	const uint64_t pts = stop - UINT64_C(900000000);
+	CHECK(video_backlog(stop, pts, 1280, 720, 0x34323076, 1));
+	CHECK(!video_backlog(stop, stop - UINT64_C(100000000), 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, stop + 1, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(0, pts, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, 0, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, 100, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323066, 1));
+	CHECK(!video_backlog(stop, pts, 3840, 2160, 0x34323076, 1));
+	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323076, 0));
+	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323076, 2));
+}
+
 int main(void)
 {
+	drain_test();
 	CHECK(video_trace_option("cam_photo_trace=0 cam_video_trace=1"));
 	CHECK(!video_trace_option("cam_video_trace=1 cam_video_trace=0"));
 	struct video_window w = {0}, done;
