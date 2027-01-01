@@ -43,7 +43,11 @@ main(void)
 		assert((motion_words[i].was & 0xff00001f) == 0x37000000 && (bit == 4 || bit == 5 || bit == 9));
 		assert(motion_words[i].now == (i ? 0xd503201f : 0x14000003));
 	}
-	assert(statusbar_option("sensors=1 app_motion=1", "app_motion=") == 1);
+	/* on wherever the phone's sensors are, app_motion=0 takes it away; asked for, also without them */
+	assert(motion_wanted("cpus=7 sensors=1 slpi=1") && motion_wanted("sensors=1 app_motion=1") && motion_wanted("app_motion=1"));
+	assert(!motion_wanted("sensors=1 app_motion=0") && !motion_wanted("cpus=7") && !motion_wanted(""));
+	assert(!motion_wanted("sensors=2") && !motion_wanted("xsensors=1") && !motion_wanted("sensors=10"));
+	assert(!motion_wanted("app_motion=1 app_motion=0") && !motion_wanted("sensors=1 app_motion=10"));
 	assert(!statusbar_option("app_motion=1 app_motion=0", "app_motion=") && !statusbar_option("app_motion=10", "app_motion="));
 	free(cache);
 	puts("app_motion: OK");

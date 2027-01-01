@@ -8,10 +8,13 @@
  * the same five choices: the application processor's fusion, from the raw services the event server has.
  *
  * All five words are compared before any is changed. The mask itself, read in many other places, stays as it is.
+ * On wherever the phone's sensors are (sensors=1) since a heading followed made-up turns on the phone (287 degrees in 10 s of 286); app_motion=0
+ * leaves CoreMotion as it came.
  */
 #ifndef HAKIOS_APP_MOTION_H
 #define HAKIOS_APP_MOTION_H
 #include <stdint.h>
+#include <string.h>
 
 static const struct motion_word {
 	uint64_t at;            /* in the shared cache, unslid */
@@ -40,5 +43,23 @@ motion_look(uintptr_t slide, uintptr_t start, size_t length)
 		now += word == motion_words[i].now;
 	}
 	return was == MOTION_WORDS ? MOTION_AS_SHIPPED : now == MOTION_WORDS ? MOTION_DONE : MOTION_OTHER_BUILD;
+}
+
+/* Whether ARGS, the boot line, wants it: app_motion=1 or =0 decides, else sensors=1 does. Anything else written: no. */
+static inline int
+motion_wanted(const char *args)
+{
+	int asked = -1, sensors = 0;
+	while (*(args += strspn(args, " \t\r\n"))) {
+		size_t length = strcspn(args, " \t\r\n");
+		if (length >= 11 && !memcmp(args, "app_motion=", 11)) {
+			if (asked >= 0 || length != 12 || (args[11] != '0' && args[11] != '1')) return 0;
+			asked = args[11] - '0';
+		} else if (length == 9 && !memcmp(args, "sensors=1", 9)) {
+			sensors = 1;
+		}
+		args += length;
+	}
+	return asked < 0 ? sensors : asked;
 }
 #endif

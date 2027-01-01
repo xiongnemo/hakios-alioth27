@@ -259,12 +259,12 @@ rate_start(const char *args)
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
-/* app_motion=1: CMDeviceMotion for this application (app_motion.h). Before its own code runs, so before any fusion.
+/* CMDeviceMotion for this application (app_motion.h; app_motion=0 without). Before its own code runs, so before any fusion.
  * Not the home screen: its glass would follow every small movement of the phone, which has a price of its own. */
 static void
 motion_start(const char *args)
 {
-	if (statusbar_option(args, "app_motion=") != 1 || !strcmp(getprogname(), "SpringBoard")) return;
+	if (!motion_wanted(args) || !strcmp(getprogname(), "SpringBoard")) return;
 	size_t length = 0;
 	uintptr_t start = (uintptr_t)_dyld_get_shared_cache_range(&length);
 	if (!start) return;
@@ -280,7 +280,8 @@ motion_start(const char *args)
 		sys_icache_invalidate(at, 4);
 		done++;
 	}
-	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	/* (a line for every program only when it was asked for by name) */
+	int fd = statusbar_option(args, "app_motion=") == 1 ? open("/dev/console", O_WRONLY | O_NOCTTY) : -1;
 	if (fd >= 0) {
 		dprintf(fd, "app-motion: %s[%d] state=%d changed=%u of %u\n", getprogname(), getpid(), (int)state, done, (unsigned)MOTION_WORDS);
 		close(fd);

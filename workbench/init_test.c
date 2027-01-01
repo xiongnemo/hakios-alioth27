@@ -1374,8 +1374,12 @@ scenario_rate_companion(void)
 	CHECK(rate_companion(cfg, 7, n + 1) == n, "exact fit for scroll trial");
 	boot_line = "app_motion=1";
 	CHECK(rate_companion(cfg, 7, n + 1) == n, "device motion for installed applications too");
-	boot_line = "app_motion=0";
+	boot_line = "sensors=1";
+	CHECK(rate_companion(cfg, 7, n + 1) == n, "and without a word wherever the phone's sensors are");
+	boot_line = "sensors=1 app_motion=0";
 	CHECK(rate_companion(cfg, 7, n + 1) == 7, "not when it is off");
+	boot_line = "sensors=2";
+	CHECK(rate_companion(cfg, 7, n + 1) == 7, "nor where no application gets the sensors");
 	boot_line = "app_motion=1";
 	base = "/other";
 	CHECK(rate_companion(cfg, 7, sizeof(cfg)) == 7, "different image root");

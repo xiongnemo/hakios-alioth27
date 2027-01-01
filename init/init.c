@@ -3052,8 +3052,11 @@ rate_companion(char *conf, long n, size_t capacity)
 	const char *a = boot_arg("app_120");
 	if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) {
 		a = boot_arg("scroll_fixed");
-		if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) a = boot_arg("app_motion");
-		if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) return n;
+		if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) {
+			a = boot_arg("app_motion");     /* (on with the phone's sensors unless it says 0) */
+			if (a == NULL) a = boot_arg("sensors");
+			if (!(a && !strcmp(a, "1"))) return n;
+		}
 	}
 	if (strcmp(base, "/hakios") || lstat(in_image("/lib/libhakios-rate.dylib"), &st) ||
 	    (st.st_mode & S_IFMT) != S_IFREG || !st.st_size) return n;
