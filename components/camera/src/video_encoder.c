@@ -701,8 +701,12 @@ hakios_video_unit_register(void)
 {
 	static const CMVideoCodecType codecs[] = { kCMVideoCodecType_H264, kCMVideoCodecType_HEVC };
 	OSStatus (*register_encoder)(CMVideoCodecType, CFDictionaryRef, void *) = dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
+	/* What an encoder is ranked by: a higher rating first, then hardware, then the name. (The public keys, kVTVideoEncoderList_...,
+	 * are for the list a program is given, and count for nothing here.) */
+	const CFStringRef *rating_key = dlsym(RTLD_DEFAULT, "kVTVideoEncoder_Rating");
+	const CFStringRef *hardware_key = dlsym(RTLD_DEFAULT, "kVTVideoEncoder_IsHardwareAccelerated");
 	char path[32];
-	const int fast = 100;
+	const int first = 10000;
 
 	snprintf(path, sizeof(path), HAKIOS_VIDEO_DEVICE, 0);
 	if (access(path, F_OK) != 0) return;    /* (venus=2 is not asked for, or there is no such unit) */
@@ -713,17 +717,17 @@ hakios_video_unit_register(void)
 	create_description = dlsym(RTLD_DEFAULT, "VTEncoderSessionCreateVideoFormatDescription");
 	emit = dlsym(RTLD_DEFAULT, "VTEncoderSessionEmitEncodedFrame");
 	if (access(path, R_OK | W_OK) != 0 || register_encoder == NULL || derived_create == NULL || derived_storage == NULL || class_id == NULL ||
-	    set_attributes == NULL || create_description == NULL || emit == NULL) {
+	    set_attributes == NULL || create_description == NULL || emit == NULL || rating_key == NULL || hardware_key == NULL) {
 		say("hakios: video unit: not registered: %s\n", access(path, R_OK | W_OK) != 0 ? strerror(errno) : "VideoToolbox has not what it needs");
 		return;
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		const bool hevc = codecs[i] == kCMVideoCodecType_HEVC;
-		CFNumberRef rating = CFNumberCreate(NULL, kCFNumberIntType, &fast);
+		CFNumberRef rating = CFNumberCreate(NULL, kCFNumberSInt32Type, &first);
 		const void *names[] = { kVTVideoEncoderList_EncoderID, kVTVideoEncoderList_EncoderName, kVTVideoEncoderList_IsHardwareAccelerated,
-			kVTVideoEncoderList_PerformanceRating, kVTVideoEncoderList_QualityRating };
+			*hardware_key, *rating_key };
 		const void *values[] = { hevc ? CFSTR("com.hakios.videoencoder.venus.hevc") : CFSTR("com.hakios.videoencoder.venus.avc"),
-			hevc ? CFSTR("HEVC (the phone's video unit)") : CFSTR("H.264 (the phone's video unit)"), kCFBooleanTrue, rating, rating };
+			hevc ? CFSTR("HEVC (the phone's video unit)") : CFSTR("H.264 (the phone's video unit)"), kCFBooleanTrue, kCFBooleanTrue, rating };
 		CFDictionaryRef info = CFDictionaryCreate(NULL, names, values, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		const OSStatus status = register_encoder(codecs[i], info, (void *)create_instance);
 
