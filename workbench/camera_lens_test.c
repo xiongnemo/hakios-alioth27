@@ -1150,12 +1150,176 @@ static void main_frames(void) { same_as_before("alioth_cam=1 cam=4 alioth_cam_no
 static void main_live(void) { same_as_before("alioth_cam=1 cam=5 alioth_cam_nom=1", 26147, 28788, 0xf1d98a1fb20c3134ull, 0x9fec5fab6e31cfecull, true); }
 static void main_leaving(void) { leave_at = 3; same_as_before("alioth_cam=1 cam=5 alioth_cam_nom=1", 25533, 28768, 0xf39e99467803be8ull, 0x48da6b4f8cba4ce3ull, true); }
 
+/* ---- the other three, powered and let go ---------------------------------------------------------------------------- */
+
+/* what happened from `from' on is the module's own sequence: its steps, no others, and each no sooner than the last one's wait */
+static unsigned
+in_order(unsigned from, const struct step *s, bool keeps_digital, const char *what)
+{
+	uint64_t due = 0;
+	unsigned at = from;
+
+	for (; s->kind != 0xff; s++) {
+		if (keeps_digital && s->kind == 2) {
+			continue;               /* (the panel's supply: asked for, and then left) */
+		}
+		if (at >= happenings || happened[at].kind != s->kind || happened[at].on != s->on) {
+			CHECK(false, "%s %s: step %u is kind %u %s, not kind %u %s", lens->chip, what, at - from, at < happenings ? happened[at].kind : 99,
+			    at < happenings && happened[at].on ? "on" : "off", s->kind, s->on ? "on" : "off");
+			return at;
+		}
+		CHECK(happened[at].at >= due, "%s %s: step %u comes %llu us early", lens->chip, what, at - from,
+		    (unsigned long long)(due - happened[at].at) / 1000);
+		due = happened[at].at + s->ms * 1000000ull;
+		at++;
+	}
+	return at;
+}
+
+static bool
+power_on(struct alioth_cam_power *p, unsigned n)
+{
+	phone(&modules[n]);
+	kona = true;
+	level = 1;
+	kr.limit = 4;
+	CHECK(kona_prepare(), "no mappings");
+	p->part = &alioth_cam_parts[n];
+	return alioth_cam_power_on(p, hakios_board(), true);
+}
+
+static void
+up_and_down(unsigned n)
+{
+	struct alioth_cam_power p = { 0 };
+	const struct module *m = &modules[n];
+	char line[96];
+
+	CHECK(power_on(&p, n), "%s does not come up:\n%s", m->chip, log_text);
+	CHECK(p.verified && p.id == m->id && p.stage == 4, "%s: id %#x", m->chip, p.id);
+	snprintf(line, sizeof(line), "camera: %s mclk%u XO /1 running id=0x%04x verified=1", m->chip, m->clock, m->id);
+	CHECK(logged(line), "no \"%s\" in\n%s", line, log_text);
+	unsigned up = in_order(0, m->up, false, "up");
+
+	CHECK(up == happenings, "%s: %u more steps than its file has", m->chip, happenings - up);
+	CHECK(sensor_lives() && !sent_early && !wrong_chip_asked && !chip_writes, "%s: not as its file has it", m->chip);
+	for (unsigned i = 0; i < 4 && m->supply[i].mv; i++) {
+		CHECK(supply_mv(i) == m->supply[i].mv, "%s: supply %u at %u mV, not %u", m->chip, m->supply[i].kind, supply_mv(i), m->supply[i].mv);
+	}
+	/* one at a time: a second start, of any module, is refused while this one is up */
+	unsigned writes = trace.writes;
+
+	CHECK(!alioth_cam_power_on(&p, hakios_board(), true) && trace.writes == writes, "%s: started twice", m->chip);
+	CHECK(alioth_cam_power_off(&p) && p.restored && !p.active, "%s: not put back:\n%s", m->chip, log_text);
+	CHECK(in_order(up, m->down, n == 3, "down") == happenings, "%s: more steps down than its file has", m->chip);
+	all_back();
+	CHECK(votes[0][1] == (n == 3) && vote_count[0] == (n == 3) && (n != 3 || logged("S5K5E9 ldoc2 stays on, the panel has it too")),
+	    "the panel's supply: %u requests, %s", vote_count[0], votes[0][1] ? "on" : "off");
+	CHECK(vote_count[1] == 2u * (n == 2), "L3: %u requests", vote_count[1]);
+	CHECK(vote_count[2] == 2, "L5: %u requests", vote_count[2]);
+	CHECK(!faults, "%s: %u accesses the phone would not have taken", m->chip, faults);
+}
+
+static void front_power(void) { up_and_down(1); }
+static void ultra_power(void) { up_and_down(2); }
+static void macro_power(void) { up_and_down(3); }
+
+/* a start that stops on the way says why, and leaves nothing behind */
+static void
+stopped(const char *why)
+{
+	char line[128];
+
+	snprintf(line, sizeof(line), "camera: %s stopped: %s", lens->chip, why);
+	CHECK(logged(line), "no \"%s\" in\n%s", line, log_text);
+	all_back();
+	CHECK(!vote_count[0] || lens == &modules[3], "the panel's supply asked for by %s", lens->chip);
+}
+
+/* the sensor that answers is the front one's place with another sensor in it: the same address, another number */
+static void
+other_sensor(void)
+{
+	struct alioth_cam_power p = { .part = &alioth_cam_parts[1] };
+
+	phone(&modules[1]);
+	chip_reg[0] = 0x05;
+	chip_reg[1] = 0x82;
+	kona = true;
+	level = 1;
+	kr.limit = 4;
+	CHECK(kona_prepare() && !alioth_cam_power_on(&p, hakios_board(), true) && p.id == 0x0582 && !p.verified, "taken: id %#x", p.id);
+	stopped("another sensor than the one fitted");
+	CHECK(!faults && p.restored, "%u faults", faults);
+}
+
+/* RPMh never answers for the ultra-wide sensor's digital supply: it may be on all the same, so it is asked off as well */
+static void
+silent_digital(void)
+{
+	struct alioth_cam_power p = { 0 };
+
+	silent_rail = 1;
+	CHECK(!power_on(&p, 2) && !p.verified, "taken");
+	stopped("RPMh did not take a rail");
+	CHECK(vote_count[1] == 2 && withdrawn[1] == 1 && !vote_count[2] && !faults, "L3: %u requests, %u of them off", vote_count[1], withdrawn[1]);
+}
+
+/* ... and for the panel's: asked for once, and not withdrawn whatever became of it */
+static void
+silent_panel(void)
+{
+	struct alioth_cam_power p = { 0 };
+
+	silent_rail = 0;
+	CHECK(!power_on(&p, 3) && !p.verified, "taken");
+	stopped("RPMh did not take a rail");
+	CHECK(vote_count[0] == 1 && !withdrawn[0] && !faults, "L2: %u requests, %u of them off", vote_count[0], withdrawn[0]);
+}
+
+/* a clock, a pin or an LDO that is somebody's already is not taken over, and nothing of the sensor's is switched */
+static void
+in_use(void)
+{
+	struct alioth_cam_power p = { .part = &alioth_cam_parts[1] };
+
+	phone(&modules[1]);
+	kona = true;
+	level = 1;
+	kr.limit = 4;
+	CHECK(kona_prepare(), "no mappings");
+	for (unsigned i = 0; i < 4; i++) {
+		uint32_t *clock = cell(CC_AT + 0x506c);
+		static const char *const why[] = { "its clock is somebody's", "its reset or clock pin is somebody's",
+			"its reset or clock pin is somebody's", "an LDO of the PM8008 is on already, or does not answer" };
+
+		if (i == 0) *clock = 1;
+		if (i == 1) pin[97].cfg = 0x805;
+		if (i == 2) { pin[109].cfg = 1u << 9; pin[109].io = 2; }
+		if (i == 3) pm[0x4046] |= 0x80;
+		memcpy(pin_found, pin, sizeof(pin));
+		memcpy(pm_found, pm, sizeof(pm));
+		happenings = 0;
+		CHECK(!alioth_cam_power_on(&p, hakios_board(), true) && p.why && !strcmp(p.why, why[i]), "case %u: %s", i, p.why ? p.why : "nothing");
+		CHECK(!happenings && !vote_count[2] && p.restored, "case %u: %u steps taken", i, happenings);
+		CHECK(!memcmp(pin, pin_found, sizeof(pin)) && !memcmp(pm, pm_found, sizeof(pm)), "case %u: not as it was found", i);
+		*clock = OFF;
+		pin[97].cfg = 0x801;
+		pin[109].cfg = 1;
+		pin[109].io = 0;
+		pm[0x4046] = 1;
+	}
+	CHECK(alioth_cam_power_on(&p, hakios_board(), true) && alioth_cam_power_off(&p) && !faults, "not free again");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "main_power", main_power }, { "main_tables", main_tables }, { "main_inside", main_inside }, { "main_frames", main_frames },
-		{ "main_live", main_live }, { "main_leaving", main_leaving },
+		{ "main_live", main_live }, { "main_leaving", main_leaving }, { "front_power", front_power }, { "ultra_power", ultra_power },
+		{ "macro_power", macro_power }, { "other_sensor", other_sensor }, { "silent_digital", silent_digital },
+		{ "silent_panel", silent_panel }, { "in_use", in_use },
 	};
 
 	if (argc < 2) {

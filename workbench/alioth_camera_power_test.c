@@ -127,6 +127,8 @@ struct bus {
 static bool i2c_transfer(struct bus *b, uint8_t addr, const uint8_t *out, unsigned n, uint8_t *in, unsigned count);
 
 #include "board/alioth_camera_power.h"
+/* (the main module's three LDOs: the other modules are camera_lens_test's) */
+static const struct alioth_cam_supply *const ac_supply = alioth_cam_parts[0].supply;
 
 static void mark(char c)
 {
