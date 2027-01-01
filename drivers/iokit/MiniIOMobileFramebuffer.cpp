@@ -45,7 +45,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOMobileFramebuffer.h"
 #include "MiniIOUbwc.h"
 #include "MiniIOHealth.h"
-#include <sys/board/cpu_mhz.h>
+#include "../../bsd/sys/board/cpu_mhz.h"     /* (not on the include paths here) */
 extern "C" bool hakios_alioth_dark(void);
 extern "C" void hakios_health_cpu(struct hakios_cpu_mhz_v1 *);
 extern "C" uint32_t hakios_health_gpu(void);
