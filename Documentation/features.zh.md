@@ -18,6 +18,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME` 
 | `buttons-pmic` | `spmi { }` | `buttons { }`：`pon`、`volume-up` | `buttons=1` |
 | `adsp` | `rpmh { }`；`ipc { }` | `adsp { }`：`firmware`、`memory`、`memory-size` | `adsp=1` |
 | `slpi` | `rpmh { }`；`ipc { }`；`smmu { }` | `slpi { }`：`firmware`、`memory`、`memory-size` | `slpi=1 sensors=1 slpi_step=1`（只看不启动）；`slpi_step=4` 到 `8` 启动它并读取传感器 |
+| `venus` | `video { }`；`clocks { }`；`rpmh { }`；`smmu { }`：`venus-stream` | `venus { }`：`firmware`、`memory`、`memory-size` | `venus=1 venus_step=1` 给视频单元供电并读取其版本；`venus_step=2` 及以上启动它的固件并与之通信 |
 | `touch-goodix` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-enable`、`vendor-pins`、`coordinates` | `touchscreen=1` |
 | `touch-ft3658u` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-supply` | `touchscreen=1` |
 | `speaker-aw88261` | `pins { }`；`clocks { }`；`rpmh { }`；`smmu { }`：`audio-stream` | `speaker { }`：`sda`、`scl`、`addresses`、`interrupts`、`sound-pins`、`sound-function` | `speaker_probe=N` 只观察；`sound=N` 配合 `adsp=1` |

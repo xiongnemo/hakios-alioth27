@@ -44,6 +44,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `ir-geni-spi` | `pins { }`; `clocks { }`; `smmu { }` | `ir { }`: `serial-engine`, `wrapper`, `vote-register`, `clocks`, `clock-source`, `votes`, `pins`, `function`, `stream` | `ir=1 looks; ir=2 sends a program's frames, /dev/hakios-ir` |
 | `torch-pm8150l` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 | `modem-sdx55` | `pcie-modem { }`; `clocks { }`; `rpmh { }`; `pins { }`; `spmi { }`: `channels`; `smmu { }`: `modem-stream` | `modem { }`: `pon`, `status-out`, `error-out`, `status-in`, `error-in`, `perst`, `clkreq`, `wake`, `rails`, `rails-mv`, `bus`, `window`, `firmware`, `files` | `mdm=1 looks; mdm=2 to 6 goes on by steps, to the modem's services; mdm=7 is its GNSS receiver for Darwin` |
+| `venus` | `video { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `venus-stream` | `venus { }`: `firmware`, `memory`, `memory-size` | `venus=1 venus_step=1 powers the video unit and reads its version; venus_step=2 and up starts its firmware and speaks to it` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

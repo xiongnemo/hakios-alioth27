@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -400,6 +401,84 @@ class Repository(unittest.TestCase):
         for name, arguments in (('check-links', []), ('components', ['check']), ('translations', ['--check'])):
             done = subprocess.run([str(ROOT / 'tools' / f'{name}.py')] + arguments, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class VideoStream(unittest.TestCase):
+    """tools/venus-stream.py: the encoder's picture out of a log, and a decoder's result against the one it was given."""
+
+    @staticmethod
+    def sequence(across, down, cut):
+        """A sequence's parameters as an encoder writes them: High, level 4, 4:2:0, so many macroblocks, lines cut off or not."""
+        bits = '1' '010' '1' '1' '0' '0' '1' '011' '010' '0' + across + down + '1' '1' + cut + '0' '1'
+        bits += '0' * (-len(bits) % 8)
+        return bytes([0x64, 0, 0x28]) + int(bits, 2).to_bytes(len(bits) // 8, 'big')
+
+    # 640 x 480 (40 and 30 macroblocks, one less written as Exp-Golomb), a picture's parameters, and the beginning of a picture
+    WHOLE = b'\0\0\0\1\x67' + sequence.__func__('00000101000', '000011110', '0') + b'\0\0\0\1\x68\xee\x3c\x80'
+    PICTURE = b'\0\0\0\1\x65' + bytes(range(1, 200))
+
+    def setUp(self):
+        self.tool = tool('venus-stream')
+        self.dir = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def log(self, *pieces, crc=None, length=None):
+        lines = ['hakios: something else', 'venus: 5: room 2 back after 12000 us: error 0, flags 0x30, 9 bytes at 0, kind 0x8']
+        for piece in pieces:
+            lines += [f'[12.3] venus: h264 {at:04x} {piece[at:at + 64].hex()}' for at in range(0, len(piece), 64)]
+        last = pieces[-1] if pieces else b''
+        lines.append(f'venus: step=5 the picture is {length or len(last)} bytes of H.264, crc {zlib.crc32(last) if crc is None else crc:08x}, its parts\' kinds 0x1a0')
+        return lines
+
+    def run_tool(self, lines):
+        (self.dir / 'log').write_text('\n'.join(lines) + '\n')
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            code = self.tool.main([str(self.dir / 'log'), str(self.dir / 'out')])
+        return code, said.getvalue()
+
+    def test_a_whole_stream_comes_out_as_it_went_in(self):
+        for pieces in ((self.WHOLE + self.PICTURE,), (self.WHOLE, self.PICTURE)):
+            code, said = self.run_tool(self.log(*pieces))
+            self.assertEqual(code, 0, said)
+            self.assertEqual((self.dir / 'out').read_bytes(), self.WHOLE + self.PICTURE)
+            self.assertIn('profile 100, level 4, 640 x 480', said)
+
+    def test_lines_cut_off_are_counted(self):
+        """1920 x 1080 is 68 macroblocks high, less four pairs of lines."""
+        self.assertEqual(self.tool.parameters(self.sequence('0000001111000', '0000001000100', '1' '1' '1' '1' '00101')), (100, 40, 1920, 1080))
+
+    def test_a_log_with_its_lines_twice_is_one_stream(self):
+        lines = self.log(self.WHOLE + self.PICTURE)
+        self.assertEqual(self.run_tool(lines + lines)[0], 0)
+        self.assertEqual((self.dir / 'out').read_bytes(), self.WHOLE + self.PICTURE)
+
+    def test_what_is_missing_or_wrong_is_said(self):
+        lines = self.log(self.WHOLE + self.PICTURE)
+        for broken, says in ((lines[:3] + lines[4:], 'a line of the log is missing'), (lines[:-1], 'has given no picture'),
+                             (lines[:-2] + lines[-1:], "of the picture's"), (self.log(self.WHOLE + self.PICTURE, crc=1), 'the checksum is'),
+                             (self.log(self.PICTURE), 'NOT one picture of 640 x 480'), (self.log(self.WHOLE), 'NOT one picture'),
+                             ([lines[0], lines[-1]], 'its lines are not there')):
+            code, said = self.run_tool(broken)
+            self.assertEqual(code, 1, broken)
+            self.assertIn(says, said)
+
+    def test_the_picture_is_the_drivers(self):
+        light, blue, red = self.tool.made_up()
+        nv12 = light + bytes(value for pair in zip(blue, red) for value in pair)
+        # (the same number is in workbench/venus_driver_test.c, of the picture as the driver puts it into memory)
+        self.assertEqual(f'{zlib.crc32(nv12):08x}', 'f7203747')
+        for picture, code, says in ((nv12, 0, 'read as NV12: light inf dB'), (light + blue + red, 0, 'read as I420'),
+                                    (light + red + blue, 1, 'THE OTHER WAY ROUND'), (bytes(len(nv12)), 1, 'NOT THE PICTURE'),
+                                    (nv12[:-1], 1, 'bytes, and one picture'),
+                                    (bytes(min(value + 3, 255) for value in nv12), 0, 'the picture the driver made up')):
+            (self.dir / 'picture').write_bytes(picture)
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                self.assertEqual(self.tool.main(['--picture', str(self.dir / 'picture')]), code, said.getvalue())
+            self.assertIn(says, said.getvalue())
 
 
 if __name__ == '__main__':
