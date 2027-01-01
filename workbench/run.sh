@@ -137,6 +137,7 @@ python3 -B "$HERE/../components/camera/tools/test_alioth_camera.py" 2>&1 | tail 
 run alioth_camera_dma_test -I"$SRC" "$HERE/alioth_camera_dma_test.c"
 run alioth_camera_isp_test -I"$SRC" "$HERE/alioth_camera_isp_test.c"
 run alioth_camera_map_test "$HERE/alioth_camera_map_test.c"
+run alioth_camera_parts_test -I"$SRC" "$HERE/alioth_camera_parts_test.c"
 run alioth_camera_power_test -I"$SRC" "$HERE/alioth_camera_power_test.c"
 run alioth_camera_steps_test -I"$SRC" "$HERE/alioth_camera_steps_test.c"
 run alioth_camera_table_test -I"$SRC" "$HERE/alioth_camera_table_test.c"

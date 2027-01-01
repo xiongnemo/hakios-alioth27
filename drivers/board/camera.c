@@ -102,7 +102,7 @@
 #include "board.h"
 #include "log.h"
 
-#include "alioth_camera_table.h"
+#include "alioth_camera_parts.h"
 #include "alioth_camera_steps.h"
 
 static uint32_t level;
@@ -4539,21 +4539,11 @@ extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, b
 static bool
 alioth_cam_plan(const struct hakios_board *b)
 {
-	static const struct alioth_cam_cell fitted[] = {
-		{ "IMX582", 0, 0, 101, 102, 93, 0, 94, 1, 4, 0x10, 0x16, 0x0582 },
-		{ "S5K3T2", 1, 1, 107, 108, 109, 3, 97, 4, 4, 0x10, 0, 0x3142 },
-		{ "IMX355", 1, 0, 105, 106, 78, 2, 96, 2, 4, 0x1a, 0x16, 0x0355 },
-		{ "S5K5E9", 0, 1, 103, 104, 92, 1, 95, 0, 2, 0x2d, 0, 0x559b },
-	};
 	if (!b->soc || strcmp(b->soc, "sm8250") || b->cameras.sensor_count || b->camera.camcc ||
 	    (b->features & HAKIOS_HAS_CAMERA_SM7325) || b->alioth_camera.pmic_sda != 48 ||
 	    b->alioth_camera.pmic_scl != 49 || b->alioth_camera.pmic_reset != 77) return false;
-	for (unsigned i = 0; i < sizeof(fitted) / sizeof(fitted[0]); i++) {
-		const struct alioth_cam_cell *a = &b->alioth_camera.cell[i], *e = &fitted[i];
-		if (!a->chip || strcmp(a->chip, e->chip) || a->cci != e->cci || a->master != e->master ||
-		    a->sda != e->sda || a->scl != e->scl || a->reset != e->reset ||
-		    a->mclk != e->mclk || a->pin != e->pin || a->phy != e->phy || a->lanes != e->lanes ||
-		    a->address != e->address || a->reg != e->reg || a->id != e->id) return false;
+	for (unsigned i = 0; i < AC_PARTS; i++) {
+		if (!alioth_cam_same_cell(&b->alioth_camera.cell[i], &alioth_cam_parts[i].at)) return false;
 	}
 	return true;
 }
