@@ -70,6 +70,8 @@ def main():
     stamp = stamps.pop().decode()
     layout = target_layout(root)
     src = (root/'src/compiler.cpp').read_text()
+    # The same tool also rebuilds the capture's pre-ISAM compiler.
+    has_isam = int('bool compilerSetIsamSsbo(' in src)
     token = 'uint32_t(sizeof(CompiledKernel))'
     if src.count(token) != 1:
         parser.error('unexpected kernel name layout')
@@ -98,7 +100,7 @@ def main():
             subprocess.run([*cc, '-O1', '-g0', '-c', root/f'tools/mesa/air/{name}.c',
                             '-o', temp/(name+'.o')], check=True, cwd=build)
         subprocess.run(['make', '-s', '-j1', '-f', 'Makefile', '-f', TOOLS/'seed-host.mk',
-                        'ARCTURUS_CHIP=650', 'MESA=1', f'CXXFLAGS=-O1 -Itools/mesa/air -DSEED_APPLE3={args.apple3} -DSEED_GPU_ICB={args.icb_gpu}',
+                        'ARCTURUS_CHIP=650', 'MESA=1', f'CXXFLAGS=-O1 -Itools/mesa/air -DSEED_APPLE3={args.apple3} -DSEED_GPU_ICB={args.icb_gpu} -DSEED_HAS_ISAM={has_isam}',
                         'SEED_STAMP=' + stamp, 'SEED_TMP=' + tmp, 'SEED_TOOL=' + str(TOOLS/'seed-host.cpp'),
                         *extra, 'seedbench'], cwd=root, check=True)
         info = subprocess.check_output([temp/'seed-host','info']).decode().split()

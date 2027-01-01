@@ -176,6 +176,14 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
+    // ir3's private s2en slots, indexed by hardware texture, store the
+    // physical IBO index + 1. Zero means no alias in this slot.
+    uint8_t isamBuffer[kMaxTextureSlots] = {};
+    // Device buffers of numbers narrower than a word, whose Metal offset need not be a multiple of four (bit n:
+    // [[buffer(n)]]). A descriptor begins at a word: the two bits it loses are bits 2n..2n+1 of the two words the
+    // shader has in constant buffer byteOffsetsUbo - 1 (0: none), which every draw and dispatch pushes.
+    uint32_t byteSlots = 0;
+    uint32_t byteOffsetsUbo = 0;
 };
 
 } // namespace arcturus::engine

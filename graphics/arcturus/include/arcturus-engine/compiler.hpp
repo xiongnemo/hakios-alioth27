@@ -170,6 +170,8 @@ bool compilerProbe(unsigned mask, unsigned* ir3Flags);
 
 // Select once, before any compile, cache warmup or prune. Return the old mode for host tests.
 bool compilerSetApple3(bool enabled);
+bool compilerSetIsamSsbo(bool enabled);
+bool compilerIsamSsboEnabled();
 bool compilerApple3Enabled();
 bool compilerSetGpuIcb(bool enabled);
 bool compilerGpuIcbEnabled();

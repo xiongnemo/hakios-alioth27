@@ -136,6 +136,8 @@ struct air_resource {
                       * EXCEPT for an argument-buffer member, where it is the
                       * index this frontend allocated: see argbuf_set below */
    unsigned size;    /* air.buffer_size when given, else 0 */
+   unsigned align;   /* a device buffer's air.arg_type_align_size: what Metal
+                      * asks of its offset. 0 when the node does not say */
    bool read, write;
 
    /* Whether the TRANSLATED SHADER stores through this binding -- a different
@@ -447,6 +449,16 @@ struct air_shader_info {
    unsigned num_threadgroup_args;
    unsigned threadgroup_bases_ubo;
 
+   /* `device` buffers of numbers narrower than a word: Metal lets their offset
+    * be a multiple of two, or anything, and a descriptor here begins at a word.
+    * Bit n of byte_slots: the shader adds, to every offset into buffer n, two
+    * bits it reads from constant buffer byte_offsets_ubo - 1 (0: none), which
+    * the runtime fills: bits 2n..2n+1 of its two words are the low bits of the
+    * binding's offset. No Metal binding, like the bases above.
+    */
+   uint32_t byte_slots;
+   unsigned byte_offsets_ubo;
+
    /* The same constant buffer (the RUNTIME CONSTANTS: words 0 to 6 the bases
     * above, for arguments 1 to 7) carries the GPU addresses of buffers the
     * shader compares as pointers -- VFX's bezier kernels ask `input == output`
@@ -669,6 +681,8 @@ struct air_to_nir_options {
 
    /* Enable the wide integer operations implemented by the Apple3 trial. */
    bool apple3;
+   /* Driver supplies ir3's additional texture-buffer descriptors. */
+   bool isam_ssbo;
 
    /* One complete scope per linked function, in linked[] order. An empty
     * scope supplies nothing. NULL keeps the legacy shared entry-point scope.

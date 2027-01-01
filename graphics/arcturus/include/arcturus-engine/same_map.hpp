@@ -230,6 +230,7 @@ struct Candidate {
             for (unsigned i = 0; i < k.numUboRanges; ++i) {
                 const auto& r = k.uboRanges[i];
                 if (k.constantDataUbo && r.block == k.constantDataUbo-1) continue;
+                if (k.byteOffsetsUbo && r.block == k.byteOffsetsUbo-1) continue;
                 if (r.block >= b.buffers.size() || !b.buffers[r.block].buffer) return "binding";
                 const auto& x = b.buffers[r.block];
                 if (x.offset > x.buffer->bo().size() ||

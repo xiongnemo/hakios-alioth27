@@ -1218,8 +1218,8 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
     * the image's 10 242 do, and 106 of those stop here (components/metal/docs/air.md 10).
     */
    uint64_t flags = 2;
-   if (in->num_operands > 1)
-      air_const_uint(in->operands[1], &flags); /* left alone when not readable */
+   if (in->num_operands <= 1 || !air_const_uint(in->operands[1], &flags) || (flags & ~15ull))
+      c->ordered_ssbo = true;
 
    nir_variable_mode modes = 0;
    if (flags & 1)
@@ -3369,8 +3369,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, false);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, true);
-   if (!strcmp(n.part[0], "atomic"))
+   if (!strcmp(n.part[0], "atomic")) {
+      /* Even an atomic load can end up as a plain load_ssbo. */
+      c->ordered_ssbo = true;
       return atomic_op(c, in, &n);
+   }
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
    if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos") ||

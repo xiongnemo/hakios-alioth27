@@ -1236,6 +1236,162 @@ std::unique_ptr<CompiledKernel> compiledKernel(const char* name) {
 }
 }  // namespace
 
+TEST(isam_falls_back_to_ldib_for_ordered_image_writes_or_a_full_sampler_table) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    const bool saved = compilerSetIsamSsbo(true);
+    for (const char* name : {"isam_ordered", "isam_full"}) {
+        auto shader = compiledKernel(name);
+        if (!shader) continue;
+        for (auto b : shader->kernel.isamBuffer) CHECK_EQ(b, 0u);
+        CHECK(shader->listing.find("ldib.") != std::string::npos);
+    }
+    compilerSetIsamSsbo(saved);
+}
+
+TEST(device_buffer_short_views_bind_at_byte_and_half_offsets_on_both_compute_paths) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    auto words = buffer(r, 256, 0x12345678);
+    auto out = texture(r, PixelFormat::kRGBA32Uint, 64, 32, kTextureUsageWrite);
+    for (bool fast : {false,true}) {
+        auto saved = compilerSetIsamSsbo(fast);
+        auto on = compiledKernel("isam_read");
+        compilerSetIsamSsbo(saved);
+        if (!on) return;
+        // the ushort and the uchar buffer, not the uint one
+        CHECK_EQ(on->kernel.byteSlots, 6u);
+        CHECK(on->kernel.byteOffsetsUbo > 3 && on->kernel.byteOffsetsUbo <= 31);
+        {
+            auto w = buffer(r, 64, 1);
+            Encoded odd(r, on->kernel, kGroups8x4, kLocal8x8, bind({{words.get(),2},{w.get(),0},{w.get(),0}}, {out.get()}));
+            CHECK(!odd.ok && odd.error.find("offset 2 is not a multiple of 4") != std::string::npos);
+        }
+        for (unsigned length : {1u,2u,3u,4u,5u,6u,7u,8u,9u,510u}) {
+            for (unsigned off=0; off<8; ++off) {
+                auto bytes = buffer(r, off + length, 0xaabbccdd);
+                const uint32_t h = off & ~1u;
+                auto halves = buffer(r, h + length, 0xaabbccdd);
+                const auto input = bind({{words.get(),0},{halves.get(),h},{bytes.get(),off}}, {out.get()});
+                Encoded e(r, on->kernel, kGroups8x4, kLocal8x8, input);
+                CHECK(e.ok);
+                if (!e.ok) continue;
+                // the bits the descriptors lose, in the constants the shader adds them from
+                const uint32_t low = (h & 3) << 2 | (off & 3) << 4;
+                unsigned pushed = 0;
+                for (uint32_t i = 0; i < on->kernel.numUboRanges; i++) {
+                    const auto& range = on->kernel.uboRanges[i];
+                    if (range.block != on->kernel.byteOffsetsUbo - 1) continue;
+                    CHECK_EQ(range.startDword, 0u);
+                    const auto& w = e.stream.words();
+                    for (size_t at = 0; at < w.size();) {
+                        const auto head = pm4::decode(w[at]);
+                        if (head.kind == pm4::Header::kCommand && head.opcode == a6xx::CP_LOAD_STATE6_FRAG && head.count >= 3 + range.sizeDwords &&
+                            (w[at + 1] & 0x3fff) == range.offsetVec4 && (w[at + 1] >> 14 & 3) == a6xx::ST6_CONSTANTS &&
+                            (w[at + 1] >> 16 & 3) == a6xx::SS6_DIRECT && w[at + 4] == low && w[at + 5] == 0) pushed++;
+                        at += head.count + 1;
+                    }
+                }
+                CHECK_EQ(pushed, 1u);
+                for (unsigned slot : {1u,2u}) {
+                    unsigned base = slot == 1 ? h : off;
+                    const auto& src = *input.buffers[slot].buffer;
+                    const auto expect = a6xx::bufferIbo(src.gpuAddress() + (base & ~3u), ((base & 3u) + length + 3) / 4);
+                    CHECK(!memcmp(e.tableWords() + 16*slot, expect.dword, sizeof(expect.dword)));
+                }
+            }
+        }
+    }
+}
+
+TEST(isam_compute_reads_words_and_halves_after_a_buffer_writer_but_leaves_bytes_on_ldib) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    const bool saved = compilerSetIsamSsbo(false);
+    auto off = compiledKernel("isam_read");
+    compilerSetIsamSsbo(true);
+    auto on = compiledKernel("isam_read");
+    compilerSetIsamSsbo(saved);
+    if (!off || !on) return;
+
+    // The halfword load uses a word descriptor and extracts the selected half.
+    // Leave ir3 free to assign the two texture slots in either order.
+    auto count = [](const std::string& listing, const char* op) {
+        unsigned n = 0;
+        for (size_t i = 0; (i = listing.find(op, i)) != std::string::npos; ++i) ++n;
+        return n;
+    };
+    CHECK_EQ(count(off->listing, "ldib."), 3u);
+    CHECK_EQ(count(off->listing, "isam."), 0u);
+    CHECK_EQ(count(on->listing, "isam.1d (u32)"), 2u);
+    CHECK_EQ(count(on->listing, "ldib."), 1u);
+    CHECK_EQ(count(on->listing, "stib."), 1u);
+    const auto& k = on->kernel;
+    CHECK_EQ(k.numSsbos, 3u);
+    CHECK_EQ(k.numIbos, 4u);
+    CHECK_EQ(k.numTextureSlots, 2u);
+    CHECK((k.isamBuffer[0] == 1 && k.isamBuffer[1] == 2) || (k.isamBuffer[0] == 2 && k.isamBuffer[1] == 1));
+
+    Rig r;
+    auto words = buffer(r, 4 + 64 * 4, 0);
+    auto halves = buffer(r, 8 + 64 * 2, 0xaaaa5555);
+    auto bytes = buffer(r, 64, 0x12345678);
+    auto out = texture(r, PixelFormat::kRGBA32Uint, 64, 32, kTextureUsageWrite);
+    const auto inputs = bind({{words.get(), 4}, {halves.get(), 8}, {bytes.get(), 0}}, {out.get()});
+    CHECK_EQ(dispatched(r, off->kernel, inputs).lastDispatch.textureCount, 0u);
+
+    auto alias = inputs;
+    alias.buffers[0] = Binding{out->buffer().get(), 4};
+    Encoded overlapping(r, k, kGroups8x4, kLocal8x8, alias);
+    CHECK(overlapping.ok);
+
+    // In one submission, fill_id writes the same offset the new kernel samples.
+    // Suppress both optional invalidations to isolate the mandatory ISAM one.
+    auto c = buffer(r, 64, 42);
+    const uint32_t one[3] = {1, 1, 1}, local[3] = {64, 1, 1};
+    Encoded writer(r, kernels::fill_id_air, one, local, bind({inputs.buffers[0], {c.get(), 0}}, {}));
+    compute::Options options;
+    options.invalidateFirst = options.invalidate = false;
+    Encoded reader(r, k, kGroups8x4, kLocal8x8, inputs, options);
+    CHECK(writer.ok && reader.ok);
+    if (!writer.ok || !reader.ok) return;
+    using namespace a6xx;
+    auto event = [](const Encoded& e, uint32_t id) {
+        const auto& w = e.stream.words();
+        for (size_t i = 0; i < w.size();) {
+            auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_EVENT_WRITE && h.count &&
+                (w[i + 1] & CP_EVENT_WRITE_0_EVENT__MASK) == id) return i;
+            i += h.count + 1;
+        }
+        return size_t(-1);
+    };
+    const size_t flush = event(writer, CACHE_FLUSH_TS), wait = writer.find(CP_WAIT_MEM_GTE);
+    CHECK(writer.find(CP_EXEC_CS) < flush && flush < wait && wait != size_t(-1));
+    const size_t idle = reader.find(CP_WAIT_FOR_IDLE), load = reader.find(CP_LOAD_STATE6_FRAG);
+    CHECK(event(reader, CACHE_INVALIDATE) < idle && idle < load && load < reader.find(CP_EXEC_CS));
+
+    auto stream = writer.stream.words();
+    stream.insert(stream.end(), reader.stream.words().begin(), reader.stream.words().end());
+    Raw raw(r);
+    CHECK_EQ(raw.submit(stream), 0);
+    const auto stats = r.fake->stats();
+    CHECK_EQ(stats.faults, 0u);
+    CHECK_EQ(stats.dispatches, 3u);
+    const auto& d = stats.lastDispatch;
+    CHECK_EQ(d.ibo.size(), size_t(4));
+    CHECK_EQ(d.tex.size(), size_t(2));
+    CHECK_EQ(d.samplerCount, 2u);
+    if (d.ibo.size() != 4 || d.tex.size() != 2) return;
+    checkIs2d(d.ibo[3], *out, false);
+    for (unsigned t = 0; t < 2; ++t) {
+        unsigned slot = k.isamBuffer[t] - 1u;
+        if (slot >= 2) return;
+        const auto& b = inputs.buffers[slot];
+        const auto expected = bufferIbo(b.buffer->gpuAddress() + b.offset, uint32_t((b.buffer->length() - b.offset) / 4));
+        CHECK(!memcmp(d.tex[t].dword, expected.dword, sizeof expected.dword));
+        CHECK(!memcmp(d.tex[t].dword, d.ibo[slot].dword, sizeof expected.dword));
+    }
+}
+
 TEST(the_three_texture_kernels_compiled_in_process_dispatch_on_the_fake) {
     // the real kernels, not the hand-built likenesses: what the compiler read off the NIR drives the dispatch
     Rig r;

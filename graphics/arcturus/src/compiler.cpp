@@ -55,6 +55,9 @@ void setSameProbe(bool enabled) { sameProbe.store(enabled); }
 static std::atomic<bool> apple3Trial{false};
 bool compilerSetApple3(bool enabled) { return apple3Trial.exchange(enabled); }
 bool compilerApple3Enabled() { return apple3Trial.load(); }
+static std::atomic<bool> isamSsboTrial{false};
+bool compilerSetIsamSsbo(bool enabled) { return isamSsboTrial.exchange(enabled && ARCTURUS_ENGINE_CHIP == 650); }
+bool compilerIsamSsboEnabled() { return isamSsboTrial.load(); }
 static std::atomic<bool> gpuIcbTrial{false};
 bool compilerSetGpuIcb(bool enabled) { return gpuIcbTrial.exchange(enabled); }
 bool compilerGpuIcbEnabled() { return gpuIcbTrial.load(); }
@@ -509,6 +512,7 @@ struct Phases {
 // The front end's output and everything ir3 built on it, freed together when the compile is over (the Kernel and the
 // Stage copy what they keep: the words, the immediates, the tables).
 struct Translation {
+    bool sampleBuffers = compilerIsamSsboEnabled();
     CoverPosition cover{};
     std::vector<InputLane> inputLanes;
     void* mem = nullptr;                  // ralloc context: the function constants, the NIR, the front end's info
@@ -786,6 +790,7 @@ static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
 constexpr uint32_t kApple3Tag = 0x41503430u;
 constexpr uint32_t kGpuIcbTag = 0x49434236u;
+constexpr uint32_t kIsamTag = 0x80000000u;  // separate from all other flags and the low probe bits
 bool apple3() { return apple3Trial.load(); }
 
 bool splitLocals() {
@@ -847,6 +852,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         if (splitLocals()) key ^= kSplitLocalsTag;
         if (apple3()) key ^= kApple3Tag;
         if (compilerGpuIcbEnabled()) key ^= kGpuIcbTag;
+        if (t.sampleBuffers) key ^= kIsamTag;
         key ^= probe().mask << 1;
         translatedAgain(key, t);
     }
@@ -888,6 +894,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         options.split_grid = splitGrid;
         options.split_locals = splitLocals();
         options.apple3 = apple3();
+        options.isam_ssbo = t.sampleBuffers;
         options.constants = constants;
         options.num_constants = numConstants;
         air_stage_in stageIn{};
@@ -1749,6 +1756,21 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     }
     k.numIbos = v->num_ibos;
     k.numSamp = numSamp;
+    // ir3_image.c assigns slots on first use, not by argument number. In
+    // particular the FS slot already includes any VS prefix in the IBO table.
+    const auto& map = v->image_mapping;
+    if (map.num_tex > 0 && (!t.sampleBuffers ||
+                            map.tex_base + map.num_tex > kMaxDrawSamplerSlots))
+        return refuse(why, "ISAM texture or sampler table overflow");
+    for (unsigned j = 0; j < map.num_tex; ++j) {
+        const uint32_t tex = map.tex_base + j;
+        const uint32_t slot = map.tex_to_image[j] & ~IBO_SSBO;
+        if (!(map.tex_to_image[j] & IBO_SSBO) || slot >= k.numSsbos || tex < k.numTextureSlots ||
+            k.textures[tex].kind == kTexSampled || tex >= k.numSamp)
+            return refuse(why, "ir3 ISAM descriptor does not fit the stage");
+        k.isamBuffer[tex] = uint8_t(slot + 1);
+        k.numTextureSlots = tex + 1;
+    }
     for (uint32_t i = 0; i < kMaxUboRanges; i++) {
         if (i < cs->ubo_state.num_enabled) {
             const struct ir3_ubo_range& r = cs->ubo_state.range[i];
@@ -1764,6 +1786,17 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.constantDataOffset = v->info.constant_data_offset;
     k.constantDataSize = v->constant_data_size;
     k.constantDataUbo = cs->consts_ubo.idx >= 0 ? uint32_t(cs->consts_ubo.idx) + 1 : 0;
+    // The device buffers' low bits are served from the constants alone. Where ir3 had no room to push them, every word
+    // of that buffer reads zero, and only offsets a descriptor can say are taken.
+    k.byteOffsetsUbo = t.info.byte_offsets_ubo;
+    k.byteSlots = 0;
+    for (uint32_t i = 0; i < k.numUboRanges; i++) {
+        const KernelUboRange& r = k.uboRanges[i];
+        if (k.byteOffsetsUbo != 0 && r.block == k.byteOffsetsUbo - 1) {
+            for (uint32_t w = 0; w < 2; w++)
+                if (r.startDword <= w && w < r.startDword + r.sizeDwords) k.byteSlots |= t.info.byte_slots & (0xffffu << (16 * w));
+        }
+    }
     k.name = out.name.c_str();
     k.source = "";
     return true;
@@ -2234,12 +2267,13 @@ bool compilerProbe(unsigned mask, unsigned* ir3Flags) {
     return mode.mask == mask && (mask ? mode.ready : !getenv("IR3_SHADER_DEBUG") && theCompiler() && !ir3_shader_debug);
 }
 
-std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid, const XrWrites* xr = nullptr) {
+std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid, const XrWrites* xr = nullptr, bool sampleBuffers = true) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
         return nullptr;
     }
     Translation t(&timer);
+    t.sampleBuffers &= sampleBuffers;
     if (!translate(bitcode, size, t, why, constants, nullptr, splitGrid)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
         refuse(why, std::string(t.info.entry_point ? t.info.entry_point : "the function") +
@@ -2254,7 +2288,13 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why, xr)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
-    if (!fillKernel(t, home, highestSampler, why)) return nullptr;
+    if (!fillKernel(t, home, highestSampler, why)) {
+        // The final ir3 layout may use more slots than the AIR estimate.
+        // Retry only this translation. Never toggle the process-wide trial.
+        if (!t.sampleBuffers || !t.v->image_mapping.num_tex) return nullptr;
+        if (why) why->clear();
+        return compileAirOnce(timer, bitcode, size, why, constants, splitGrid, xr, false);
+    }
     out->threadgroupBytes = t.info.threadgroup_bytes;
     out->matrix32 = t.info.matrix32;
     out->hasThreadgroupArg = t.info.has_threadgroup_arg;
@@ -2267,7 +2307,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr, uint32_t fetchFormat = 0, const XrWrites* xr = nullptr);
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr, uint32_t fetchFormat = 0, const XrWrites* xr = nullptr, bool sampleBuffers = true);
 }  // namespace
 
 // A stage compiled as turnip compiles it, unless that spills: ir3's preamble pass hoists what is uniform into a
@@ -2375,7 +2415,7 @@ static uint32_t stageCacheGeneration() {
                   (kSplitLocalsTag ^ kApple3Tag) > (255u << 1));
     static_assert(kGpuIcbTag > (255u << 1) && (kGpuIcbTag ^ kSplitLocalsTag) > (255u << 1) &&
                   (kGpuIcbTag ^ kApple3Tag) > (255u << 1) && (kGpuIcbTag ^ kApple3Tag ^ kSplitLocalsTag) > (255u << 1));
-    return g ^ (compilerGpuIcbEnabled() ? kGpuIcbTag : 0u) ^ (splitLocals() ? kSplitLocalsTag : 0u) ^
+    return g ^ (compilerIsamSsboEnabled() ? kIsamTag : 0u) ^ (compilerGpuIcbEnabled() ? kGpuIcbTag : 0u) ^ (splitLocals() ? kSplitLocalsTag : 0u) ^
            (apple3() ? kApple3Tag : 0u) ^ (probe().mask << 1);
 }
 
@@ -2519,6 +2559,16 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
 
+static bool cachedBufferSlots(const Kernel& k) {
+    for (unsigned i = 0; i < kMaxTextureSlots; ++i) {
+        if (!k.isamBuffer[i]) continue;
+        if (!compilerIsamSsboEnabled() || i >= k.numTextureSlots || i >= kMaxDrawSamplerSlots ||
+            i >= k.numSamp || k.isamBuffer[i] > k.numSsbos || k.isamBuffer[i] > k.numIbos ||
+            k.textures[i].kind == kTexSampled) return false;
+    }
+    return true;
+}
+
 // whether a stage read back holds to what compileStage's own fills refuse past (fillKernel, fillStage) and to what
 // the draw then indexes by its counts: a file that does not is compiled again, not believed
 bool stageWithinLimits(const CompiledStage& c) {
@@ -2529,7 +2579,7 @@ bool stageWithinLimits(const CompiledStage& c) {
                         s.depthRegid == a6xx::kRegidNone && !s.numColorOutputs && !s.numAttributes;
     return (s.kind <= kStageFragment || domain) && s.numInputs <= kMaxStageInputs && s.numOutputs <= kMaxStageOutputs &&
            s.numColorOutputs <= kMaxColorOutputs && s.numSamplerPrefetch <= kMaxSamplerPrefetch && k.numUboRanges <= kMaxUboRanges &&
-           k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
+           cachedBufferSlots(k) && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
@@ -2717,12 +2767,12 @@ unsigned stageCachePrune() {
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
     if (d == nullptr) return 0;
-    // Processes with independent split-locals, Apple3 and GPU ICB selections share this directory.
-    char keep[8][10];
+    // Keep all combinations of split-locals, Apple3, GPU ICB and ISAM.
+    char keep[16][10];
     const uint32_t generation = stageCacheGeneration();
-    for (unsigned i = 0; i < 8; ++i)
+    for (unsigned i = 0; i < 16; ++i)
         snprintf(keep[i], sizeof(keep[i]), "%08x-", generation ^ (i & 1 ? kSplitLocalsTag : 0u) ^
-                 (i & 2 ? kApple3Tag : 0u) ^ (i & 4 ? kGpuIcbTag : 0u));
+                 (i & 2 ? kApple3Tag : 0u) ^ (i & 4 ? kGpuIcbTag : 0u) ^ (i & 8 ? kIsamTag : 0u));
     unsigned gone = 0;
     while (struct dirent* e = readdir(d)) {
         const size_t n = strlen(e->d_name);
@@ -3147,7 +3197,7 @@ std::unique_ptr<CompiledKernel> cloneKernel(const CompiledKernel& src) {
 bool kernelWithinLimits(const CompiledKernel& c) {
     const Kernel& k = c.kernel;
     const uint64_t bytes = 4ull * c.words.size();
-    return k.numUboRanges <= kMaxUboRanges && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs &&
+    return k.numUboRanges <= kMaxUboRanges && cachedBufferSlots(k) && k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs &&
            128ull * k.instrlen <= bytes && k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
@@ -3523,8 +3573,9 @@ bool packVaryings(Translation& t, CompiledStage& out, std::string* why) {
 }
 
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain, uint32_t fetchFormat, const XrWrites* xr) {
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain, uint32_t fetchFormat, const XrWrites* xr, bool sampleBuffers) {
     Translation t(&timer);
+    t.sampleBuffers &= sampleBuffers;
     if (fetchFormat && (a6xx::kChipId != 0x06050002u || fbSamples != 1 || !tLinked.empty() ||
                         (fetchFormat != uint32_t(PixelFormat::kRGBA8Unorm) && fetchFormat != uint32_t(PixelFormat::kBGRA8Unorm)))) {
         refuse(why, "unsupported framebuffer fetch trial");
@@ -3570,7 +3621,8 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     if (iboBase != 0 && (domain || t.nir->info.stage == MESA_SHADER_FRAGMENT) && t.nir->info.num_ssbos != 0) {
         // A patch puts the generated VS and HS first, then the domain,
         // then the FS. Retain the original Metal indices in reflection.
-        if (domain && (iboBase > kMaxVertexBuffers || t.nir->info.num_ssbos > kMaxVertexBuffers - iboBase)) {
+        if ((domain || compilerIsamSsboEnabled()) &&
+            (iboBase > kMaxVertexBuffers || t.nir->info.num_ssbos > kMaxVertexBuffers - iboBase)) {
             refuse(why, "the shared graphics device buffer table exceeds 31 descriptors");
             return nullptr;
         }
@@ -3582,7 +3634,13 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     out->fetchFormat = t.fetchFormat;
     out->fetchRewrite = t.fetchRewrite;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
-    if (!fillKernel(t, home, highestSampler, why)) return nullptr;
+    if (!fillKernel(t, home, highestSampler, why)) {
+        // The final ir3 layout may use more slots than the AIR estimate.
+        // Retry only this translation. Never toggle the process-wide trial.
+        if (!t.sampleBuffers || !t.v->image_mapping.num_tex) return nullptr;
+        if (why) why->clear();
+        return compileStageOnce(timer, bitcode, size, why, constants, iboBase, known, fbSamples, domain, fetchFormat, xr, false);
+    }
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
     out->inputLanes = std::move(t.inputLanes);
     // ir3 preserves a slot and register but not the source language type. AIR supplies the destination
