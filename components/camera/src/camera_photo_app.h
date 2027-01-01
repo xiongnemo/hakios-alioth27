@@ -108,6 +108,39 @@ photo_app_install(void)
 	say("hakios: photo local persistence timing armed begin=%d\n", begin != NULL);
 }
 
+/* 24B119 CameraUI asks this getter for every photograph, and while it sets
+ * up the session: 0 is JPEG, 1 HEVC, 2 RAW. It answers 0 by itself when
+ * Settings > Camera > Formats says Most Compatible. Give the same answer
+ * and leave the user's choice as it is: the capture service then makes a
+ * JPEG with Apple's own encoder, and the file's type comes from the
+ * finished photograph, not from here. Movies have a getter of their own. */
+typedef long (*photo_codec_fn)(id, SEL);
+static photo_codec_fn photo_original_codec;
+
+static long
+photo_codec(id self, SEL cmd)
+{
+	static bool said;
+	long behavior = photo_original_codec(self, cmd);
+	if (behavior != 1) return behavior;
+	if (!__atomic_exchange_n(&said, true, __ATOMIC_RELAXED))
+		say("hakios: photo app jpeg behavior=1->0\n");
+	return 0;
+}
+
+static void
+photo_jpeg_install(void)
+{
+	if (photo_original_codec) return;
+	Method m = photo_method(objc_getClass("CAMUserPreferences"), sel_registerName("photoEncodingBehavior"), "q16@0:8");
+	if (!m || !(photo_original_codec = (photo_codec_fn)method_getImplementation(m))) {
+		say("hakios: photo app jpeg preference unavailable\n");
+		return;
+	}
+	method_setImplementation(m, (IMP)photo_codec);
+	say("hakios: photo app jpeg armed=1\n");
+}
+
 #ifdef HAKIOS_IOS27
 /* 24B119 CameraUI. For ordinary 720p30 and 1080p30 movies only,
  * ask the native codec chooser for the same preference as Most

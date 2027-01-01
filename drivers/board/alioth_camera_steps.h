@@ -34,7 +34,7 @@ kona_request_parse(const char *s, struct kona_request *r)
 		    KONA_KEY("cam_video_avc") ? 65536 : KONA_KEY("cam_gpu_video") ? 131072 : 0;
 		/* the capture service's and the Camera application's own switches (components/camera): nothing of the hardware's */
 		bool user = KONA_KEY("cam_noprimary") || KONA_KEY("cam_noover") || KONA_KEY("cam_preview_trace") ||
-		    KONA_KEY("cam_graph_trace") || KONA_KEY("cam_zoom");
+		    KONA_KEY("cam_graph_trace") || KONA_KEY("cam_zoom") || KONA_KEY("cam_photo_jpeg");
 #undef KONA_KEY
 		if (user) {
 			if (s - v != 2 || v[0] != '=' || v[1] < '0' || v[1] > '9') return false;

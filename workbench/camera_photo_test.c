@@ -240,9 +240,54 @@ file_test(void)
 	files = 0;
 }
 
+/* The getter CameraUI asks for a photograph's codec: 0 JPEG, 1 HEVC, 2 RAW. */
+static long codec_answer;
+static unsigned codec_asked;
+static long
+native_codec(id self, SEL cmd)
+{
+	CHECK(self == &controller && !strcmp(cmd, "photoEncodingBehavior"));
+	++codec_asked;
+	return codec_answer;
+}
+
+static void
+jpeg_test(void)
+{
+	struct owner was = controller;
+	controller = (struct owner){ "CAMUserPreferences", 2, {
+		{ "photoEncodingBehavior", "i16@0:8", (IMP)native_codec },
+		{ "_preferHEVCWhenAvailable", "B16@0:8", (IMP)begin }
+	} };
+	Method m = controller.methods;
+	photo_jpeg_install();
+	CHECK(m->fn == (IMP)native_codec && strstr(line, "jpeg preference unavailable"));
+	m->abi = "q16@0:8";
+	inherited = true;
+	photo_jpeg_install();
+	CHECK(m->fn == (IMP)native_codec);
+	inherited = false;
+	photo_jpeg_install();
+	CHECK(m->fn == (IMP)photo_codec && strstr(line, "jpeg armed=1"));
+	photo_jpeg_install();
+	CHECK(photo_original_codec == native_codec && m[1].fn == (IMP)begin);
+	unsigned before = lines;
+	long (*ask)(id, SEL) = (long (*)(id, SEL))m->fn;
+	/* Most Compatible already, and nothing we know: pass them on. */
+	for (codec_answer = -1; codec_answer < 5; ++codec_answer)
+		if (codec_answer != 1) CHECK(ask(&controller, m->sel) == codec_answer);
+	CHECK(lines == before);
+	codec_answer = 1;
+	CHECK(ask(&controller, m->sel) == 0 && ask(&controller, m->sel) == 0);
+	CHECK(lines == before + 1 && !strcmp(line, "hakios: photo app jpeg behavior=1->0\n") && codec_asked == 7);
+	controller = was;
+	lines = 0;
+}
+
 int main(void)
 {
 	file_test();
+	jpeg_test();
 	const char *off[] = { "", "cam=5", "cam_photo_trace=0", "cam_photo_trace=2", "xcam_photo_trace=1",
 	    "cam_photo_trace=11", "cam_photo_trace=1 cam_photo_trace=1", "cam_photo_trace cam_photo_trace=1",
 	    "cam_photo_trace=1 cam_photo_trace=0", "cam_photo_trace=1x" };
