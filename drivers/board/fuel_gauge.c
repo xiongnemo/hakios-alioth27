@@ -9,6 +9,7 @@
  *   charger_look=1   on alioth with the fuel gauge, read SMB5 at the first poll, once a minute and on USB changes.
  *   alioth_wall=1   with charger observation enabled, replay up to 24 observations on plug and use the timed RAM return in the matching loader.
  *   power_rest=1   alioth reports existing gauge samples, CPU idle and GPU work and OPP time every 30 s.
+ *   power_polls=1   add CPU governor, ADSP, SLPI and Wi-Fi loop counts to each power_rest window on alioth.
  *
  * THIS DRIVER ONLY READS. The gauge, the charger and their limits stay the firmware's: the one thing written is the
  * command word that asks the arbiter for a read. What needs more than that is not read: the battery's temperature is
@@ -92,6 +93,7 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 struct rest_edge {
 	uint64_t time, idle[8], level[REST_GPU_STATES], ticks, lost;
 	unsigned idle_valid, light;
+	uint32_t polls[REST_COUNTERS];
 	bool gpu_valid;
 };
 
@@ -120,6 +122,10 @@ rest_edge(struct rest_edge *e, uint64_t now)
 	*e = (struct rest_edge){ .time = now };
 	for (unsigned i = 0; t && i < t->num_cpus && i < 8; i++) {
 		if (ml_cpu_idle_time((int)i, &e->idle[i])) e->idle_valid |= 1u << i;
+	}
+	if (__atomic_load_n(&hakios_polls_enabled, __ATOMIC_ACQUIRE)) {
+		for (unsigned i = 0; i < REST_COUNTERS; i++)
+			e->polls[i] = __atomic_load_n(&hakios_polls[i], __ATOMIC_RELAXED);
 	}
 	e->light = __atomic_load_n(&hakios_rest_light, __ATOMIC_ACQUIRE);
 	e->ticks = __atomic_load_n(&g->ticks, __ATOMIC_RELAXED);
@@ -200,6 +206,15 @@ rest_sample(uint64_t now, bool valid, int ua, int usb, int charger)
 	    idle[0], idle[1], idle[2], idle[3], idle[4], idle[5], idle[6], idle[7],
 	    level[1], level[2], level[3], level[4], level[5], level[0], gx,
 	    (unsigned long long)((e.ticks - s->ticks) * 10 / 192), (unsigned long long)(e.lost - s->lost), ++meter.seq, raw);
+	/* Keep the original current record intact. Join by sequence even if
+	 * another thread prints in between, and never reset a writer's count. */
+	if (__atomic_load_n(&hakios_polls_enabled, __ATOMIC_ACQUIRE)) {
+		uint32_t delta[REST_COUNTERS];
+
+		for (unsigned i = 0; i < REST_COUNTERS; i++) delta[i] = e.polls[i] - s->polls[i];
+		say("power-polls: seq=%u ms=%u cpu=%u adsp=%u slpi=%u mhi=%u end\n", meter.seq, span,
+		    delta[REST_CPU_LOOK], delta[REST_ADSP_LOOK], delta[REST_SLPI_LOOK], delta[REST_MHI_LOOK]);
+	}
 	*s = e;
 	meter.sum = meter.good = meter.bad = 0;
 	meter.usb = usb;
@@ -213,6 +228,10 @@ rest_start(void)
 	uint32_t enabled = 0;
 	if (b && !strcmp(b->name, "alioth") && !strcmp(b->soc, "sm8250") &&
 	    PE_parse_boot_argn("power_rest", &enabled, sizeof(enabled)) && enabled == 1) {
+		uint32_t polls = 0;
+
+		if (PE_parse_boot_argn("power_polls", &polls, sizeof(polls)) && polls == 1)
+			__atomic_store_n(&hakios_polls_enabled, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&hakios_rest_enabled, true, __ATOMIC_RELEASE);
 	}
 }

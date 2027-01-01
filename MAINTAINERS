@@ -80,7 +80,7 @@ F:	drivers/iokit/BoardBattery.cpp
 T:	workbench/battery_driver_test.c
 T:	workbench/fuel_gauge_driver_test.c
 T:	workbench/plug_watch_test.c
-K:	battery-uefi, battery-fg-gen4; battery=
+K:	battery-uefi, battery-fg-gen4; battery=, power_rest=, power_polls=
 
 BLUETOOTH
 F:	drivers/board/bt_qca6390_load.h

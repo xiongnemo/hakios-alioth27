@@ -57,6 +57,7 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 #include "board.h"
+#include "power_rest.h"
 #include "cache.h"
 #include "cmd_db.h"
 #include "dsp_rails.h"
@@ -966,6 +967,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	dsp_words(&last);
 	while (__atomic_load_n(&link_wanted, __ATOMIC_ACQUIRE)) {
 		glink_idle_wait(&poll);
+		rest_count(REST_SLPI_LOOK);
 		bool busy = doorbells();
 		if (!dsp_words(&words)) {
 			busy = true;

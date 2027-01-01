@@ -470,6 +470,7 @@ qca_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qca_lock);
 		uint32_t generation = qca_irq.attached ? __atomic_load_n(&qca_irq.generation, __ATOMIC_ACQUIRE) : 0;
 		if (qca.mhi.open) {
+			rest_count(REST_MHI_LOOK);
 			broken = mhi_look(&qca.mhi);
 		}
 		packet = qca.first;

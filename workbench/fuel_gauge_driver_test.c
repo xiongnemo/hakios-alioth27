@@ -255,9 +255,9 @@ static void
 rest_foreign(void)
 {
 	phone("phone-keys");
-	boot_args = "battery=1 power_rest=1";
+	boot_args = "battery=1 power_rest=1 power_polls=1";
 	rest_start();
-	CHECK(!rest_enabled(), "board scope");
+	CHECK(!rest_enabled() && !hakios_polls_enabled, "board scope");
 	no_write();
 }
 
@@ -283,6 +283,7 @@ rest_window(void)
 	rest_sample(31 * sec, true, -200000, 1, 1);
 	CHECK(logged("power-rest: ms=30000 avg_out_ua=300000 n=6 bad=0 usb=2 charging=2 suspend=hw-only light=2"),
 	    "net current and mixed supply: %s", log_text);
+	CHECK(!logged("power-polls:") && !hakios_polls_enabled, "separate opt in");
 	CHECK(logged("gpu_ms_1_5=5000,0,0,0,24000 unknown=1000 work_us=100000 lost=0"), "closed and open rows: %s", log_text);
 	CHECK(logged("seq=1 out_ua=400000,400000,400000,400000,400000,-200000 end"), "unaveraged samples");
 	rest_job(0, 4);
@@ -323,6 +324,35 @@ rest_sleep_windows(void)
 	CHECK(logged("gpu_ms_1_5=26975,0,0,0,0 unknown=0 gx_off_ms=3000 gx_switch_ms=25"), "wake: %s", log_text);
 	rest_change_at(6, 60002 * ms);
 	CHECK(hakios_rest_gpu.level == 0, "invalid OPP cannot be counted as GX off");
+	no_write();
+}
+
+static void
+rest_counts(void)
+{
+	phone("alioth");
+	boot_args = "battery=1 power_polls=1";
+	rest_start();
+	rest_count(REST_CPU_LOOK);
+	CHECK(!hakios_polls_enabled && !hakios_polls[REST_CPU_LOOK], "needs the gauge windows");
+	boot_args = "battery=1 power_rest=1 power_polls=2";
+	rest_start();
+	CHECK(!hakios_polls_enabled, "only one");
+	boot_args = "battery=1 power_rest=1 power_polls=1";
+	rest_start();
+	hakios_polls[REST_CPU_LOOK] = UINT32_MAX;
+	rest_sample(0, true, 0, 0, 0);
+	for (unsigned i = 1; i <= 6; i++) rest_sample(i * 5000000000ull, true, 400000, 0, 0);
+	CHECK(logged("power-polls: seq=1 ms=30000 cpu=0 adsp=0 slpi=0 mhi=0"), "paired with the gauge window");
+	rest_count(REST_CPU_LOOK);
+	for (unsigned i = 0; i < 2; i++) rest_count(REST_ADSP_LOOK);
+	for (unsigned i = 0; i < 3; i++) rest_count(REST_SLPI_LOOK);
+	for (unsigned i = 0; i < 4; i++) rest_count(REST_MHI_LOOK);
+	rest_sample(60000000000ull, true, 0, 1, 1);
+	CHECK(logged("power-polls: seq=2 ms=30000 cpu=1 adsp=2 slpi=3 mhi=4"), "delta through counter wrap");
+	CHECK(logged("usb=2 charging=2"), "source change still marked");
+	rest_sample(90000000000ull, true, 0, 1, 1);
+	CHECK(logged("power-polls: seq=3 ms=30000 cpu=0 adsp=0 slpi=0 mhi=0"), "no double counting");
 	no_write();
 }
 
@@ -590,6 +620,7 @@ main(int argc, char **argv)
 		{ "charger_history", charger_history }, { "charger_off", charger_off }, { "charger_foreign", charger_foreign }, { "charger_sample", charger_sample },
 		{ "charger_edges", charger_edges }, { "charger_missing", charger_missing }, { "charger_apsd", charger_apsd },
 		{ "rest_sleep_windows", rest_sleep_windows }, { "rest_off", rest_off }, { "rest_foreign", rest_foreign }, { "rest_window", rest_window }, { "rest_polls", rest_polls },
+		{ "rest_counts", rest_counts },
 		{ "reads_the_battery", reads_the_battery }, { "the_scale", the_scale }, { "charging", charging },
 		{ "copies_differ", copies_differ }, { "dropped", dropped }, { "silent_charger", silent_charger },
 		{ "no_battery", no_battery }, { "gauge_alone", gauge_alone }, { "no_gauge", no_gauge },

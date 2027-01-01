@@ -30,6 +30,7 @@
 
 #include "kernel.h"
 #include "board.h"
+#include "power_rest.h"
 #include "cpufreq_hw.h"
 #include "kconfig.h"
 #include "log.h"
@@ -897,6 +898,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		then = now;
 		park_stat.looks++;
+		rest_count(REST_CPU_LOOK);
 		if (gov_on) {
 			gov_look(busy_of);
 		}

@@ -199,6 +199,7 @@
 #include "smmu.h"
 #include "cache.h"
 #include "board.h"
+#include "power_rest.h"
 #include "time.h"
 
 static LCK_GRP_DECLARE(wifi_lock_group, "hakios-wifi");
