@@ -6850,9 +6850,11 @@ alioth_layout(const struct hakios_board *b)
 static bool
 alioth_clocked(const struct alioth_display *d)
 {
-	return d->gcc_ahb && d->gdsc && d->ahb &&
-	    (rd(d->gcc_ahb) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE &&
-	    (rd(d->gdsc) & GDSC_POWER_ON) && (rd(d->ahb) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
+	if (!d->gcc_ahb || !d->gdsc || !d->ahb ||
+	    (rd(d->gcc_ahb) & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE) return false;
+	uint32_t power = rd(d->gdsc);
+	return power != ~0u && (power & GDSC_POWER_ON) &&
+	    (rd(d->ahb) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
 }
 
 static bool
@@ -7081,6 +7083,20 @@ hakios_alioth_fast_start(void)
 	    p->before.sent, (unsigned long long)p->before.us, p->before.period_us,
 	    p->after.sent, (unsigned long long)p->after.us, p->after.period_us);
 	return ok;
+}
+
+/* A one-shot panel-only comparison. The presenter's gate and DSI
+ * FIFO are held by the caller. Keep the advertised cadence and GPU
+ * policy constant. Only the panel and TE timing change. */
+uint32_t
+hakios_alioth_compare60(uint32_t *sent, uint64_t *elapsed)
+{
+	struct alioth_panel *p = &alioth_timing;
+	if (!scan_ready || !alioth_scan.intf || scan_video || !alioth_clocked(&alioth_scan)) return 0;
+	uint32_t period = alioth_panel_compare60(p);
+	*sent = p->restored.sent;
+	*elapsed = p->restored.us;
+	return period;
 }
 
 /* Startup sample in the verified fast mode, before publishing the framebuffer. */

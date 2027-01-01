@@ -2,7 +2,8 @@
  * K11A 38 08 0a only. Include in adreno.c after alioth_measure(). The caller
  * owns display start/stop and VIG0. No concurrent flips or DSI writers while
  * changing timing. Switch only after the firmware scanout and flip buffers
- * have been checked, before publishing a new mode. On the way out restore
+ * have been checked. An optional one-way comparison keeps the published
+ * mode and the held surface while changing panel timing. On exit restore
  * VIG0 first, then call alioth_panel_restore() while its clocks are still on.
  *
  * Timings, DCS packets, PLL1, DRV2 and MMCX from the same board's measured
@@ -613,6 +614,45 @@ alioth_panel_restore(struct alioth_panel *p)
 	if (!k11a_clock(p, p->cfg)) return false;
 	p->pending = false;
 	return true;
+}
+
+/* One-way visual comparison. The presenter holds the current scanout
+ * and the DSI FIFO, with no outstanding CTL flush. Do not return VIG0
+ * to the firmware, touch MMCX or lower MDP while a live scanout owns it.
+ * Zero means no request sent; ~0 means the timing is uncertain. The
+ * normal exit still owns the final clock restore in either case. */
+static inline uint32_t
+alioth_panel_compare60(struct alioth_panel *p)
+{
+	if (!p->active || !p->voted || p->quarantined || !p->pending || !p->panel_changed ||
+	    p->fifo_dirty || p->sync != K11A_SYNC60 || !p->before.period_us || !k11a_pll(p)) return 0;
+	vm_offset_t i = p->display.intf, d = p->dsi;
+	if (rd(p->cc + K11A_MDP_CMD) || rd(p->cc + K11A_MDP_CFG) != K11A_MDP400 ||
+	    rd(p->display.ctl + 0x18) || rd(i) || rd(i + 0x288) != K11A_SYNC120 ||
+	    rd(i + 0x2b4) != 0x80000001 || !k11a_dsi(p) || rd(d + K11A_TPG) ||
+	    rd(d + K11A_LENGTH) != p->length || (rd(d + K11A_INT) & 0xabaaaaabu) != p->irq ||
+	    !k11a_idle(p)) return 0;
+
+	p->active = false;
+	if (!k11a_timing(p, false) || !k11a_tear(p, p->sync)) return ~0u;
+	sleep_ms(50);
+	if (!k11a_live(p)) return ~0u;
+	uint32_t frame = rd(i + 0xac);
+	uint64_t start = now_us();
+	sleep_ms(68);
+	if (!k11a_pll(p)) return ~0u;
+	uint32_t sent = rd(i + 0xac) - frame;
+	uint64_t elapsed = now_us() - start;
+	p->restored.sent = sent;
+	p->restored.us = elapsed;
+	/* One boundary frame of uncertainty. A long preemption is not a
+	 * measurement. Keep the restore pending if anything is doubtful. */
+	if (elapsed < 60000 || elapsed > 100000 || sent < 3 ||
+	    sent * 1000000ull + 1100000 < 60 * elapsed || sent * 1000000ull > 60 * elapsed + 1100000 ||
+	    rd(i + 0x288) != p->sync || rd(i + 0x2b4) != 0x80000001 ||
+	    rd(p->cc + K11A_MDP_CMD) || rd(p->cc + K11A_MDP_CFG) != K11A_MDP400) return ~0u;
+	p->panel_changed = false;
+	return p->before.period_us;
 }
 
 /* D0 measured the complete source format and route. Refuse a different plane,

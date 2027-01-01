@@ -3213,6 +3213,9 @@ alioth_probe(void)
 	CHECK(!alioth_measure(&b, &probe), "inactive AHB");
 	CHECK(!cmd_reads, "the controller was not read");
 	*reg(DISPCC + 0x2080) = CBCR_ENABLE;
+	*reg(DISPCC + 0x3000) = ~0u;
+	CHECK(!alioth_measure(&b, &probe) && !cmd_reads, "no controller access on invalid display power read");
+	*reg(DISPCC + 0x3000) = GDSC_POWER_ON;
 	*reg(b.display.scanout_pipe) = *reg(b.display.scanout_pipe + 0x0c) = (2400u << 16) | 1080u;
 	*reg(b.display.scanout_pipe + 0x14) = 0x9c000000;
 	*reg(b.display.scanout_pipe + 0x24) = 4320;
