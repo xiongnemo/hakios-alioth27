@@ -1,8 +1,9 @@
 /*
  * The K40's four camera modules for the tests, and a file for each as the driver reads it (RWCTAB02), made up here: the
  * wiring, the supplies and the power sequences are the phone's (its device tree, by components/camera/tools/alioth_camera.py),
- * written down apart from the driver's own rows (board/alioth_camera_parts.h) so that the two can disagree. What a module's
- * file says of its registers and its timing is invented.
+ * written down apart from the driver's own rows (board/alioth_camera_parts.h) so that the two can disagree. So is each mode's
+ * timing: what the driver says of a frame follows from it, and the capture service takes the phone's own numbers and no others
+ * (hakios_camera_loan_shape()). What a file says of its registers is invented.
  */
 #ifndef ALIOTH_MODULES_H
 #define ALIOTH_MODULES_H
@@ -22,10 +23,7 @@ struct module {
 	uint32_t clock_hz;
 };
 #define END { 0xff, 0, 0 }
-#ifndef MODULES_ARE
-#define MODULES_ARE const               /* (a test that gives a module the phone's own timing has them to write) */
-#endif
-static MODULES_ARE struct module modules[4] = {
+static const struct module modules[4] = {
 	{ "IMX582", "camera-imx582.tab", 0x10, 0x16, 0x0582, 101, 93, 0, 1, 4,
 	  { { 1, 0x4600, NULL, 2900 }, { 6, 0x4500, NULL, 1800 }, { 2, 0x4100, NULL, 1100 }, { 3, 0, "ldoc5", 1800 } },
 	  { { 8, 0, 1 }, { 1, 1, 0 }, { 6, 1, 0 }, { 2, 1, 0 }, { 3, 1, 1 }, { 0, 1, 1 }, { 8, 1, 2 }, END },
@@ -35,17 +33,24 @@ static MODULES_ARE struct module modules[4] = {
 	  { { 1, 0x4400, NULL, 2800 }, { 2, 0x4000, NULL, 1050 }, { 3, 0, "ldoc5", 1800 } },
 	  { { 8, 0, 1 }, { 1, 1, 0 }, { 3, 1, 0 }, { 2, 1, 0 }, { 0, 1, 1 }, { 8, 1, 2 }, END },
 	  { { 8, 0, 1 }, { 2, 0, 0 }, { 3, 0, 0 }, { 1, 0, 0 }, { 0, 0, 1 }, END },
-	  2, 0x103, 0x100, 2592, 1940, 30000, 5000, 2200, 17, 2, 250000000 },
+	  2, 0x103, 0x100, 2592, 1940, 30130, 10880, 2064, 19, 2, 248320000 },
 	{ "IMX355", "camera-imx355.tab", 0x1a, 0x16, 0x0355, 105, 78, 2, 2, 4,
 	  { { 1, 0x4200, NULL, 2700 }, { 2, 0, "ldoc3", 1200 }, { 3, 0, "ldoc5", 1800 } },
 	  { { 8, 0, 1 }, { 1, 1, 0 }, { 2, 1, 0 }, { 3, 1, 1 }, { 0, 1, 1 }, { 8, 1, 10 }, END },
 	  { { 0, 0, 1 }, { 8, 0, 1 }, { 3, 0, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, END },
-	  1, 1, 1, 3280, 2464, 30000, 4000, 2600, 12, 0, 600000000 },
+	  1, 1, 1, 3280, 2464, 30020, 3672, 2506, 14, 0, 691200000 },
 	{ "S5K5E9", "camera-s5k5e9.tab", 0x2d, 0, 0x559b, 103, 92, 1, 0, 2,
 	  { { 1, 0x4300, NULL, 2800 }, { 2, 0, "ldoc2", 1200 }, { 3, 0, "ldoc5", 1800 } },
 	  { { 8, 0, 1 }, { 1, 1, 1 }, { 2, 1, 1 }, { 3, 1, 1 }, { 0, 1, 10 }, { 8, 1, 18 }, END },
 	  { { 8, 0, 1 }, { 3, 0, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, { 0, 0, 1 }, END },
-	  1, 1, 0, 2592, 1944, 30000, 3000, 2100, 13, 1, 180000000 },
+	  1, 1, 0, 2592, 1944, 30050, 3112, 2030, 14, 1, 175200000 },
+};
+
+/* The front one's file has four modes, and the picture taken is the second's: the whole of it unbinned, the same again at twice
+ * the rate, and a small fast one are not (a mode is a width, a height and where they begin, a line, a frame, a rate, a clock). */
+static const struct mode { unsigned width, height, x, y, line, frame, fps_milli; uint32_t clock_hz; } front_modes[4] = {
+	{ 5184, 3880, 0, 0, 5440, 4096, 30000, 716800000 }, { 2592, 1940, 0, 0, 10880, 2064, 30130, 248320000 },
+	{ 2592, 1940, 0, 0, 5648, 1996, 60000, 716800000 }, { 1280, 720, 8, 225, 5664, 992, 120410, 240000000 },
 };
 
 /* ---- a module's file ---- */
@@ -93,7 +98,9 @@ word(const struct module *m, unsigned address, unsigned value)
 static void
 make_table(const struct module *m)
 {
-	unsigned modes = m == &modules[1] ? 2 : 1, n;
+	const struct mode own = { m->width, m->height, 0, 0, m->line, m->frame, m->fps_milli, m->clock_hz };
+	const struct mode *mode = m == &modules[1] ? front_modes : &own;
+	unsigned modes = m == &modules[1] ? 4 : 1, n;
 
 	memset(table, 0, sizeof(table));
 	memcpy(table, "RWCTAB02", 8);
@@ -101,11 +108,9 @@ make_table(const struct module *m)
 	put32(m->slave * 2); put32(2); put32(2); put32(m->id_at); put32(m->id); put32(0xffffffff);
 	put32(m->lanes == 4 ? 0x3210 : 0x10);
 	put32(modes);
-	for (unsigned i = 0; i < modes; i++) {          /* (the front one's first is the same picture at twice the rate: not the one taken) */
-		bool other = modes == 2 && i == 0;
-
-		put32(m->width); put32(m->height); put32(0); put32(0); put32(m->lanes); put32(0); put32(m->settle);
-		put32(m->clock_hz); put32(m->line); put32(m->frame); put32(other ? 2 * m->fps_milli : m->fps_milli); put32(0x2b);
+	for (unsigned i = 0; i < modes; i++) {
+		put32(mode[i].width); put32(mode[i].height); put32(mode[i].x); put32(mode[i].y); put32(m->lanes); put32(0); put32(m->settle);
+		put32(mode[i].clock_hz); put32(mode[i].line); put32(mode[i].frame); put32(mode[i].fps_milli); put32(0x2b);
 	}
 	for (unsigned way = 0; way < 2; way++) {
 		const struct step *s = way ? m->down : m->up;
@@ -133,10 +138,10 @@ make_table(const struct module *m)
 			entry(0x0114, m->lanes - 1, 1, 0);
 			entry(0x3000, 0x5a, 1, 0);
 		}
-		word(m, 0x0340, m->frame);
-		word(m, 0x0342, m->line);
-		word(m, 0x034c, m->width);
-		word(m, 0x034e, m->height);
+		word(m, 0x0340, mode[i].frame);
+		word(m, 0x0342, mode[i].line);
+		word(m, 0x034c, mode[i].width);
+		word(m, 0x034e, mode[i].height);
 	}
 	block("init", 3);
 	for (unsigned i = 0; i < 3; i++) {
