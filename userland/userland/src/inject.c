@@ -1088,7 +1088,8 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
  *     turns with: event 10 (device orientation) with usage 0x64 + n (1 portrait, 2 upside down, 3 landscape left,
  *     4 landscape right, 5 face up, 6 face down), and under it a vendor event {0xff15, 2} holding the time as 8
  *     bytes, which locationd takes as the sample's time (without it every event is "stale" to it);
- *   - the raw sensors, {0xff00, 3} accelerometer (event 13, g), {0xff00, 9} gyroscope (20, rad/s), {0xff00, 0xa}
+ *   - the raw sensors, {0xff00, 3} accelerometer (event 13, g), {0xff00, 9} gyroscope (20, DEGREES a
+ *     second: CoreMotion makes radians of them), {0xff00, 0xa}
  *     magnetometer (21, microtesla), each only while a client has asked for reports ("ReportInterval").
  * Apple's frame is Android's (x right, y up the screen, z out of it); its acceleration is the opposite of
  * Android's and in g: flat on its back an iPhone reads z = -1 where Android reads +9.8.
@@ -1115,6 +1116,7 @@ struct hakios_motion_ring {
 	} sample[MOTION_SENSORS][MOTION_RING];
 };
 
+#define GYRO_DEGREES                    57.29577951308232       /* a radian in degrees */
 #include "motion_fake.h"
 
 extern IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(CFAllocatorRef allocator, uint64_t time, uint32_t usage,
@@ -1431,6 +1433,11 @@ motion_tick(void)
 				a[1] = y;
 				a[2] = z;
 				have_accel = true;
+			} else if (s == 1) {
+				/* (given in radians they were taken for degrees: 0.5 rad/s came out as 0.01, and no heading followed) */
+				x *= GYRO_DEGREES;
+				y *= GYRO_DEGREES;
+				z *= GYRO_DEGREES;
 			}
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
