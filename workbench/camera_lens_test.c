@@ -1691,6 +1691,31 @@ no_front_file(void)
 	all_back();
 }
 
+/* A file of the front module that is whole, and whose picture is not the one the capture service takes: at 30.000 frames a second instead
+ * of 30.130 each line is 16149 ns, not 16080, and with the 60 a second in both modes there is no such picture. The service asks before it
+ * shows the camera, and is told there is none; and the ultra-wide one after it is looked at all the same. */
+static void
+other_timing_file(void)
+{
+	all_modules();
+	for (unsigned i = 0; i < 4; i++) {
+		((uint8_t *)(uintptr_t)other_file[1])[40 + 48 + 40 + i] = (uint8_t)((getenv("LENS_FAST") ? 60000u : 30000u) >> 8 * i);
+	}
+	CHECK(alioth_cam_table_valid(&alioth_cam_parts[1], other_file[1], other_size[1]), "the file itself is refused");
+	served(LIVE " cam_front=1 cam_wide=1", (const struct turn[]){ TURN(1, 1), TURN(2, 3), TURN(0, 3), NO_MORE });
+	CHECK(turns == 3 && told[0] == ENXIO && !told[1] && !told[2] && kona_there == 5 && !faults, "taken, or the others not:\n%s", log_text);
+	CHECK(logged("S5K3T2 table missing or rejected: no front camera in this run") && !said("S5K3T2 mclk3"), "not said:\n%s", log_text);
+	CHECK(getenv("LENS_FAST") || logged("camera: S5K3T2: 2592x1940, 2064 lines of 16149 ns are not what"), "not why:\n%s", log_text);
+	all_back();
+}
+
+static void
+no_mode_file(void)
+{
+	setenv("LENS_FAST", "1", 1);
+	other_timing_file();
+}
+
 /* ... and so for the ultra-wide one's, with the front one there: the two do not stand or fall together */
 static void
 no_wide_file(void)
@@ -2259,7 +2284,7 @@ main(int argc, char **argv)
 		{ "front_leaving", front_leaving }, { "ultra_leaving", ultra_leaving }, { "macro_leaving", macro_leaving }, { "arguments", arguments },
 		{ "another_board", another_board }, { "another_file", another_file }, { "another_step", another_step },
 		{ "no_such_picture", no_such_picture }, { "switch_front", switch_front }, { "switch_back", switch_back },
-		{ "no_front_file", no_front_file }, { "no_switch_running", no_switch_running }, { "switch_wide", switch_wide },
+		{ "no_front_file", no_front_file }, { "other_timing_file", other_timing_file }, { "no_mode_file", no_mode_file }, { "no_switch_running", no_switch_running }, { "switch_wide", switch_wide },
 		{ "switch_all", switch_all }, { "switch_untidy", switch_untidy }, { "switch_early", switch_early },
 		{ "module_lost_one", module_lost_one }, { "module_gone", module_gone }, { "module_deaf", module_deaf }, { "module_fault", module_fault },
 		{ "module_not_down", module_not_down }, { "module_still_lent", module_still_lent }, { "main_alone", main_alone }, { "main_deaf", main_deaf }, { "no_wide_file", no_wide_file },

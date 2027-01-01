@@ -3929,6 +3929,37 @@ camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused
 	return 0;
 }
 
+/* What a frame's header says of the sensor and mode taken, the same of every frame. */
+static void
+frame_header(struct hakios_camera_frame *f)
+{
+	bzero(f, sizeof(*f));
+	memcpy(f->magic, HAKIOS_CAMERA_MAGIC, 8);
+	f->header_bytes = sizeof(*f);
+	f->width = darwin_mode->width;
+	f->height = darwin_mode->height;
+	f->stride = RAW10_STRIDE(darwin_mode->width);
+	f->format = 1;
+	f->bayer = darwin_source == SOURCE_CSID_TPG ? 0 : darwin_source == SOURCE_SENSOR_PATTERN ? hw->pattern_bayer : hw->bayer;
+	f->black = 64;
+	f->line_ns = darwin_line_ns;
+	f->gain_unity = GAIN_UNITY;
+	f->gain_max = GAIN_MAX;
+	f->frame_lines_min = darwin_mode->frame_length;
+	f->frame_lines_max = FRAME_LINES_MAX;
+	f->margin = EXPOSURE_MARGIN;
+	f->sensor = hw_index;
+	f->focus = kona_live() ? HAKIOS_CAMERA_NO_FOCUS : af_position;
+	strlcpy(f->chip, hw->chip, sizeof(f->chip));
+	/* (the K40's front module sits the other way up than its main one; the ultra-wide as the main one, by Android's tree) */
+	f->upside_down = kona ? hw_index == 1 : hakios_board()->cameras.sensors[hw_index].upside_down;
+	f->darwin_back = hakios_board()->cameras.darwin_sensor;
+	f->darwin_front = !kona ? hakios_board()->cameras.darwin_front : kr.front && (kona_there & 2) ? 1 : 0xff;
+	if (kona_live()) {
+		f->unused = HAKIOS_CAMERA_LOAN;
+	}
+}
+
 static int
 camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -3994,35 +4025,13 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	darwin_readers++;
 	at = ring + (uint64_t)b * ring_place_bytes;    /* (taken while the ring cannot change) */
 	frame_bytes = ring_frame_bytes;
-	bzero(&f, sizeof(f));
-	memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8);
-	f.header_bytes = sizeof(f);
-	f.width = darwin_mode->width;
-	f.height = darwin_mode->height;
-	f.stride = RAW10_STRIDE(darwin_mode->width);
-	f.format = 1;
-	f.bayer = darwin_source == SOURCE_CSID_TPG ? 0 : darwin_source == SOURCE_SENSOR_PATTERN ? hw->pattern_bayer : hw->bayer;
-	f.black = 64;
+	frame_header(&f);
 	f.sequence = place[b].sequence;
 	f.time = place[b].time;
 	f.exposure_lines = place[b].exposure_lines;
-	f.line_ns = darwin_line_ns;
 	f.gain = place[b].gain;
-	f.gain_unity = GAIN_UNITY;
-	f.gain_max = GAIN_MAX;
 	f.frame_lines = place[b].frame_lines;
-	f.frame_lines_min = darwin_mode->frame_length;
-	f.frame_lines_max = FRAME_LINES_MAX;
-	f.margin = EXPOSURE_MARGIN;
-	f.sensor = hw_index;
-	f.focus = kona_live() ? HAKIOS_CAMERA_NO_FOCUS : af_position;
-	strlcpy(f.chip, hw->chip, sizeof(f.chip));
-	/* (the K40's front module sits the other way up than its main one; the ultra-wide as the main one, by Android's tree) */
-	f.upside_down = kona ? hw_index == 1 : hakios_board()->cameras.sensors[hw_index].upside_down;
-	f.darwin_back = hakios_board()->cameras.darwin_sensor;
-	f.darwin_front = !kona ? hakios_board()->cameras.darwin_front : kr.front && (kona_there & 2) ? 1 : 0xff;
 	if (kona_live()) {
-		f.unused = HAKIOS_CAMERA_LOAN;
 		if (uio_resid(uio) == (user_ssize_t)sizeof(struct hakios_camera_lease)) {
 			error = kona_lend(&f, (unsigned)b, uio);
 			loaned = !error;

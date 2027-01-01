@@ -3091,6 +3091,32 @@ hakios_camera_single_live(void)
 }
 #endif
 
+#ifdef HAKIOS_IOS27
+/*
+ * Whether the K40's kernel serves this module in this run, asked the way a session asks: an open, the module by its number, and a close,
+ * with no read, so that nothing is powered. The boot's words only ask for a module; the kernel has held its file against the phone's
+ * wiring and its pictures against what is taken here before the node was made, and a camera it does not serve is not to be shown. Where a
+ * session of an earlier device's has the node, the last answer stands.
+ */
+static bool
+module_there(unsigned sensor)
+{
+	static bool last[3];
+	const struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor, .b = ~0u };
+	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), why = 0;
+
+	if (device < 0) {
+		why = errno;
+	} else {
+		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) why = errno;
+		close(device);
+	}
+	if (why != EBUSY) last[sensor % 3] = !why;
+	if (why) say("the kernel on camera %u: %s%s", sensor, strerror(why), last[sensor % 3] ? "" : ": not shown");
+	return last[sensor % 3];
+}
+#endif
+
 /* The vendor's device create function (as H10ISPCaptureDeviceCreate is called). */
 OSStatus hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out);
 
@@ -3130,7 +3156,10 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 #ifdef HAKIOS_IOS27
 	if (live_args) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
 #endif
-	bool front = !live_args || stream_of(stream[0])->switchable;
+	bool front = !live_args;
+#ifdef HAKIOS_IOS27
+	front = front || (stream_of(stream[0])->switchable && module_there(1));
+#endif
 	if (front && (stream[1] = stream_create(allocator, &cameras[1], port_front, live_args)) == NULL) {
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;

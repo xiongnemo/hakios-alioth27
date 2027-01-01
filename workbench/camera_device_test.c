@@ -1052,7 +1052,7 @@ device_make(void)
 	CFArrayRef streams = NULL;
 
 	CHECK(hakios_camera_device_create(NULL, NULL, &d) == 0 && d != NULL, "the device is made");
-	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == (raw_address && !front_capable ? 1 : 2),
+	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == (raw_address && (!front_capable || (absent & 2)) ? 1 : 2),
 	    "only the installed cameras");
 	device_made = d;
 	stream_back = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
@@ -1768,6 +1768,8 @@ scenario_front(void)
 	device_make();
 	CMBaseObjectRef front = all_streams[1];
 	CHECK(front && hakios_camera_single_live(), "two ports, one live service");
+	CHECK(kernel.opens == 1 && kernel.closes == 1 && !kernel.reads, "the kernel asked for the module, and nothing started");
+	kernel.opens = kernel.closes = kernel.sensor_commands = 0;
 	if (!front) goto end;
 	struct stream *s = stream_of(front);
 	CHECK(s->camera->front && s->port == port_front && s->camera->base_zoom == 1 && !s->zoom_mode, "front identity and zoom");
@@ -1842,6 +1844,38 @@ scenario_front(void)
 end:
 	device_end();
 	CHECK(!outstanding, "released all workers' allocations");
+	munmap(p, bytes);
+}
+
+/* The boot asks for the front camera and the kernel has none (its file is missing, or is not the phone's): none is shown, and the rear one
+ * runs by itself. A device made again under a session, which has the node, goes by what the kernel said before. */
+static void
+scenario_front_absent(void)
+{
+	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
+	void *p = mmap(NULL, bytes, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+
+	CHECK(p != MAP_FAILED, "one RAW ring");
+	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1 cam_gpu=0";
+	front_capable = true;
+	absent = 2;
+	device_make();
+	CHECK(!all_streams[1] && stream_of(stream_back)->switchable, "a camera that cannot run is shown");
+	CHECK(kernel.opens == 1 && kernel.closes == 1 && !kernel.reads, "started to find out");
+	preview_configure(stream_back);
+	aim = 2;
+	CHECK(!stream_start(stream_back) && wait_for(delivered, 2000) && !stream_stop(stream_back), "the rear one alone");
+	device_end();
+	absent = 0;
+	device_make();
+	CHECK(all_streams[1] != NULL, "asked anew for each device");
+	device_end();
+	reject_select = true;
+	device_make();
+	CHECK(all_streams[1] != NULL, "a busy node is no answer");
+	device_end();
+	CHECK(!outstanding && !bad_loan, "released all workers' allocations");
 	munmap(p, bytes);
 }
 
@@ -2295,6 +2329,7 @@ static const struct {
 	void (*run)(void);
 } scenarios[] = {
 	{ "front", scenario_front },
+	{ "front_absent", scenario_front_absent },
 	{ "reserved", scenario_reserved },
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },

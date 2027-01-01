@@ -583,6 +583,31 @@ kona_describe(unsigned sensor, const struct alioth_cam_part *part)
 	snprintf(to->bus_name, sizeof(to->bus_name), "CCI %u master %u", cell->cci, cell->master);
 }
 
+/* A module beside the main one, held against all it has to be before the node is there to ask for it: its file against its row, and what
+ * its pictures would say of themselves against what the capture service takes (camera_map.h). The service asks with the command that
+ * chooses a sensor, and shows no camera the answer is not good for. Nothing is powered. */
+static bool
+kona_accept(unsigned i)
+{
+	const struct alioth_cam_part *part = &alioth_cam_parts[i];
+	struct hakios_camera_frame f;
+	uint64_t size = 0;
+	const void *file = hakios_wifi_file(part->tab, &size);
+
+	if (file == NULL || !alioth_cam_table_valid(part, file, size)) return false;
+	kona_describe(i, part);
+	kona_there |= 1u << i;
+	sensor_count = i + 1;
+	if (kona_take(i)) {
+		frame_header(&f);
+		if (hakios_camera_loan_shape(&f)) return true;
+		say("camera: %s: %ux%u, %u lines of %u ns are not what the capture service takes\n", part->at.chip, f.width, f.height,
+		    f.frame_lines_min, f.line_ns);
+	}
+	kona_there &= ~(1u << i);
+	return false;
+}
+
 static void
 kona_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -591,20 +616,10 @@ kona_thread(__unused void *parameter, __unused wait_result_t result)
 	sensor_count = 1;
 	kona_there = 1;
 	for (unsigned i = 1; i <= 2 && level == 5; i++) {
-		if (!(i == 1 ? kr.front : kr.wide)) continue;
-		/* (its file is held against its row now, before anybody may ask for it: without one there is no such sensor) */
-		const struct alioth_cam_part *part = &alioth_cam_parts[i];
-		uint64_t size = 0;
-		const void *file = hakios_wifi_file(part->tab, &size);
-
-		if (file != NULL && alioth_cam_table_valid(part, file, size)) {
-			kona_describe(i, part);
-			kona_there |= 1u << i;
-			sensor_count = i + 1;
-		} else {
-			say("camera: %s table missing or rejected: no %s camera in this run\n", part->at.chip, part->name);
-		}
+		if (!(i == 1 ? kr.front : kr.wide) || kona_accept(i)) continue;
+		say("camera: %s table missing or rejected: no %s camera in this run\n", alioth_cam_parts[i].at.chip, alioth_cam_parts[i].name);
 	}
+	kona_part = &alioth_cam_parts[kr.lens];         /* (the others were only looked at: kona_prepare() takes the receiver anew) */
 	select_sensor(0);
 	if (level == 5) camdev_make();
 	if (level < 5) wait_ms(20000);
