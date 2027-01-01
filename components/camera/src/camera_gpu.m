@@ -16,6 +16,8 @@
 
 @protocol IMX582Submission <MTLCommandBuffer>
 - (BOOL)hakiosCameraDispatchReady;
+- (void)hakiosCameraBeginTiming;
+- (BOOL)hakiosCameraDispatchMS:(double *)ms fence:(uint32_t *)fence;
 @end
 
 static id<IMX582Reader> gpu;
@@ -80,17 +82,31 @@ plane(IOSurfaceRef s, unsigned i)
 	return [[gpu newTextureWithDescriptor:d iosurface:s plane:i] autorelease];
 }
 
-static bool
-render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, const char **why)
+static double
+uptime_seconds(void)
 {
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+}
+
+static bool
+render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, const char **why,
+    struct cam_gpu_time *t)
+{
+	double begin = uptime_seconds();
 	*why = "planes";
 	id<MTLTexture> y = plane(s,0), uv = plane(s,1);
 	if (!y || !uv) return false;
 	*why = "import";
 	id<MTLTexture> raw = [[gpu newHakiosRAW10Texture:(void *)(uintptr_t)loan->address length:loan->bytes] autorelease];
 	if (!raw) return false;
+	t->import_ms = (uptime_seconds() - begin) * 1000;
 	*why = "encoder";
 	id<IMX582Submission> cmd = (id<IMX582Submission>)[queue commandBuffer];
+	/* An older engine can still render. Probe only this buffer, before
+	 * recording the dispatch, without enabling process-wide profiling. */
+	@try {
+		if ([cmd respondsToSelector:@selector(hakiosCameraBeginTiming)]) [cmd hakiosCameraBeginTiming];
+	} @catch (id exception) {}
 	id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
 	if (!e) return false;
 	[e setComputePipelineState:pipeline];
@@ -106,15 +122,30 @@ render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, co
 
 	*why = "fence";
 	*pending = true;
+	t->commit = uptime_seconds();
 	[cmd commit];
 	[cmd waitUntilCompleted];
+	t->told = uptime_seconds();
 	*pending = cmd.status != MTLCommandBufferStatusCompleted;
-	return !*pending;
+	if (*pending) return false;
+	/* Losing telemetry must never change disposition of a completed frame. */
+	@try {
+		if ([cmd respondsToSelector:@selector(hakiosCameraDispatchMS:fence:)]) {
+			t->submit = cmd.kernelStartTime;
+			t->accepted = cmd.kernelEndTime;
+			t->start = cmd.GPUStartTime;
+			t->end = cmd.GPUEndTime;
+			t->sampled = [cmd hakiosCameraDispatchMS:&t->dispatch_ms fence:&t->fence];
+		}
+	} @catch (id exception) { t->sampled = false; }
+	return true;
 }
 
 enum cam_result
-cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp *isp, CVPixelBufferRef pb, int card, const char **why)
+cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp *isp, CVPixelBufferRef pb, int card,
+    const char **why, struct cam_gpu_time *t)
 {
+	*t = (struct cam_gpu_time){0};
 	int state = __atomic_load_n(&ready, __ATOMIC_ACQUIRE);
 	if (state == 0) return CAM_PREPARING;
 	*why = "unavailable";
@@ -135,7 +166,7 @@ cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp
 			*why = "lease-or-indirect-output";
 			uint32_t sid = IOSurfaceGetID(s);
 			if (!sid || !(armed = reader(device, loan, sid))) return CAM_FALLBACK;
-			finished = render(s, loan, &pending, why);
+			finished = render(s, loan, &pending, why, t);
 		}
 	} @catch (id exception) { *why = "exception"; }
 

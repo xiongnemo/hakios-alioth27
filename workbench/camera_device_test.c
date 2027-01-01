@@ -880,8 +880,10 @@ static enum cam_result gpu_result;
 static bool gpu_late;
 static unsigned gpu_calls, gpu_warms;
 void cam_gpu_warm(void) { ++gpu_warms; }
-enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const struct isp *isp, CVPixelBufferRef pb, int card, const char **why)
+enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const struct isp *isp, CVPixelBufferRef pb, int card,
+    const char **why, struct cam_gpu_time *t)
 {
+	*t = (struct cam_gpu_time){0};
 	(void)isp;
 	if (fd != CAMERA_FD || !l || !loan_token || l->token != loan_token || l->address != raw_address ||
 	    !pb || pb->width != CAM_W || pb->height != CAM_H) ++bad_loan;
@@ -1665,6 +1667,38 @@ static void scenario_gpu_default(enum cam_result result)
 static void scenario_gpu_success(void) { scenario_gpu_default(CAM_RENDERED); }
 static void scenario_gpu_late(void) { gpu_late = true; scenario_gpu_success(); }
 static void
+scenario_gpu_timing(void)
+{
+	struct preview_gpu_watch g = {0};
+	struct cam_gpu_time t = {
+	    .import_ms = 1, .commit = 20, .submit = 20.001, .accepted = 20.004,
+	    .start = 20.011, .end = 20.031, .told = 20.034, .dispatch_ms = 19.8, .fence = 37 };
+	preview_gpu_measure(&g, &t, 1, 40640000);
+	CHECK(g.bin[0].pictures == 1 && !g.bin[0].sampled, "host-only bounds never count as hardware");
+	t.sampled = true;
+	preview_gpu_measure(&g, &t, 2, 39200000);
+	struct preview_gpu_bin *b = &g.bin[1];
+	CHECK(b->pictures == 1 && b->sampled == 1 && b->import_ms == 1 && b->dispatch_ms == 19.8,
+	    "2x profile apart from 1x");
+	CHECK(fabs(b->before_ms-11)<0.001 && fabs(b->gpu_ms-20)<0.001 && fabs(b->told_ms-3)<0.001 &&
+	    fabs(b->submit_ms-3)<0.001 && fabs(b->queue_ms-7)<0.001, "uptime seconds into ms; submit is inside commit to start");
+	t.end = t.told + .001;
+	preview_gpu_measure(&g, &t, 2, 40640000);
+	t.end = t.start - .001;
+	preview_gpu_measure(&g, &t, 2, 42000000);
+	t.end = NAN;
+	preview_gpu_measure(&g, &t, 2, 43000000);
+	t.end = 20.031;
+	t.dispatch_ms = 39;
+	preview_gpu_measure(&g, &t, 2, 44000000);
+	CHECK(b->pictures == 5 && b->sampled == 1 && b->dispatch_ms == 19.8, "bad clock, ordering or dispatch duration rejected");
+	CHECK(g.peak_fence == 37 && g.peak_ns == 44000000 && !g.peak.sampled, "no fabricated stages for an unmeasured peak");
+	g.pictures = 6;
+	preview_gpu_report(&g);
+	CHECK(!g.bin[0].pictures && !g.bin[1].pictures && !g.peak_ns, "next window starts empty");
+}
+
+static void
 scenario_gpu_cadence(void)
 {
 	struct preview_gpu_watch g = {0};
@@ -2012,6 +2046,7 @@ static const struct {
 	{ "gpu_refusal", scenario_gpu_refusal },
 	{ "gpu_late", scenario_gpu_late },
 	{ "gpu_cadence", scenario_gpu_cadence },
+	{ "gpu_timing", scenario_gpu_timing },
 	{ "gpu_failure", scenario_gpu_failure },
 	{ "photo_trace", scenario_photo_trace },
 	{ "photo43", scenario_photo43 },

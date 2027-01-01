@@ -1256,12 +1256,71 @@ lease_time(struct lease_times *t, const struct hakios_camera_frame *f, uint64_t 
 /* Per stream worker. Only completed GPU conversions participate. A still,
  * pipeline warmup or intermediate zoom converted on CPU is not a fast GPU
  * frame. Neither is an unconfirmed command a performance fallback. */
+struct preview_gpu_bin {
+	unsigned pictures, sampled;
+	double import_ms, wait_ms;
+	double before_ms, submit_ms, queue_ms, gpu_ms, dispatch_ms, told_ms;
+};
+
 struct preview_gpu_watch {
+	struct preview_gpu_bin bin[2], peak;
+	uint32_t peak_fence;
+	unsigned peak_zoom;
 	uint64_t history, retry_ns;
 	unsigned valid, late, streak;
 	unsigned pictures, missed, longest;
 	uint64_t peak_ns;
 };
+
+/* Only the two integer crops have a GPU path. Keep the slowest frame
+ * separately so a single slow startup is visible even in a long run. */
+static void
+preview_gpu_measure(struct preview_gpu_watch *g, const struct cam_gpu_time *t, float zoom, uint64_t wall)
+{
+	struct preview_gpu_bin *b = &g->bin[zoom == 2];
+	bool peak = wall > g->peak_ns;
+	if (peak) {
+		g->peak_ns = wall;
+		g->peak_zoom = zoom == 2 ? 2 : 1;
+		g->peak_fence = t->fence;
+		g->peak = (struct preview_gpu_bin){0};
+	}
+	bool sampled = t->sampled && t->commit > 0 && t->commit <= t->submit &&
+	    t->submit <= t->accepted && t->accepted <= t->start && t->start < t->end &&
+	    t->end <= t->told && t->dispatch_ms > 0 && t->dispatch_ms <= (t->told - t->submit) * 1000;
+	for (;;) {
+		b->pictures++;
+		b->import_ms += t->import_ms;
+		b->wait_ms += (t->told - t->commit) * 1000;
+		if (sampled) {
+			b->sampled++;
+			b->before_ms += (t->start - t->commit) * 1000;
+			b->submit_ms += (t->accepted - t->submit) * 1000;
+			b->queue_ms += (t->start - t->accepted) * 1000;
+			b->gpu_ms += (t->end - t->start) * 1000;
+			b->dispatch_ms += t->dispatch_ms;
+			b->told_ms += (t->told - t->end) * 1000;
+		}
+		if (!peak || b == &g->peak) break;
+		b = &g->peak;
+	}
+}
+
+static void
+preview_gpu_times(const struct preview_gpu_bin *b, unsigned zoom, uint32_t fence, bool peak)
+{
+	if (!b->pictures) return;
+	const char *what = peak ? "peak" : "mean";
+	unsigned n = b->sampled;
+	if (!n) {
+		say("cam-gpu %s %ux q=%u n=%u sampled=0 ms import=%.2f wait=%.2f no GPU stamps",
+		    what, zoom, fence, b->pictures, b->import_ms / b->pictures, b->wait_ms / b->pictures);
+		return;
+	}
+	say("cam-gpu %s %ux q=%u n=%u sampled=%u ms import=%.2f wait=%.2f before=%.2f submit=%.2f queue=%.2f gpu=%.2f dispatch=%.2f told=%.2f",
+	    what, zoom, fence, b->pictures, n, b->import_ms / b->pictures, b->wait_ms / b->pictures,
+	    b->before_ms / n, b->submit_ms / n, b->queue_ms / n, b->gpu_ms / n, b->dispatch_ms / n, b->told_ms / n);
+}
 
 static bool
 preview_gpu_ready(struct preview_gpu_watch *g, uint64_t now)
@@ -1280,6 +1339,11 @@ preview_gpu_report(struct preview_gpu_watch *g)
 	say("cam-gpu late=%u of %u longest=%u rolling=%u/%u peak_ms=%.2f%s",
 	    g->missed, g->pictures, g->longest, g->late, g->valid, g->peak_ns / 1e6,
 	    g->retry_ns ? " CPU for 5 s" : "");
+	preview_gpu_times(&g->bin[0], 1, 0, false);
+	preview_gpu_times(&g->bin[1], 2, 0, false);
+	preview_gpu_times(&g->peak, g->peak_zoom, g->peak_fence, true);
+	memset(g->bin, 0, sizeof(g->bin));
+	g->peak = (struct preview_gpu_bin){0};
 	g->pictures = g->missed = g->longest = 0;
 	g->peak_ns = 0;
 }
@@ -1307,6 +1371,9 @@ preview_gpu_completed(struct preview_gpu_watch *g, uint64_t now, uint64_t ns, ui
 #endif
 
 struct preview_sample {
+#ifdef HAKIOS_IOS27
+	struct cam_gpu_time timing;
+#endif
 	const struct hakios_camera_lease *loan;
 	int fd;
 	bool stop_gpu, unconfirmed, changed;
@@ -1648,7 +1715,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		 * Zero means off, otherwise one plus the bar's first column. */
 		int card = test_card ? 1 + (int)(out->delivered * 48 % width) : 0;
 		pthread_mutex_unlock(&s->lock);
-		enum cam_result result = cam_gpu_run(preview->fd, preview->loan, isp, pb, card, &why);
+		enum cam_result result = cam_gpu_run(preview->fd, preview->loan, isp, pb, card, &why, &preview->timing);
 		pthread_mutex_lock(&s->lock);
 		preview->changed = !s->graph_running || config != out->config || handler != out->handler;
 		CFRelease(config);
@@ -2487,9 +2554,12 @@ worker(void *context)
 		}
 		mark = mach_absolute_time();
 #ifdef HAKIOS_IOS27
-		if (primary.paths == ISP_GPU)
+		if (primary.paths == ISP_GPU) {
+			uint64_t wall = primary.wall * tb.numer / tb.denom;
+			preview_gpu_measure(&watch, &primary.timing, isp.zoom, wall);
 			preview_gpu_completed(&watch, clock_gettime_nsec_np(CLOCK_MONOTONIC),
-			    primary.wall * tb.numer / tb.denom, (uint64_t)f->frame_lines * f->line_ns);
+			    wall, (uint64_t)f->frame_lines * f->line_ns);
+		}
 #endif
 		preview_add(&previews, &primary, isp.zoom, r1 - r0, a0 - r1);
 		/* (after a photograph, each frame said: where the next seconds' time goes) */

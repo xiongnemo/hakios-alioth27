@@ -9972,6 +9972,27 @@ hm_touch_lat_on(void)
 	[super dealloc];
 }
 
+/* Only the IMX582 worker requests these stamps. Without a validated
+ * pair the public Metal times bound the work on the host instead. */
+- (void)hakiosCameraBeginTiming
+{
+	if (hm_cam_raw && _cb && !_committed) arcturus_engine_cb_set_profile(_cb, 1);
+}
+- (BOOL)hakiosCameraDispatchMS:(double *)ms fence:(uint32_t *)fence
+{
+	if (!hm_cam_raw || !_cb || !ms || !fence) return NO;
+	*fence = arcturus_engine_cb_fence(_cb);
+	if (!arcturus_engine_cb_device_times(_cb).sampled) return NO;
+	/* The raw dispatch interval is independent of projection onto uptime
+	 * and any clipping of GPUStartTime at kernelEndTime. */
+	unsigned kind = 0;
+	double us = 0;
+	if (arcturus_engine_cb_pass_time(_cb, 0, &kind, NULL, NULL, NULL, &us) != 1 || kind != 3 || !(us > 0))
+		return NO;
+	*ms = us / 1000;
+	return YES;
+}
+
 /* An ordinary command may complete after omitting refused work. The
  * camera must decide before commit whether it needs its CPU path. */
 - (BOOL)hakiosCameraDispatchReady
