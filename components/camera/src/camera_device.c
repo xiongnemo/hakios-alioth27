@@ -57,6 +57,8 @@
 #include <sys/sysctl.h>
 #endif
 #include "camera_zoom.h"
+#include "camera_gpu_live.h"
+extern void hakios_photo_given(CMTime pts, uint64_t requested);
 #endif
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -521,6 +523,8 @@ struct stream {
 #ifdef HAKIOS_IOS27
 	CFDictionaryRef other_configs;
 	unsigned zoom_mode, zoom_lines, zoom_reads;
+	bool photo_trace;
+	uint64_t photo_requested;
 #endif
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
@@ -535,7 +539,7 @@ struct stream {
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            preview4;
-	unsigned        ae30;
+	unsigned        ae30, gpu_preview;
 	uint64_t        render_wall, render_busy, render_cpu_ns;
 	unsigned        render_four;    /* complete conversions during this timing window */
 	bool            main_only;      /* IMX582 live, no switch or lens motor */
@@ -1051,6 +1055,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			pthread_mutex_unlock(&s->lock);
 			return ERR_NOT_AVAILABLE;
 		}
+#ifdef HAKIOS_IOS27
+		/* Only time isolated shutter requests. No guessing which request a burst served. */
+		if (s->photo_trace) s->photo_requested = s->stills_wanted ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC);
+#endif
 		s->stills_wanted++;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
@@ -1172,6 +1180,10 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	s->ae30 = preview_option(args, "cam_ae30", 2);
 	test_card = preview_option(args, "camera_card", 1) != 0;
 	if (test_card) say("camera_card=1: a test card in place of the moving picture");
+	s->gpu_preview = preview_option(args, "cam_gpu", 2);
+#ifdef HAKIOS_IOS27
+	s->photo_trace = preview_option(args, "cam_photo_trace", 1);
+#endif
 	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
 	 * Keep the sensor, cadence and both FES scalers. Give the graph
 	 * Photo's 4:3 crop for StillImage and GDC before it builds pools.
@@ -1188,7 +1200,36 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 /* Split each existing 60-frame interval by the applied sensor crop and
  * the route actually taken by all the pieces of the primary preview.
  * Keep only bounded sums, including when zoom changes every frame. */
+/* place_written stamps READY with the same mach_absolute_time() as
+ * read. A queued frame costs zero waiting here. The tail includes wakeup,
+ * the RAW cache flush, mapping and the 144-byte reply. It is NOT copy time.
+ * Thread time overlaps wall time. No assumption about the sensor's rate. */
+struct lease_times {
+	uint64_t ready, tail, cpu_ns, period_ns;
+	unsigned queued, long_frame, invalid;
+};
+
+static void
+lease_time(struct lease_times *t, const struct hakios_camera_frame *f, uint64_t start, uint64_t end, uint64_t cpu)
+{
+	if (!f->time || f->time > end || start > end) {
+		++t->invalid;
+		return;
+	}
+	uint64_t ready = f->time > start ? f->time : start;
+	t->queued += ready == start;
+	t->ready += ready - start;
+	t->tail += end - ready;
+	t->cpu_ns += cpu;
+	uint64_t ns = (uint64_t)f->frame_lines * f->line_ns;
+	t->period_ns += ns;
+	t->long_frame += ns > 35000000;
+}
+
 struct preview_sample {
+	const struct hakios_camera_lease *loan;
+	int fd;
+	bool stop_gpu, unconfirmed, changed;
 	struct hakios_cpu_mhz_v1 mhz;
 	uint64_t cpu_ns, wall;
 	unsigned paths;
@@ -1202,7 +1243,7 @@ struct preview_bin {
 
 enum { PREVIEW_1X, PREVIEW_2X, PREVIEW_OTHER, PREVIEW_CROPS };
 static const char *const preview_crops[] = { "1x", "2x", "other" };
-static const char *const preview_paths[] = { "nearest", "isp4", "bilinear", "reference", "bgra", "mixed" };
+static const char *const preview_paths[] = { "nearest", "isp4", "bilinear", "reference", "bgra", "skipped", "gpu", "mixed" };
 #define PREVIEW_PATHS (sizeof(preview_paths) / sizeof(preview_paths[0]))
 struct preview_window {
 	struct preview_bin bin[PREVIEW_CROPS][PREVIEW_PATHS];
@@ -1514,6 +1555,61 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		CVPixelBufferRelease(pb);
 		return false;
 	}
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA, preview };
+#ifdef HAKIOS_IOS27
+	if (!lock && preview && preview->loan && !job.still && pf == PF_420F && width == CAM_W && height == CAM_H) {
+		const char *why = "unknown";
+		uint64_t start = mach_absolute_time(), cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+		/* The worker owns the frame and joins before another stream starts.
+		 * Let stop and reconfiguration detach their graph while we wait.
+		 * Retain both references so pointer reuse cannot pass this check. */
+		CFTypeRef config = CFRetain(out->config), handler = CFRetain(out->handler);
+		pthread_mutex_unlock(&s->lock);
+		enum cam_result result = cam_gpu_run(preview->fd, preview->loan, isp, pb, &why);
+		pthread_mutex_lock(&s->lock);
+		preview->changed = !s->graph_running || config != out->config || handler != out->handler;
+		CFRelease(config);
+		CFRelease(handler);
+		if (result == CAM_UNCONFIRMED) {
+			say("cam-gpu stop reason=%s, no fence or no release, quarantine", why);
+			preview->unconfirmed = true;
+			CVPixelBufferRelease(pb);
+			return false;
+		}
+		if (preview->changed) {
+			CVPixelBufferRelease(pb);
+			return false;
+		}
+		if (result == CAM_FALLBACK) {
+			say("cam-gpu fallback=%s before submit, CPU for this stream", why);
+			preview->stop_gpu = true;
+		}
+		if (result == CAM_RENDERED) {
+			mach_timebase_info_data_t tb;
+			mach_timebase_info(&tb);
+			preview->cpu_ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu;
+			preview->wall = mach_absolute_time() - start;
+			preview->paths = ISP_GPU;
+#ifdef __APPLE__
+			size_t size = sizeof(preview->mhz);
+			if (sysctlbyname("hw.thermal.cpu_mhz_v1", &preview->mhz, &size, NULL, 0) ||
+			    size != sizeof(preview->mhz)) preview->mhz.groups = 0;
+#endif
+			s->render_wall += preview->wall;
+			s->render_cpu_ns += preview->cpu_ns;
+			double ns = (double)preview->wall * tb.numer / tb.denom;
+			double period = (double)f->frame_lines * f->line_ns;
+			if (period < 33333333) period = 33333333;
+			/* A completed late frame is still valid. Convert subsequent
+			 * frames on the CPU. Never race an in-flight plane writer. */
+			if (ns > period) {
+				preview->stop_gpu = true;
+				say("cam-gpu late=%.2f ms period=%.2f ms, CPU from next frame", ns/1e6, period/1e6);
+			}
+			goto attach;
+		}
+	}
+#endif
 	/*
 	 * (the planes the pieces will write, there and as large as they are drawn: a buffer that cannot be locked,
 	 * or whose planes are not, would have them write through a null or short plane -- it is let go, and the frame
@@ -1534,7 +1630,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA, preview };
+
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
@@ -1581,6 +1677,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		draw_card(pb, width, height, out->delivered);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 0);
+#ifdef HAKIOS_IOS27
+attach:
+#endif
 	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
@@ -1609,6 +1708,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		}
 		pthread_mutex_unlock(lock);
 	} else {
+#ifdef HAKIOS_IOS27
+		/* The leased still runs under s->lock. Its handler may synchronously enter the graph. */
+		if (job.still && s->photo_requested) {
+			hakios_photo_given(pts, s->photo_requested);
+			s->photo_requested = 0;
+		}
+#endif
 		((pixel_buffer_handler)out->handler)(pb, pts);
 	}
 	/*
@@ -2058,6 +2164,12 @@ worker(void *context)
 	uint64_t t_read = 0, t_stats = 0, t_af = 0, t_out[OUTPUTS] = { 0 }, n_out[OUTPUTS] = { 0 }, t_wait = 0, window_start = 0, window_frames = 0;
 	uint64_t mark = mach_absolute_time();
 	struct preview_window previews = { 0 };
+	struct lease_times lease = { 0 };
+	uint64_t cpu_start = 0;
+#ifdef HAKIOS_IOS27
+	bool gpu_preview = s->main_only && s->gpu_preview == 1;
+	if (gpu_preview) cam_gpu_warm();
+#endif
 	unsigned trace_frames = 0;
 	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
@@ -2116,10 +2228,13 @@ worker(void *context)
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
 			continue;
 		}
+		bool profile = mapped && s->main_only && s->gpu_preview;
+		uint64_t cpu0 = profile ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
 		uint64_t r0 = mach_absolute_time();
 		n = read(device, mapped ? (void *)&loan : (void *)buffer, bytes);
 		int read_error = n < 0 ? errno : 0;
 		uint64_t r1 = mach_absolute_time();
+		uint64_t cpu1 = profile ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
 
 		const struct hakios_camera_frame *f = mapped ? &loan.frame : (const void *)buffer;
 		if (mapped && n >= 0 && (n != (ssize_t)sizeof(loan) || !hakios_camera_lease_valid(&loan) ||
@@ -2151,8 +2266,10 @@ worker(void *context)
 		struct hakios_camera_command c;
 
 		if (window_start == 0) window_start = r0;
+		if (profile && window_frames == 0) cpu_start = cpu0;
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
+		if (profile) lease_time(&lease, f, r0, r1, cpu1 >= cpu0 ? cpu1 - cpu0 : 0);
 		if (mapped && s->main_only && s->ae30) {
 			isp.ae30 = preview_cadence(s, mapped);
 			isp_ae_feedback(&isp, f);
@@ -2224,6 +2341,12 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		struct preview_sample primary = { 0 };
+#ifdef HAKIOS_IOS27
+		if (mapped && gpu_preview && !s->stills_wanted) {
+			primary.loan = &loan;
+			primary.fd = device;
+		}
+#endif
 		uint64_t d_first = mach_absolute_time();
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
@@ -2259,6 +2382,10 @@ worker(void *context)
 				deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE,
 				    i == 0 && mapped && s->main_only ? &primary : NULL);
 			}
+#ifdef HAKIOS_IOS27
+			if (primary.unconfirmed || primary.changed) break;
+			if (primary.stop_gpu) gpu_preview = false;
+#endif
 			t_out[i] += mach_absolute_time() - d0;
 			n_out[i]++;
 			if (still) {
@@ -2271,6 +2398,7 @@ worker(void *context)
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
+		if (primary.unconfirmed) break;
 		if (mapped) {
 			struct hakios_camera_command release = { .command = HAKIOS_CAMERA_RELEASE,
 			    .a = (uint32_t)loan.token, .b = (uint32_t)(loan.token >> 32), .c = loan.slot };
@@ -2302,6 +2430,16 @@ worker(void *context)
 			    output_names[0], n_out[0] ? t_out[0] * k * 60 / n_out[0] : 0.0, (unsigned long long)n_out[0], output_names[1],
 			    n_out[1] ? t_out[1] * k * 60 / n_out[1] : 0.0, (unsigned long long)n_out[1], output_names[2],
 			    n_out[2] ? t_out[2] * k * 60 / n_out[2] : 0.0, (unsigned long long)n_out[2]);
+			if (profile) {
+				uint64_t cpu_end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+				unsigned n = 60 - lease.invalid;
+				double ms = n ? k * 60 / n : 0;
+				say("IMX582 lease n=%u queued=%u invalid=%u pre_ready_ms=%.3f tail_ms=%.3f read_cpu_ms=%.3f sensor_ms=%.3f long=%u worker_ms=%.3f copied=0",
+				    n, lease.queued, lease.invalid, lease.ready * ms, lease.tail * ms,
+				    n ? lease.cpu_ns / 1e6 / n : 0, n ? lease.period_ns / 1e6 / n : 0, lease.long_frame,
+				    cpu_end >= cpu_start ? (cpu_end - cpu_start) / 6e7 : 0);
+				lease = (struct lease_times){0};
+			}
 			if (use_four) say("IMX582 isp4: %u complete conversions in 60 frames", s->render_four);
 			if (mapped && s->main_only) preview_report(&previews, s->frames, k * 60);
 			s->render_four = 0;

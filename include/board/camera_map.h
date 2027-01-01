@@ -10,6 +10,9 @@
 
 #define HAKIOS_CAMERA_LOAN_UID 501u   /* private /dev/hakios-camera, mode 0600 */
 #define HAKIOS_CAMERA_LOAN     0x81u  /* unused field of a header-only read */
+/* Pair BEGIN and END around an asynchronous camera reader. Same token
+ * and slot as RELEASE. END means the fence was seen or nothing submitted. */
+#define HAKIOS_CAMERA_GPU      6u     /* d: retained output surface ID on begin, 0 on end */
 #define HAKIOS_CAMERA_RELEASE  5u     /* a/b: token low/high, c: slot, d: 0 */
 #define HAKIOS_CAMERA_SLOTS    3u
 #define HAKIOS_CAMERA_RAW      (5008u * 3000u)

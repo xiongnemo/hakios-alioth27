@@ -4094,6 +4094,7 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_lock(&darwin_lock);
 		if (!kona_owner()) error = EPERM;
 		else if (uio_resid(uio) || c.bytes) error = EINVAL;
+		else if (c.command == HAKIOS_CAMERA_GPU && kr.gpu) error = kona_lease_gpu(&c);
 		else if (c.command == HAKIOS_CAMERA_RELEASE) error = kona_lease_release(&c);
 		else if (c.command != HAKIOS_CAMERA_EXPOSURE) error = EPERM;
 		lck_mtx_unlock(&darwin_lock);

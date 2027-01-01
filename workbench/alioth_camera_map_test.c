@@ -117,6 +117,7 @@ void *hakios_cam_readonly(void *storage, uint64_t offset, uint64_t length, uint6
 	maps++;
 	return &maps;
 }
+bool hakios_cam_direct(uint32_t sid) { return sid == 17; }
 bool hakios_cam_revoke(void *m)
 {
 	CHECK(m == &maps && maps == 1 && refs);
@@ -233,7 +234,18 @@ int main(void)
 	c.c = 1; CHECK(kona_lease_release(&c) == EINVAL); c.c = 2;
 	id++; CHECK(kona_lease_release(&c) == EPERM); id--;
 	CHECK(place[2].state == PLACE_READING && maps == 1);
-	CHECK(!kona_lease_release(&c) && !maps && place[2].state == PLACE_FREE);
+	struct hakios_camera_command g = c;
+	g.command = HAKIOS_CAMERA_GPU;
+	CHECK(kona_lease_gpu(&g) == EBUSY);
+	g.d = 91; CHECK(kona_lease_gpu(&g) == EINVAL && !kona_loan.gpu);
+	g.d = 17;
+	g.a++; CHECK(kona_lease_gpu(&g) == EINVAL); g.a--;
+	g.c--; CHECK(kona_lease_gpu(&g) == EINVAL); g.c++;
+	id++; CHECK(kona_lease_gpu(&g) == EPERM); id--;
+	CHECK(!kona_lease_gpu(&g) && kona_lease_gpu(&g) == EBUSY);
+	CHECK(kona_lease_release(&c) == EBUSY && maps && place[2].state == PLACE_READING);
+	g.d = 0;
+	CHECK(!kona_lease_gpu(&g) && !kona_lease_release(&c) && !maps && place[2].state == PLACE_FREE);
 	CHECK(kona_lease_release(&c) == EINVAL);
 	place[2].state = PLACE_READING;
 	CHECK(!lend(&f));
@@ -262,6 +274,15 @@ int main(void)
 	place[2].state = PLACE_READING;
 	darwin_readers = 1;
 	CHECK(!lend(&f));
+	if (getenv("TEST_LOST_FENCE")) {
+		g.a = (uint32_t)l->token; g.d = 17;
+		CHECK(!kona_lease_gpu(&g));
+		lck_mtx_unlock(&darwin_lock);
+		kona_camera_close();
+		hakios_cam_drop(kona_storage_detach());
+		CHECK(maps && refs == 1 && !darwin_open && broken && place[2].state == PLACE_READING);
+		return 0;
+	}
 	fail = FAIL_UNMAP;
 	c.a = (uint32_t)l->token;
 	CHECK(kona_lease_release(&c) == EIO && broken && place[2].state == PLACE_READING);

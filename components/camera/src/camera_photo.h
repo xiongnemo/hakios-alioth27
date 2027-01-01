@@ -1,0 +1,103 @@
+/* Bounded photo timings. The service keys events by sample time and
+ * CameraUI by its request. Neither value is retained as an object, sent to
+ * the other process or logged. Each process has its own ordinal numbers. */
+#ifndef HAKIOS_CAMERA_PHOTO_H
+#define HAKIOS_CAMERA_PHOTO_H
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+
+static bool
+photo_trace_option(const char *args)
+{
+	const char key[] = "cam_photo_trace";
+	bool found = false;
+	while (*args) {
+		args += strspn(args, " \t");
+		size_t n = strcspn(args, " \t"), k = sizeof(key) - 1;
+		if (n >= k && !memcmp(args, key, k) && (n == k || args[k] == '=')) {
+			if (found || n != k + 2 || args[k] != '=' || args[k + 1] != '1') return false;
+			found = true;
+		}
+		args += n;
+	}
+	return found;
+}
+
+#ifdef HAKIOS_IOS27
+static bool
+photo_trace_enabled(void)
+{
+	char args[2048] = "";
+	size_t n = sizeof(args) - 1;
+	struct stat st;
+	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && photo_trace_option(args) &&
+	    !stat(HAKIOS_CAMERA_DEVICE, &st) && S_ISCHR(st.st_mode) &&
+	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
+}
+#endif
+
+/* At most eight timings per process. There is no oldest/nearest-frame
+ * fallback. If the graph retimes a sample, skip the unmatched event.
+ * Never hold this lock across a log, getter or another graph callback. */
+enum photo_event { PHOTO_BEGIN, PHOTO_GNR, PHOTO_ENCODE, PHOTO_ENCODED, PHOTO_CAPTURED, PHOTO_LOCAL, PHOTO_CANCEL };
+struct photo_time {
+	uint64_t key, start, middle;
+	unsigned number;
+	bool gnr;
+};
+
+static uint64_t photo_until;
+
+static struct photo_time
+photo_mark(enum photo_event event, uint64_t key, uint64_t now)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static struct photo_time shots[8];
+	static unsigned count;
+	struct photo_time result = { 0 };
+	if (!key || !now) return result;
+	pthread_mutex_lock(&lock);
+	unsigned i = 0;
+	while (i < count && shots[i].key != key) i++;
+	if (event == PHOTO_BEGIN && i == count && count < sizeof(shots) / sizeof(*shots)) {
+		shots[i] = (struct photo_time){ .key = key, .start = now, .number = ++count };
+		result = shots[i];
+	} else if (i < count) {
+		struct photo_time *s = &shots[i];
+		if (now >= s->start && now >= s->middle) {
+			if (event == PHOTO_CANCEL || event == PHOTO_BEGIN) {
+				/* A failed capture or a reused request address cannot yield a reliable save time. */
+				s->key = 0;
+			} else if (event == PHOTO_GNR && !s->gnr && !s->middle) {
+				s->gnr = true;
+				result = *s;
+			} else if ((event == PHOTO_ENCODE || event == PHOTO_CAPTURED) && !s->middle) {
+				s->middle = now;
+				result = *s;
+			} else if ((event == PHOTO_ENCODED && s->middle) || event == PHOTO_LOCAL) {
+				result = *s;
+				s->key = 0;
+			}
+		}
+	}
+	if (result.number && (event == PHOTO_ENCODE || event == PHOTO_ENCODED)) {
+		uint64_t latest = 0;
+		for (i = 0; i < count; ++i)
+			if (shots[i].key && shots[i].middle > latest) latest = shots[i].middle;
+		__atomic_store_n(&photo_until, latest ? latest + 30000000000ULL : 0, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&lock);
+	return result;
+}
+
+static inline double
+photo_ms(uint64_t now, uint64_t from)
+{
+	return (double)(now - from) / 1e6;
+}
+
+#endif

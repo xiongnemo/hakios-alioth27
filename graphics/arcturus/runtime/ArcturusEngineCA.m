@@ -4641,6 +4641,7 @@ hm_trace_surface_use(ArcturusTexture *texture, const char *where)
 
 static bool hm_archive;
 static bool hm_apple3;
+static bool hm_cam_raw;
 static bool hm_nocopy;     /* metal_nocopy */
 static bool hm_upload_ro;  /* metal_upload_ro */
 static bool hm_upload_view; /* metal_upload_view */
@@ -4809,6 +4810,10 @@ hm_device_policy(uint32_t chip)
 				    !setenv("ARCTURUS_ENGINE_RECIPE_AIR", name, 1))
 					hm_print("metal-recipe: private A1 inputs for %s (RAM only)\n", name);
 			}
+			const char *camMode = NULL;
+			size_t camLength = 0;
+			hm_cam_raw = chip == 0x06050002u && name && !strcmp(name, "cameracaptured") &&
+			    hm_device_option(args, "cam_gpu", &camMode, &camLength) && camMode && camLength == 1 && *camMode == '1';
 			hm_nocopy = hm_nocopy_requested(chip, name, args);
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);
@@ -5469,6 +5474,28 @@ hm_print_callers(const char *what)
 		memcpy([buffer contents], bytes, length);
 	}
 	return buffer;
+}
+
+/* IMX582 lease. Do not call the public no-copy API: its fallback copies
+ * the RAW image and a shader binding can promote an upload to a new BO.
+ * The last page is partial, so hostBo requests read-only on the FIRST
+ * attempt. The texture retains that BO. The caller owns the lease until
+ * completion. This selector never promotes or retries with copied data. */
+- (id)newHakiosRAW10Texture:(const void *)raw length:(NSUInteger)bytes
+{
+	if (!hm_cam_raw || !raw || ((uintptr_t)raw & 16383u) || bytes != 5008u * 3000u) return nil;
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+	    width:5008 height:750 mipmapped:NO];
+	desc.usage = MTLTextureUsageShaderRead;
+	if (!desc) return nil;
+	int ro = 0;
+	arcturus_engine_buffer *b = arcturus_engine_buffer_new_upload(_gpu, (void *)raw, bytes, NULL, NULL, &ro);
+	if (!b) return nil;
+	arcturus_engine_texture *rawView = ro ? arcturus_engine_texture_new_buffer(b, MTLTextureType2D, MTLPixelFormatR32Uint,
+	    5008, 750, MTLTextureUsageShaderRead, 0, 4u * 5008u) : NULL;
+	arcturus_engine_buffer_free(b);
+	if (!rawView) return nil;
+	return [[ArcturusTexture alloc] initWithHakiosDevice:self texture:rawView descriptor:desc usage:MTLTextureUsageShaderRead];
 }
 
 /* Boot-arg metal_nocopy (=0 to disable, =NAME to restrict on A650): the application's own pages are the buffer, as Metal
@@ -9946,6 +9973,16 @@ hm_touch_lat_on(void)
 	[_error release];
 	[_queue release];
 	[super dealloc];
+}
+
+/* An ordinary command may complete after omitting refused work. The
+ * camera must decide before commit whether it needs its CPU path. */
+- (BOOL)hakiosCameraDispatchReady
+{
+	if (!hm_cam_raw || !_cb) return NO;
+	unsigned dispatched = 0;
+	arcturus_engine_cb_counts(_cb, NULL, NULL, &dispatched, NULL, NULL);
+	return dispatched == 1 && !arcturus_engine_cb_skipped(_cb, NULL) && !*arcturus_engine_cb_error(_cb);
 }
 
 - (arcturus_engine_cb *)hakiosCommandBuffer { return _cb; }
