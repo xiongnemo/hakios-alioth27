@@ -1,6 +1,7 @@
 #!/bin/bash
 # The firmware the K40's drivers load, copied from the phone's own Android into the places darwin/userland/root26-darwin.sh
-# reads: the GPU's, the audio and sensor DSPs', the amplifiers' tuning, Wi-Fi's, Bluetooth's, the vibration motor's.
+# reads: the GPU's, the audio and sensor DSPs', the amplifiers' tuning, Wi-Fi's, Bluetooth's, the vibration motor's, the
+# video unit's.
 #
 #   darwin/tools/pull-alioth-firmware.sh [DIRECTORY]      (default firmware/alioth; ADB=FILE, SERIAL=... for one phone of several)
 #
@@ -70,6 +71,8 @@ grab "$FW/cs35l41" "find /vendor/firmware -maxdepth 1 -name 'cs35l41-dsp1-spk-pr
 	echo "  none: the speakers stay without their tuning" >&2
 echo "the vibration motor"
 grab "$FW" "ls /vendor/firmware/aw8697_haptic.bin" || echo "  none: no vibration" >&2
+echo "the video unit"
+grab "$FW" "find /vendor/firmware_mnt/image -maxdepth 1 -name 'venus.*'" || echo "  none: venus_step=1 is as far as it goes" >&2
 echo "Wi-Fi"
 grab "$FW/qca6390" "for d in /vendor/firmware_mnt/image/qca6390 /vendor/firmware/qca6390; do for f in amss20.bin m3.bin regdb.bin \
 	bd_k11a.elf; do [ -f \$d/\$f ] && echo \$d/\$f; done; done" || echo "  no qca6390/: no Wi-Fi" >&2

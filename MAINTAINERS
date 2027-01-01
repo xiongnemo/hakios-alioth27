@@ -594,6 +594,16 @@ F:	Documentation/examples/
 T:	Documentation/examples/example_led_test.c
 D:	Documentation/writing-a-driver.md
 
+THE VIDEO UNIT
+F:	drivers/board/venus.c
+F:	drivers/board/venus_hfi.h
+F:	drivers/board/venus_encode.h
+F:	tools/venus-stream.py
+T:	workbench/venus_hfi_test.c
+T:	workbench/venus_driver_test.c
+T:	workbench/tools_test.py
+K:	venus; venus=, venus_step=
+
 THERMAL
 F:	drivers/board/thermal.c
 F:	drivers/board/thermal_core.h

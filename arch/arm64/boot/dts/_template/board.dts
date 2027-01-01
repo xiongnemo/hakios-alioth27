@@ -21,6 +21,8 @@
 	// and spmi { } in the SoC file
 	// slpi            the sensor DSP of an SM8250 (slpi=1 sensors=1 slpi_step=1 looks); needs slpi { }, and rpmh { },
 	// ipc { } and smmu { } in the SoC file
+	// venus           the video unit of an SM8250, in steps (venus=1 venus_step=1 reads its version); needs venus { }, and
+	// video { }, clocks { }, rpmh { } and smmu { } in the SoC file
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
 	// display-scan    a command-mode panel: frames are written ahead of its readout, read from the DSI
 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
@@ -84,6 +86,13 @@
 		// firmware = "fw";             // the root's directory with the DSP's image (slpi.mdt and its parts)
 		// memory = <0x88c00000>;       // its reserved memory: the reserved-memory node pil_slpi_region
 		// memory-size = <0x02f00000>;
+	// };
+
+	// The video unit's firmware, for the feature "venus" (board/venus.c): so far on one phone alone, the alioth.
+	// venus {
+		// firmware = "fw";             // the root's directory with its image (venus.mdt and its parts)
+		// memory = <0x86e00000>;       // its reserved memory: the reserved-memory node pil_video_region
+		// memory-size = <0x00500000>;
 	// };
 
 	// The fuel gauge of the charger's PMIC, for the feature "battery-fg-gen4": a phone whose tree has a qcom,fg-gen4

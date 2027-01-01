@@ -79,7 +79,15 @@
 		                                // remoteproc node); for "wifi-qca6390" the device's on the PCIe port, mask 0
 		                                // (its iommu-map: the entry for 0x100, bus 1)
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+		// venus-stream = <0x2100 0x400>; // for "venus": the video unit's plain one (the iommus of its non_secure_cb)
 		// modem-stream = <0x1d01 0x0>; // for "modem-sdx55": the modem's on its PCIe port (its iommu-map: the entry for 0x100)
+	};
+
+	// The video unit, for the feature "venus": an SM8250's. What its driver switches in the two clock controllers is the
+	// driver's.
+	video {
+		core = <0x0aa00000>;            // qcom,vidc@aa00000
+		clocks = <0x0abf0000>;          // qcom,videocc@abf0000
 	};
 
 	// The PCIe port the Wi-Fi radio is behind, for the feature "wifi-qca6390" (board/qca6390_pcie.h): the SM8250's

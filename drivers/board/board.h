@@ -84,6 +84,8 @@ enum {
 	HAKIOS_HAS_BATTERY_FG_GEN4 = 1u << 23,  /* the battery through the fuel gauge of a PM8150B, over SPMI (board/fuel_gauge.c) */
 	HAKIOS_HAS_MODEM_SDX55     = 1ull << 32, /* an SDX55 modem of its own behind one of the SoC's PCIe ports (soc: pcie-modem { }),
 	                                         * wired as the board's modem { } says: its GNSS receiver (board/sdx55.c) */
+	HAKIOS_HAS_VENUS           = 1ull << 33, /* the video unit of an SM8250, an encoder and decoder (soc: video { }, board: venus { };
+	                                         * board/venus.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -219,7 +221,7 @@ struct hakios_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], modem_stream[2];
+		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], modem_stream[2], venus_stream[2];
 	} smmu;
 
 	/* the PCIe port the Wi-Fi radio is behind (soc: pcie { }), and the one an external modem is (soc: pcie-modem { }) */
@@ -443,6 +445,17 @@ struct hakios_board {
 		const char *firmware;
 		uint32_t memory, memory_size;
 	} slpi;
+
+	/* the video unit (soc: video { }): its registers, and its clock controller's */
+	struct {
+		uint32_t core, clocks;
+	} video;
+
+	/* ... and its firmware (board: venus { }): the root's directory with it (venus.mdt and its parts), the memory reserved for it */
+	struct {
+		const char *firmware;
+		uint32_t memory, memory_size;
+	} venus;
 
 	/* the audio DSP (board: adsp { }) */
 	struct {

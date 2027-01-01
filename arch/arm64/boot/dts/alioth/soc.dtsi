@@ -78,6 +78,13 @@
 		csiphy1 = <0x0ac6c000>;
 	};
 
+	// The video unit ("Venus", IRIS2: qcom,vidc@aa00000) and its clock controller (qcom,videocc@abf0000), for the feature
+	// "venus". What else its driver switches, in GCC too, is Linux's (board/venus.c says from where).
+	video {
+		core = <0x0aa00000>;
+		clocks = <0x0abf0000>;
+	};
+
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {
@@ -87,6 +94,7 @@
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 		wifi-stream = <0x1c01 0x0>;     // for "wifi-qca6390": the device behind PCIe port 0 (iommu-map <0x100 .. 0x1c01 1>)
 		modem-stream = <0x1d01 0x0>;    // for "modem-sdx55": the device behind PCIe port 2 (iommu-map <0x100 .. 0x1d01 1>)
+		venus-stream = <0x2100 0x400>;  // for "venus": the video unit's plain one (kona-vidc.dtsi, non_secure_cb)
 	};
 
 	// The first PCIe port (pcie@1c00000), which the Wi-Fi radio is behind, for the feature "wifi-qca6390". The addresses are

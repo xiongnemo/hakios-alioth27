@@ -14,6 +14,11 @@
 
 #include "rpmh.h"
 
+/* who asks, in the log: the camera, or a driver of another multimedia block that includes this and says so first */
+#ifndef KONA_NOM_WHO
+#define KONA_NOM_WHO "camera: alioth"
+#endif
+
 enum { KONA_MMCX = 0x30080, KONA_MX = 0x30010, KONA_ACTIVE1 = 0x2a0 };
 static bool kona_nom_attempted, kona_nom_taken;
 
@@ -150,7 +155,7 @@ kona_ife_votes(void)
 	if (leaving || !rsc || RSC_PHYS != 0x18220000 || RSC_TCS_BASE != 0xd00 ||
 	    CMD_DB_PHYS != 0x80860000 || CMD_DB_SIZE != 0x20000 || !kona_nom_table(levels) ||
 	    rd(rsc) != 0x20000 || rd(rsc + 4) != 0x4010100 || rd(rsc + 0xc) != 0x800c8104u) {
-		say("camera: alioth: NOM refused (DRV2 or ARC table)\n");
+		say(KONA_NOM_WHO ": NOM refused (DRV2 or ARC table)\n");
 		return false;
 	}
 	hakios_rpmh_lock();
@@ -162,7 +167,7 @@ kona_ife_votes(void)
 	const char *error = kona_nom_send(levels);
 	kona_nom_taken = !error;
 	hakios_rpmh_unlock();
-	say("camera: alioth: NOM mmcx=%u mx=%u %s (shared votes held until reset)\n",
+	say(KONA_NOM_WHO ": NOM mmcx=%u mx=%u %s (shared votes held until reset)\n",
 	    levels[0], levels[1], error ? error : "acknowledged");
 	return !error && !leaving;
 }

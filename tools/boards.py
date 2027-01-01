@@ -109,7 +109,8 @@ SOC_SCHEMA = {
                'tsens': (int, False)},
     'pins': {'tlmm': (int, True), 'tiles': ([int], False), 'tile_of': ([int], False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
-             'camera_stream': ([int], False), 'modem_stream': ([int], False)},
+             'camera_stream': ([int], False), 'modem_stream': ([int], False), 'venus_stream': ([int], False)},
+    'video': {'core': (int, True), 'clocks': (int, True)},
     'pcie': PCIE_PORT, 'pcie_modem': PCIE_PORT,
     'camera_kona': {'camcc': (int, True), 'ife_lite0': (int, True), 'csiphy1': (int, True)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
@@ -183,6 +184,7 @@ BOARD_SCHEMA = {
     'fuel_gauge': {'charge': (int, True), 'info': (int, True), 'charger': (int, True), 'usb': (int, True),
                    'name': (str, False)},
     'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
+    'venus': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False), 'glink_queue': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'firmware_prefix': (str, False),
@@ -231,11 +233,12 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'slpi': ('rpmh', 'ipc', 'smmu'), 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'),
                  'wifi-qca6390': ('pcie', 'clocks', 'rpmh', 'pins', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'modem-sdx55': ('pcie_modem', 'clocks', 'rpmh', 'pins', 'spmi', 'smmu'),
+                 'venus': ('video', 'clocks', 'rpmh', 'smmu'),
                  'bluetooth-qca6390': ('pins', 'clocks', 'rpmh'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'wifi-qca6390': 'wifi_stream',
-             'camera-sm7325': 'camera_stream', 'modem-sdx55': 'modem_stream'}
+             'camera-sm7325': 'camera_stream', 'modem-sdx55': 'modem_stream', 'venus': 'venus_stream'}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm8150l', 'camera-sm7325', 'modem-sdx55')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
@@ -271,6 +274,7 @@ FEATURE_BOOTARGS = {
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
     'modem-sdx55': 'mdm=1 looks; mdm=2 to 6 goes on by steps, to the modem\'s services; mdm=7 is its GNSS receiver for Darwin',
+    'venus': 'venus=1 venus_step=1 powers the video unit and reads its version; venus_step=2 and up starts its firmware and speaks to it',
     'bluetooth-qca6390': 'bt_step=1..5 from survey to temporary firmware. '
                          'Experimental H4BC with bt=2 bt_handoff=1 bt_rx_byte=1 touchscreen=0 wifi=0',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
@@ -278,7 +282,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'nfc', 'ir', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm8150l': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'venus': 'venus', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm8150l': 'torch',
                           'battery-fg-gen4': 'fuel_gauge',
                           'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'nfc-sn100': 'nfc', 'ir-geni-spi': 'ir', 'modem-sdx55': 'modem', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
@@ -712,10 +716,13 @@ def load_soc(path, problems):
                          'both or neither')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
-        for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'modem_stream'):
+        for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'modem_stream', 'venus_stream'):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
+    video = data.get('video')
+    if isinstance(video, dict) and any(not isinstance(video.get(key), int) or video[key] <= 0 or video[key] & 0xffff for key in ('core', 'clocks')):
+        problems.add(f'{shown(path)} [video]', 'core and clocks are where the unit\'s registers and its clock controller\'s begin')
     for section in ('pcie', 'pcie_modem'):
         port = data.get(section)
         if not isinstance(port, dict) or not all(isinstance(port.get(key), kind) for key, kind in
@@ -997,13 +1004,15 @@ def load(problems=None):
                                                         "peripheral's registers (0x240: slave 2, registers 0x4000)")
             if len(set(blocks.values())) != len(blocks):
                 problems.add(f'{rel} [fuel_gauge]', 'charge, info, charger and usb are four peripherals')
-        slpi = data.get('slpi')
-        if slpi is not None:
-            base, size = slpi['memory'], slpi['memory_size']
+        for section in ('slpi', 'venus'):
+            image = data.get(section)
+            if image is None:
+                continue
+            base, size = image['memory'], image['memory_size']
             if base <= 0 or size <= 0 or (base | size) & 0x3fff or base + size > 1 << 32:
-                problems.add(f'{rel} [slpi]', 'memory and memory_size: a nonempty reservation on 16K pages below 4 GB')
-            if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]*', slpi['firmware']):
-                problems.add(f'{rel} [slpi]', 'firmware: one directory name at the root')
+                problems.add(f'{rel} [{section}]', 'memory and memory_size: a nonempty reservation on 16K pages below 4 GB')
+            if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]*', image['firmware']):
+                problems.add(f'{rel} [{section}]', 'firmware: one directory name at the root')
         adsp = data.get('adsp')
         if adsp is not None:
             if adsp['memory_size'] == 0 or adsp['memory_size'] & 0xfff:
@@ -1365,8 +1374,10 @@ def table_text(socs, boards):
                     '\t\t},']
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
-                              for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'modem_stream') if key in soc['smmu'])
+                              for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'modem_stream', 'venus_stream') if key in soc['smmu'])
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
+        if 'video' in soc:
+            out.append(f'\t\t.video = {{ .core = {soc["video"]["core"]:#010x}, .clocks = {soc["video"]["clocks"]:#010x} }},')
         for section in ('pcie', 'pcie_modem'):
             port = soc.get(section)
             if not port:
@@ -1513,10 +1524,11 @@ def table_text(socs, boards):
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
-        slpi = board.get('slpi')
-        if slpi:
-            out.append(f'\t\t.slpi = {{ .firmware = {c_string(slpi["firmware"])}, .memory = {slpi["memory"]:#010x}, '
-                       f'.memory_size = {slpi["memory_size"]:#010x} }},')
+        for section in ('slpi', 'venus'):
+            image = board.get(section)
+            if image:
+                out.append(f'\t\t.{section} = {{ .firmware = {c_string(image["firmware"])}, .memory = {image["memory"]:#010x}, '
+                           f'.memory_size = {image["memory_size"]:#010x} }},')
         adsp = board.get('adsp')
         if adsp:
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
