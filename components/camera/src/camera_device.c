@@ -1153,6 +1153,13 @@ preview4_requested(const char *args)
 	return preview_option(args, "cam_isp4", 1) != 0;
 }
 
+/*
+ * Boot-arg camera_card=1 (tests, off): in place of each moving picture a card with nothing darker than a third of white,
+ * sixteen shades in squares of 64 and a white bar that moves on with every frame. What is black in the viewfinder then was
+ * lost on the way to the screen, in any light, and a picture drawn from two frames shows two bars. The photograph stays.
+ */
+static bool test_card;
+
 static void
 live_policy(struct stream *s, struct fmt formats[FORMATS])
 {
@@ -1163,6 +1170,8 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 #endif
 	s->preview4 = preview4_requested(args);
 	s->ae30 = preview_option(args, "cam_ae30", 2);
+	test_card = preview_option(args, "camera_card", 1) != 0;
+	if (test_card) say("camera_card=1: a test card in place of the moving picture");
 	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
 	 * Keep the sensor, cadence and both FES scalers. Give the graph
 	 * Photo's 4:3 crop for StillImage and GDC before it builds pools.
@@ -1453,6 +1462,24 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
+static void
+draw_card(CVPixelBufferRef pb, uint32_t width, uint32_t height, uint64_t frame)
+{
+	const uint32_t bar = (uint32_t)(frame * 48 % width);
+
+	for (uint32_t y = 0; y < height; y++) {
+		uint8_t *row = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0) + y * CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+		for (uint32_t x = 0; x < width; x += 64) {
+			memset(row + x, (int)(90 + 8 * ((x / 64 + 5 * (y / 64)) % 16)), width - x < 64 ? width - x : 64);
+		}
+		memset(row + bar, 250, width - bar < 48 ? width - bar : 48);
+	}
+	for (uint32_t y = 0; y < (height + 1) / 2; y++) {
+		memset((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1) + y * CVPixelBufferGetBytesPerRowOfPlane(pb, 1), 128,
+		    (width + 1) / 2 * 2);
+	}
+}
+
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
@@ -1549,6 +1576,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		}
 		say("%s: %ux%u made of every pixel in %.0f ms", out->name, width, height,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
+	}
+	if (test_card && !job.still && pf != PF_BGRA) {
+		draw_card(pb, width, height, out->delivered);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 0);
 	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
