@@ -1269,7 +1269,8 @@ private:
     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
     uint32_t privatePerFiber_[2] = {0, 0};
     uint32_t id_;
-    std::mutex lock_;
+    std::mutex order_;   // submit() alone, before lock_ and over the kernel's call: commits one at a time, in order
+    std::mutex lock_;    // never held over a call that may sleep for the GPU
     std::shared_ptr<samemap::Window> sameWindows_[2];
     std::shared_ptr<samemap::Cache> sameCache_;
     uint64_t sameSerial_ = 0;

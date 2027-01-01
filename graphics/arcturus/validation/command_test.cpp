@@ -2,7 +2,9 @@
 // completion, the states, and the refusals.
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <future>
 #include <random>
 #include <thread>
 
@@ -523,6 +525,79 @@ TEST(handlers_run_in_commit_order_while_the_gpu_is_behind) {
     CHECK(inOrder);
     auto* p = static_cast<uint8_t*>(b->contents());
     CHECK_EQ(p[4 * 39], 39);
+}
+
+// The kernel keeps an application's submission until its last one is done (gpu_fair_ms). Meanwhile what is done already
+// has to be told, and the next buffer can be begun.
+TEST(a_submission_kept_by_the_kernel_keeps_nobody_else) {
+    struct Keeps : FakeGpu {
+        Keeps() : FakeGpu(true) {}
+        std::mutex m;
+        std::condition_variable c;
+        unsigned seen = 0;
+        bool kept = false, go = false;
+        int call(uint32_t request, void* data, size_t bytes) override {
+            if (request == kGemSubmit) {
+                std::unique_lock<std::mutex> g(m);
+                if (++seen == 3) {
+                    kept = true;
+                    c.notify_all();
+                    c.wait(g, [this] { return go; });
+                }
+            }
+            return FakeGpu::call(request, data, bytes);
+        }
+    };
+    auto transport = std::make_unique<Keeps>();
+    auto& k = *transport;
+    Gpu gpu(std::move(transport));
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    auto b = newBuffer(gpu, 4096, &why);
+    std::mutex m;
+    std::vector<int> told;
+    std::shared_ptr<CommandBuffer> cb[4];
+    auto make = [&](int i) {
+        cb[i] = queue->commandBuffer();
+        cb[i]->fill(*b, 4 * i, 4, uint8_t(i + 1));
+        cb[i]->addCompletedHandler([&, i](CommandBuffer&) {
+            std::lock_guard<std::mutex> g(m);
+            told.push_back(i);
+        });
+    };
+    k.pause();
+    for (int i = 0; i < 4; i++) make(i);
+    cb[0]->commit();
+    cb[1]->commit();
+    std::thread third([&] { cb[2]->commit(); });
+    {
+        std::unique_lock<std::mutex> g(k.m);
+        k.c.wait(g, [&] { return k.kept; });
+    }
+    std::thread fourth([&] { cb[3]->commit(); });   // behind the third, whatever the kernel does
+    k.resume();
+    auto within = [](auto what) {
+        for (int i = 0; i < 3000 && !what(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return what();
+    };
+    CHECK(within([&] { return cb[1]->status() == CommandBuffer::kCompleted; }));
+    CHECK(within([&] { std::lock_guard<std::mutex> g(m); return told == (std::vector<int>{0, 1}); }));
+    auto begun = std::async(std::launch::async, [&] { return queue->commandBuffer(); });
+    CHECK(begun.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    CHECK(cb[2]->status() < CommandBuffer::kScheduled && cb[3]->status() < CommandBuffer::kScheduled);
+    {
+        std::lock_guard<std::mutex> g(k.m);
+        k.go = true;
+    }
+    k.c.notify_all();
+    third.join();
+    fourth.join();
+    begun.get();
+    for (auto& c : cb) c->waitUntilCompleted();
+    CHECK((told == std::vector<int>{0, 1, 2, 3}));
+    for (int i = 0; i < 4; i++) CHECK_EQ(static_cast<uint8_t*>(b->contents())[4 * i], i + 1);
+    for (auto& c : cb) c.reset();
+    queue.reset();
 }
 
 TEST(command_memory_is_used_again) {
