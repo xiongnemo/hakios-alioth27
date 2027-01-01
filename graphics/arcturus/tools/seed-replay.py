@@ -27,11 +27,12 @@ def require(ok, why):
 def add_profile(parser):
     parser.add_argument('--apple3', choices=('0', '1'), help='override the worker Apple3 setting')
     parser.add_argument('--icb-gpu', choices=('0', '1'), help='override the worker GPU ICB setting')
+    parser.add_argument('--isam-ssbo', choices=('0', '1'), help='override the worker read-only buffer setting')
 
 
 def worker(args):
     cmd = [args.host]
-    for key, value in (('--apple3', args.apple3), ('--icb-gpu', args.icb_gpu)):
+    for key, value in (('--apple3', args.apple3), ('--icb-gpu', args.icb_gpu), ('--isam-ssbo', args.isam_ssbo)):
         if value is not None:
             cmd.extend([key, value])
     return cmd
@@ -371,7 +372,74 @@ def compare(old, new, key, inserted=None, layouts=None):
     return '+'.join(changes) or 'identical'
 
 
+def compiled(host, protocol, scratch):
+    """One request through one worker: (file name, record), or the word for why there is none."""
+    with tempfile.TemporaryDirectory(dir=scratch) as one:
+        try:
+            name = run(host, 'emit', one, stdin=protocol).strip()
+        except subprocess.CalledProcessError as e:
+            return 'unreadable' if e.returncode == 5 else 'compile_failed'
+        except subprocess.SubprocessError:
+            return 'compile_failed'
+        require(NAME.fullmatch(name), 'worker output name')
+        path = Path(one)/name
+        require(path.is_file(), 'worker output missing')
+        return name, path.read_bytes()
+
+
+def admitted(verdict):
+    return verdict == 'identical' or verdict.startswith('changed:')
+
+
+def changes(old, new, key, inserted, layouts, known):
+    """What a newer compiler made otherwise, in words, for the count. It admits nothing and refuses only a record that
+    is not one: after another change of the record's layout (KNOWN false) the descriptors are not compared."""
+    if old == new:
+        return 'identical'
+    if '-fold-' in key:
+        return 'changed:mask'
+    _, code, trailer, _ = pieces(old, key, layouts[0])
+    _, new_code, new_trailer, _ = pieces(new, key, layouts[1])
+    if known:
+        try:
+            verdict = compare(old, new, key, inserted, layouts)
+            return verdict if verdict == 'identical' else 'changed:'+verdict
+        except ReplayRefusal:
+            pass
+    return 'changed:'+'+'.join(['layout'] + [n for n, x, y in (('words', code, new_code), ('trailer', trailer, new_trailer)) if x != y])
+
+
+def prove(args, key, protocol, reference, made, layouts, known, scratch):
+    """The gate for a compiler newer than the capture's.
+
+    The comparison with the phone is there to show that this PC compiles as the phone does. The capture's own compiler
+    shows it, program by program: built here (args.source), it has to make the phone's record again, every byte of it.
+    Then bitcode, constants, links and options of the request are the phone's, and what the newer compiler makes of the
+    same request here is what it would make there, as long as nothing in it depends on the machine. So it compiles the
+    request a second time under other conditions (seed-host.cpp: disturb) and has to come to the same bytes. args.second,
+    when given, is a worker on another build of Mesa: the order in which a C compiler evaluates arguments decides the
+    order of the instructions, the phone's is clang's, and with a GCC's nearly half of all records are others. A
+    difference between the old record and the new one is what the newer compiler was written for, and no reason to leave
+    the program out.
+    """
+    if compiled(args.source, protocol, scratch) != (key, reference):
+        return 'unproved'
+    if compiled([*getattr(args, 'second', args.host), '--disturb', '1'], protocol, scratch) != made:
+        return 'unsteady'
+    return changes(reference, made[1], key, getattr(args, 'inserted', None), layouts, known)
+
+
 def replay(args, generation):
+    results, stats = replay_all(args, generation)
+    if args.report:
+        with args.report.open('x') as report:
+            json.dump({key: verdict for key, (verdict, *_) in results.items()}, report, sort_keys=True, indent=1)
+    print(json.dumps(stats, sort_keys=True))
+    return sum(n for verdict, n in stats.items() if not admitted(verdict)) > getattr(args, 'leave', 0)
+
+
+def replay_all(args, generation):
+    """Every request of the recipe through the worker, the admitted records into args.out. {key: (verdict, name, sha256)}"""
     recipe = json.loads(args.recipe.read_text())
     require(recipe['format'] == 1 and recipe['entries'], 'empty or unknown format')
     oldgen = recipe['generation']
@@ -386,6 +454,13 @@ def replay(args, generation):
         p = source(args, lib)
         require(digest(p) == expected, 'library changed')
         libraries[lib] = p
+    origin, known = getattr(args, 'source', None), True
+    if layouts and layouts[0] != layouts[1]:
+        try:
+            run(args.host, 'span')
+        except subprocess.CalledProcessError:
+            require(origin, 'unknown layout of the new fields')
+            known = False
     stats, results = Counter(), {}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent) as scratch:
@@ -402,35 +477,27 @@ def replay(args, generation):
                     require(hashlib.sha256(f.read(size)).hexdigest() == sha, 'module changed')
                 spans.append((path, off, size))
             protocol = encode(row, spans)
-            with tempfile.TemporaryDirectory(dir=scratch) as one:
-                try:
-                    name = run(args.host, 'emit', one, stdin=protocol).strip()
-                except subprocess.SubprocessError:
-                    results[key] = 'compile_failed'
-                    stats['compile_failed'] += 1
-                    continue
-                require(NAME.fullmatch(name) and name.startswith(generation+'-'), 'worker output name')
-                require(oldgen != generation or name == key, 'key mismatch')
-                new = Path(one)/name
-                require(new.is_file(), 'worker output missing')
-                category = 'unverified'
-                if args.reference:
-                    old = local(args.reference.resolve(), key)
-                    category = compare(old.read_bytes(), new.read_bytes(), key, getattr(args, 'inserted', None), layouts)
-                stats[category] += 1
-                results[key] = category
-                if category == 'identical' or (not args.reference and args.candidates):
-                    dest = target/name
-                    require(not dest.exists() or dest.read_bytes() == new.read_bytes(), 'conflicting results')
-                    if not dest.exists():
-                        new.rename(dest)
-        if args.report:
-            with args.report.open('x') as report:
-                json.dump(results, report, sort_keys=True, indent=1)
+            made = compiled(args.host, protocol, scratch)
+            if isinstance(made, str):
+                results[key] = (made, None, None)
+                stats[made] += 1
+                continue
+            name, record = made
+            require(name.startswith(generation+'-'), 'worker output name')
+            require(oldgen != generation or name == key, 'key mismatch')
+            verdict = 'unverified'
+            if args.reference:
+                old = local(args.reference.resolve(), key).read_bytes()
+                verdict = (prove(args, key, protocol, old, made, layouts, known, scratch) if origin else
+                           compare(old, record, key, getattr(args, 'inserted', None), layouts))
+            stats[verdict] += 1
+            results[key] = (verdict, name, hashlib.sha256(record).hexdigest())
+            if admitted(verdict) or (not args.reference and args.candidates):
+                dest = target/name
+                require(not dest.exists() or dest.read_bytes() == record, 'conflicting results')
+                dest.write_bytes(record)
         target.rename(args.out)
-    print(json.dumps(stats, sort_keys=True))
-    return len(results)-stats['identical'] > getattr(args, 'leave', 0)
-
+    return results, stats
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

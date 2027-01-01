@@ -2,11 +2,61 @@
 // Linux host only. Share the engine's real keys, compiler and serializers.
 #include "seed-compiler.inc"
 #include "arcturus-engine/metallib.hpp"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
+#include <malloc.h>
 #include <sstream>
+
+// What a second machine may do otherwise with the same program. --disturb 1 compiles a request under other conditions:
+// whatever memory nobody initialised holds another value, blocks lie elsewhere, and a list handed to the C library's
+// sort comes in backwards, so that elements its comparison calls equal leave it in another order (glibc keeps their
+// order, Apple's library promises nothing). A record that changes with any of it cannot stand for the phone's.
+namespace {
+bool disturbed = false;
+
+template <class Compare> void sortElements(void* base, size_t n, size_t size, Compare compare) {
+    if (n < 2 || !size) return;
+    auto at = static_cast<char*>(base);
+    const std::vector<char> from(at, at + n * size);
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = disturbed ? n - 1 - i : i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return compare(&from[a * size], &from[b * size]) < 0;
+    });
+    for (size_t i = 0; i < n; ++i) memcpy(at + i * size, &from[order[i] * size], size);
+}
+
+constexpr int kGarbage = 0x5b;   // (glibc hands out memory filled with its complement)
+
+__attribute__((noinline)) void soilStack() {
+    char space[4 << 20];
+    memset(space, kGarbage, sizeof space);
+    __asm__ volatile("" : : "r"(space) : "memory");
+}
+
+void disturb() {
+    disturbed = true;
+    mallopt(M_PERTURB, kGarbage);
+    mallopt(M_MMAP_THRESHOLD, 4096);
+    for (unsigned i = 0; i < 200; ++i) {
+        void* p = malloc(16 + 40 * i);
+        __asm__ volatile("" : : "r"(p) : "memory");
+        if (i % 3) free(p);
+    }
+    soilStack();
+}
+}
+// The linker prefers these to the library's: every sort of Mesa's passes comes here.
+extern "C" void qsort(void* base, size_t n, size_t size, int (*compare)(const void*, const void*)) {
+    sortElements(base, n, size, compare);
+}
+extern "C" void qsort_r(void* base, size_t n, size_t size, int (*compare)(const void*, const void*, void*), void* arg) {
+    sortElements(base, n, size, [&](const void* a, const void* b) { return compare(a, b, arg); });
+}
 
 namespace arcturus::engine {
 namespace {
@@ -142,6 +192,8 @@ int replay(bool generate, const char* dir) {
         KnownBuffer *k=b.bytes.empty()?nullptr:&b;
         name=stageCacheName(p,n,c,ibo,k,samples);
         if (generate && !compileStage(p,n,&why,c,ibo,k,samples)) return 3;
+        // (the engine must take its own record back: one it refuses is compiled on the phone every time)
+        if (generate && !stageCacheLoad(dir+name,false)) return 5;
     } else if (kind=="K") {
         bool split=number(in,1), has=number(in,1);
         KernelStageInput desc;
@@ -160,6 +212,7 @@ int replay(bool generate, const char* dir) {
         StageInScope inputs(has?&desc:nullptr);
         name=kernelCacheName(p,n,c,has?&desc:nullptr,split);
         if (generate && !compileAir(p,n,&why,c,split)) return 3;
+        if (generate && !kernelCacheLoad(dir+name,false,split)) return 5;
     } else if (kind=="F") {
         uint32_t binding=number(in,255),length=number(in,256);
         if (!length) return 2;
@@ -200,12 +253,34 @@ int describe() {
     }
     return 0;
 }
+// Whether the fields the strict comparison leaves out (seed-replay.py: normalized) are where it takes them to be.
+// Nothing else depends on the layout of Kernel: a later engine may add to it.
+constexpr bool strictSpan() {
+#if SEED_HAS_ISAM && SEED_HAS_BYTES
+    return offsetof(Kernel, isamBuffer) == 1056 && sizeof(Kernel::isamBuffer) == 32 && offsetof(Kernel, byteSlots) == 1088 &&
+           sizeof(Kernel) == 1096 && offsetof(Stage, k) == 0;
+#elif SEED_HAS_ISAM
+    return offsetof(Kernel, isamBuffer) == 1056 && sizeof(Kernel) == 1088 && offsetof(Stage, k) == 0;
+#else
+    return true;
+#endif
+}
+// A test worker shows what --disturb does to equal elements and to memory nobody wrote.
+int disturbTest() {
+    int v[] = {20, 10, 21, 11};
+    qsort(v, 4, sizeof v[0], [](const void* a, const void* b) { return *(const int*)a / 10 - *(const int*)b / 10; });
+    auto p = static_cast<volatile unsigned char*>(malloc(200));
+    printf("%d %d %d %d %02x\n", v[0], v[1], v[2], v[3], p[100]);
+    return 0;
+}
 int command(int argc, char** argv) {
     const std::string op=argc>1?argv[1]:"";
     if (op=="info") {
         printf("%08x %s %zu %zu %zu %zu\n",stageCacheGen(),compilerBuild(),sizeof(Stage),sizeof(Kernel),sizeof(CompiledKernel),sizeof(Sampler));
         return 0;
     }
+    if (op=="span" && argc==2) return strictSpan() ? 0 : 4;
+    if (op=="disturb-test" && argc==2 && !strcmp(compilerBuild(), "host-tests-only")) return disturbTest();
     if (op=="describe" && argc==2) return describe();
     if (op=="emit" && argc==3) return replay(true,argv[2]);
     if ((op=="capture-test" || op=="capture-air-test") && argc==3 && !strcmp(compilerBuild(), "host-tests-only")) {
@@ -227,13 +302,9 @@ int command(int argc, char** argv) {
 #define SEED_GPU_ICB 0
 #endif
 int main(int argc,char** argv) {
-    bool apple3 = SEED_APPLE3, icb = SEED_GPU_ICB, seenA = false, seenI = false;
+    bool apple3 = SEED_APPLE3, icb = SEED_GPU_ICB, seenA = false, seenI = false, other = false, seenD = false;
 #if SEED_HAS_ISAM
     bool isam = false, seenS = false;
-    static_assert(offsetof(arcturus::engine::Kernel, isamBuffer) == 1056 &&
-                  sizeof(arcturus::engine::Kernel::isamBuffer) == 32 &&
-                  offsetof(arcturus::engine::Kernel, byteSlots) == 1088 && sizeof(arcturus::engine::Kernel) == 1096 &&
-                  offsetof(arcturus::engine::Stage, k) == 0, "check the replay descriptor span");
 #endif
     while (argc > 1 && !strncmp(argv[1], "--", 2)) {
         if (argc < 3 || (strcmp(argv[2], "1") && strcmp(argv[2], "0"))) return 2;
@@ -243,6 +314,9 @@ int main(int argc,char** argv) {
         } else if (!strcmp(argv[1], "--icb-gpu") && !seenI) {
             icb = argv[2][0] == '1';
             seenI = true;
+        } else if (!strcmp(argv[1], "--disturb") && !seenD) {
+            other = argv[2][0] == '1';
+            seenD = true;
 #if SEED_HAS_ISAM
         } else if (!strcmp(argv[1], "--isam-ssbo") && !seenS) {
             isam = argv[2][0] == '1';
@@ -260,6 +334,7 @@ int main(int argc,char** argv) {
     setenv("ARCTURUS_ENGINE_SPLIT_LOCALS","1",1);
     setenv("ARCTURUS_ENGINE_LISTING","0",1);
     setenv("ARCTURUS_ENGINE_CACHE","/dev/null",1);
+    if (other) disturb();
     try { return arcturus::engine::command(argc,argv); }
     catch (...) { return 2; }
 }
