@@ -18,6 +18,7 @@ static struct kona_progress kprog;
 static bool kona_off_error;
 static bool kona_prepare(void);
 static bool kona_prepared;
+static bool kona_take(unsigned sensor);
 
 static bool
 kona_send(const uint8_t *bytes, unsigned n)
@@ -420,6 +421,11 @@ kona_session(void)
 		}
 		kona_prepared = true;
 	}
+	/* (the sensor the reader asked for before its first read: nothing of the last one's runs here) */
+	if (kona_live() && !kona_take(kona_loan.sensor)) {
+		say("camera: alioth: sensor %u cannot be taken\n", kona_loan.sensor);
+		return false;
+	}
 	lck_mtx_lock(&darwin_lock);
 	darwin_frames_done = darwin_given = darwin_writes_late = 0;
 	lck_mtx_unlock(&darwin_lock);
@@ -474,6 +480,32 @@ kona_session(void)
 	return ok && restored && !broken;
 }
 
+/* The module's own PHY, mapped once. They are 0x2000 apart. The board file says where PHY1 is. */
+static bool
+kona_phy_map(void)
+{
+	static vm_offset_t maps[5];
+	const unsigned phy = kona_part->at.phy;
+
+	if (phy >= sizeof(maps) / sizeof(maps[0])) return false;
+	if (!maps[phy]) maps[phy] = ml_io_map(hakios_board()->alioth_camera.csiphy1 - 0x2000 + 0x2000ul * phy, 0x2000);
+	csiphy = maps[phy];
+	return csiphy != 0;
+}
+
+/* The module the next session works on. Only between sessions, when the one
+ * before is down in every step: its supplies, its receiver, its memory. */
+static bool
+kona_take(unsigned sensor)
+{
+	if (sensor >= sensor_count || sensor > 1) return false;
+	if (kona_part == &alioth_cam_parts[sensor] && hw_index == sensor && ctab) return true;
+	if (kprog.last || kprog.quarantine || kona_dma.active || kona_dma.quarantine || ring || page_tables ||
+	    kp.active || darwin_sensor_on || broken || leaving) return false;
+	kona_part = &alioth_cam_parts[sensor];
+	return kona_receiver(kona_part->at.phy, kona_part->at.lanes) && kona_phy_map() && darwin_select(sensor, ~0u);
+}
+
 static bool
 kona_prepare(void)
 {
@@ -499,24 +531,43 @@ kona_prepare(void)
 	ife = ml_io_map(b->alioth_camera.ife_lite0, 0x2200);
 	if (!ife) return false;
 	csid = ife + 0x200;
-	/* (the PHYs are 0x2000 apart; the board file says where PHY1 is) */
-	if (level != 3 && !(csiphy = ml_io_map(b->alioth_camera.csiphy1 - 0x2000 + 0x2000ul * kona_part->at.phy, 0x2000))) return false;
+	if (level != 3 && !kona_phy_map()) return false;
 	return kr.nom && kona_ife_votes();
+}
+
+static void
+kona_describe(unsigned sensor, const struct alioth_cam_part *part)
+{
+	const struct alioth_cam_cell *cell = &part->at;
+	struct sensor_hw *to = &sensors[sensor];
+
+	*to = (struct sensor_hw){
+		.tab = part->tab, .sda = cell->sda, .scl = cell->scl, .reset = cell->reset, .mclk_pin = cell->pin, .csiphy = cell->phy,
+		.regs = REGS_SMIA, .bayer = part->bayer, .pattern_bayer = part->bayer, .exposure = true,
+		.chip = cell->chip, .gain_unity = part->gain_unity, .gain_max = part->gain_max
+	};
+	snprintf(to->name, sizeof(to->name), "%s (%s)", part->name, cell->chip);
+	snprintf(to->bus_name, sizeof(to->bus_name), "CCI %u master %u", cell->cci, cell->master);
 }
 
 static void
 kona_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	kona_part = &alioth_cam_parts[kr.lens];
-	const struct alioth_cam_cell *cell = &kona_part->at;
-	sensors[0] = (struct sensor_hw){
-		.tab = kona_part->tab, .sda = cell->sda, .scl = cell->scl, .reset = cell->reset, .mclk_pin = cell->pin, .csiphy = cell->phy,
-		.regs = REGS_SMIA, .bayer = kona_part->bayer, .pattern_bayer = kona_part->bayer, .exposure = true,
-		.chip = cell->chip, .gain_unity = kona_part->gain_unity, .gain_max = kona_part->gain_max
-	};
-	snprintf(sensors[0].name, sizeof(sensors[0].name), "%s (%s)", kona_part->name, cell->chip);
-	snprintf(sensors[0].bus_name, sizeof(sensors[0].bus_name), "CCI %u master %u", cell->cci, cell->master);
+	kona_describe(0, kona_part);
 	sensor_count = 1;
+	if (kr.front && level == 5) {
+		/* (its file is held against its row now, before anybody may ask for it: without one there is no second sensor) */
+		uint64_t size = 0;
+		const void *file = hakios_wifi_file(alioth_cam_parts[1].tab, &size);
+
+		if (file != NULL && alioth_cam_table_valid(&alioth_cam_parts[1], file, size)) {
+			kona_describe(1, &alioth_cam_parts[1]);
+			sensor_count = 2;
+		} else {
+			say("camera: %s table missing or rejected: no front camera in this run\n", alioth_cam_parts[1].at.chip);
+		}
+	}
 	select_sensor(0);
 	if (level == 5) camdev_make();
 	if (level < 5) wait_ms(20000);

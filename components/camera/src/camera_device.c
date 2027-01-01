@@ -546,7 +546,8 @@ struct stream {
 	unsigned        ae30, gpu_preview;
 	uint64_t        render_wall, render_busy, render_cpu_ns;
 	unsigned        render_four;    /* complete conversions during this timing window */
-	bool            main_only;      /* IMX582 live, no switch or lens motor */
+	bool            kona_live;      /* K40 private service, one leased sensor at a time */
+	bool            switchable;     /* request a module before the first read of every open */
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
@@ -622,7 +623,7 @@ config_entry(const void *key, const void *value, void *dest)
 }
 
 static CFDictionaryRef
-picture_config(struct output *out, CFDictionaryRef request)
+picture_config(struct output *out, CFDictionaryRef request, const char *chip)
 {
 	CFTypeRef pf = CFDictionaryGetValue(request, CFSTR("PixelFormat"));
 	CFTypeRef pool = CFDictionaryGetValue(request, CFSTR("BufferPool"));
@@ -639,7 +640,7 @@ picture_config(struct output *out, CFDictionaryRef request)
 	int64_t selected = format ? format : prior ? prior : provided ? provided : PF_420F;
 	if ((selected != PF_420F && selected != PF_420V && selected != PF_BGRA) ||
 	    (provided && provided != selected)) {
-		say("IMX582 %s: incompatible pixel format %llx pool %llx", out->name, (long long)selected, (long long)provided);
+		say("%s %s: incompatible pixel format %llx pool %llx", chip, out->name, (long long)selected, (long long)provided);
 		return NULL;
 	}
 	CFMutableDictionaryRef config = CFDictionaryCreateMutableCopy(NULL, 0, delta ? out->config : request);
@@ -647,7 +648,7 @@ picture_config(struct output *out, CFDictionaryRef request)
 	if (delta) CFDictionaryApplyFunction(request, config_entry, config);
 	put(config, "PixelFormat", number_i(selected));
 	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 32)
-		say("IMX582 %s: PixelFormat %s -> %c%c%c%c pool=%d", out->name,
+		say("%s %s: PixelFormat %s -> %c%c%c%c pool=%d", chip, out->name,
 		    format ? "explicit" : pf ? "zero" : "absent", (int)(selected >> 24),
 		    (int)(selected >> 16) & 255, (int)(selected >> 8) & 255, (int)selected & 255, !!pool);
 	return config;
@@ -674,7 +675,7 @@ picture_configs(struct stream *s, CFIndex n, const void **keys, const void **val
 		}
 		replace[k] = true;
 		if (CFGetTypeID(values[i]) != CFDictionaryGetTypeID()) continue;
-		next[k] = picture_config(&s->out[k], values[i]);
+		next[k] = picture_config(&s->out[k], values[i], s->camera->front ? "S5K3T2" : "IMX582");
 		if (!next[k]) goto done;
 	}
 	for (int k = 0; k < OUTPUTS; k++) {
@@ -705,7 +706,7 @@ stream_maximum(struct stream *s)
 static unsigned
 preview_cadence(struct stream *s, bool leased)
 {
-	return leased && s->main_only && stream_maximum(s) >= 30 ? s->ae30 : 0;
+	return leased && s->kona_live && stream_maximum(s) >= 30 ? s->ae30 : 0;
 }
 
 static OSStatus
@@ -1000,7 +1001,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		CFDictionaryGetKeysAndValues(value, keys, values);
 #ifdef HAKIOS_IOS27
-		if (configs && s->main_only) {
+		if (configs && s->kona_live) {
 			OSStatus status = picture_configs(s, n, keys, values);
 			free(keys);
 			free(values);
@@ -1055,7 +1056,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * each ask.
 		 */
 		pthread_mutex_lock(&s->lock);
-		if (s->main_only && __atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
+		if (s->kona_live && __atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
 			pthread_mutex_unlock(&s->lock);
 			return ERR_NOT_AVAILABLE;
 		}
@@ -1078,12 +1079,18 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		return 0;
 	}
 	if (key_is(key, "TorchLevel")) {
-		torch_set(s, value);
+		if (!s->switchable) torch_set(s, value);
+		else if (!s->camera->front) {
+			pthread_mutex_lock(&s->lock);
+			if (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) torch_set(s, value);
+			pthread_mutex_unlock(&s->lock);
+		}
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 	    key_is(key, "PeakTrackingFocusNow") || key_is(key, "LockAFNow") || key_is(key, "ManualFocusNow") ||
 	    key_is(key, "AFWindowParams") || key_is(key, "AutoFocusMode")) {
+		if (s->kona_live && s->camera->front) return 0; /* fixed focus */
 		/*
 		 * Camera.app's tap: AutoFocusMode "AutoFocusModeWeightedSum", AFWindowParams an array of
 		 * { hStart, vStart, width, height, weight } in thousandths of the frame (the first window is
@@ -1131,59 +1138,22 @@ torch_set(struct stream *s, CFTypeRef value)
 	}
 }
 
+/* Also on a clean interruption before the graph sends stop. The
+ * stream lock prevents a queued torch request undoing the switch. */
+static void
+stream_dark_locked(struct stream *s)
+{
+	__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
+	if (s->switchable && s->torch >= 0) {
+		torch_set(s, NULL);
+		close(s->torch);
+		s->torch = -1;
+	}
+}
+
 /* ---- the frames ------------------------------------------------------------------------------------- */
 
-/* Read once, only for the live rear stream. The kernel also checks this
- * whole word and rejects duplicates before any camera hardware is used. */
-/* A malformed or duplicate word must not grant a RAW import. In
- * particular an absent cam_lens and a single cam_lens=0 are legal.
- * Pass NULL for mode to require the key to be absent. */
-static bool
-preview_digit(const char *args, const char *key, unsigned limit, unsigned *mode)
-{
-	bool seen = false;
-	const size_t k = strlen(key);
-	while (*args) {
-		args += strspn(args, " \t");
-		size_t n = strcspn(args, " \t");
-		if (n >= k && !memcmp(args, key, k) && (n == k || args[k] == '=')) {
-			if (!mode || seen || n != k + 2 || args[k] != '=' || args[k + 1] < '0' ||
-			    (unsigned)(args[k + 1] - '0') > limit) return false;
-			seen = true;
-			*mode = (unsigned)(args[k + 1] - '0');
-		}
-		args += n;
-	}
-	return true;
-}
-
-static unsigned
-preview_option_or(const char *args, const char *key, unsigned limit, unsigned absent)
-{
-	unsigned mode = absent;
-	return preview_digit(args, key, limit, &mode) ? mode : 0;
-}
-
-static unsigned
-preview_option(const char *args, const char *key, unsigned limit)
-{
-	return preview_option_or(args, key, limit, 0);
-}
-
-static bool
-preview_live_main(const char *args)
-{
-	static const char *const zero[] = { "cam_fake", "cam_lens", "cam_bars" };
-	static const char *const excluded[] = { "cam_step", "alioth_cam_plan", "alioth_cam_bus", "alioth_cam_gcc" };
-	unsigned value;
-	if (!preview_option(args, "alioth_cam", 1) || preview_option(args, "cam", 5) != 5 ||
-	    !preview_option(args, "alioth_cam_nom", 1)) return 0;
-	for (unsigned i = 0; i < sizeof(zero) / sizeof(*zero); ++i)
-		if (!preview_digit(args, zero[i], 0, &value)) return 0;
-	for (unsigned i = 0; i < sizeof(excluded) / sizeof(*excluded); ++i)
-		if (!preview_digit(args, excluded[i], 0, NULL)) return 0;
-	return true;
-}
+#include "camera_live_options.h"
 
 static unsigned
 preview_gpu_mode(const char *args)
@@ -1205,18 +1175,16 @@ preview4_requested(const char *args)
 static bool test_card;
 
 static void
-live_policy(struct stream *s, struct fmt formats[FORMATS])
+live_policy(struct stream *s, struct fmt formats[FORMATS], const char *args)
 {
-	char args[2048] = "";
-#if defined(HAKIOS_IOS27) && defined(__APPLE__)
-	size_t n = sizeof(args) - 1;
-	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0)) return;
-#endif
-	s->preview4 = preview4_requested(args);
+	s->switchable = preview_live_front(args);
+	s->preview4 = !s->camera->front && preview4_requested(args);
 	s->ae30 = preview_option_or(args, "cam_ae30", 3, preview_live_main(args) ? 3 : 0);
-	test_card = preview_option(args, "camera_card", 1) != 0;
-	if (test_card) say("camera_card=1: a test card in place of the moving picture");
-	s->gpu_preview = preview_gpu_mode(args);
+	if (!s->camera->front) {
+		test_card = preview_option(args, "camera_card", 1) != 0;
+		if (test_card) say("camera_card=1: a test card in place of the moving picture");
+		s->gpu_preview = preview_gpu_mode(args);
+	}
 #ifdef HAKIOS_IOS27
 	s->photo_trace = preview_option(args, "cam_photo_trace", 1);
 	s->video_trace = preview_option(args, "cam_video_trace", 1);
@@ -1435,7 +1403,7 @@ preview_add(struct preview_window *w, const struct preview_sample *p, float crop
 }
 
 static void
-preview_report(struct preview_window *w, uint64_t end, double ms)
+preview_report(struct preview_window *w, uint64_t end, double ms, const char *chip)
 {
 	for (unsigned z = 0; z < PREVIEW_CROPS; ++z) {
 		for (unsigned i = 0; i < PREVIEW_PATHS; ++i) {
@@ -1447,8 +1415,8 @@ preview_report(struct preview_window *w, uint64_t end, double ms)
 				at += (size_t)snprintf(freq + at, sizeof(freq) - at, " g%u=%u/%u", d,
 				    b->sum.limit[d] / b->samples, b->sum.asked[d] / b->samples);
 			double k = ms / b->frames;
-			say("IMX582 timing end=%llu crop=%s path=%s n=%u cpu_ms=%.2f wall_ms=%.2f read_ms=%.2f stats_ms=%.2f "
-			    "samples=%u limit/asked_MHz%s", (unsigned long long)end, preview_crops[z], preview_paths[i],
+			say("%s timing end=%llu crop=%s path=%s n=%u cpu_ms=%.2f wall_ms=%.2f read_ms=%.2f stats_ms=%.2f "
+			    "samples=%u limit/asked_MHz%s", chip, (unsigned long long)end, preview_crops[z], preview_paths[i],
 			    b->frames, b->cpu_ns / 1e6 / b->frames, b->wall * k, b->read * k, b->stats * k, b->samples, freq);
 		}
 	}
@@ -1638,7 +1606,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 static void
 still_format_zoom(const struct stream *s, CFMutableDictionaryRef m)
 {
-	if (!s->main_only || s->zoom_mode != 1 || !m || !md_key[MD_ZOOM]) return;
+	if (!s->kona_live || s->zoom_mode != 1 || !m || !md_key[MD_ZOOM]) return;
 	CFStringRef key = CFSTR("NondisruptiveSwitchingFormatZoomFactor");
 	CFNumberRef z = CFDictionaryGetValue(m, md_key[MD_ZOOM]);
 	double factor = 0;
@@ -2251,7 +2219,8 @@ static void
 worker_finished(struct stream *s)
 {
 	pthread_mutex_lock(&s->lock);
-	if (s->main_only) {
+	if (s->kona_live) {
+		if (s->switchable) stream_dark_locked(s);
 		s->graph_running = false;
 		s->stills_wanted = 0;
 	}
@@ -2259,13 +2228,13 @@ worker_finished(struct stream *s)
 	pthread_mutex_unlock(&s->lock);
 }
 
-/* A cleanly unwound IMX582 session returns EPIPE until close. Only EIO
+/* A cleanly unwound K40 session returns EPIPE until close. Only EIO
  * forbids future opens. The kernel owns the restart budget. */
 static bool
 end_of_session(const struct stream *s, int error)
 {
-	if (s->main_only && error == EPIPE) {
-		say("IMX582 session ended, closing for a fresh reservation");
+	if (s->kona_live && error == EPIPE) {
+		say("%s session ended, closing for a fresh reservation", s->camera->front ? "S5K3T2" : "IMX582");
 		return true;
 	}
 	if (error == EIO) {
@@ -2308,8 +2277,22 @@ worker(void *context)
 		worker_finished(s);
 		return NULL;
 	}
+	/* Opening reserves the service but does not start the IFE. Even the
+	 * header read would start it, so select here, including on return to
+	 * the rear. Never present the previous module if a switch failed. */
+	const uint32_t expected = s->camera->front ? 1 : 0;
+	if (s->switchable) {
+		struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = expected, .b = ~0u };
+		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+			say("camera %u selection refused before first read", expected);
+			close(device);
+			worker_finished(s);
+			return NULL;
+		}
+	}
 	isp_init(&isp);
-	const bool use_four = s->main_only && s->preview4;
+	isp.neutral_if_untuned = s->kona_live && s->camera->front;
+	const bool use_four = s->kona_live && s->preview4;
 	s->render_four = 0;
 	s->render_wall = s->render_busy = s->render_cpu_ns = 0;
 	if (use_four) say("IMX582 isp4 armed for 1504x1128 420f at 1x");
@@ -2323,7 +2306,7 @@ worker(void *context)
 	uint64_t cpu_start = 0;
 #ifdef HAKIOS_IOS27
 	struct preview_gpu_watch watch = {0};
-	bool gpu_preview = s->main_only && s->gpu_preview == 1;
+	bool gpu_preview = s->kona_live && s->gpu_preview == 1;
 	if (gpu_preview) cam_gpu_warm(s->gpu_video);
 #endif
 	unsigned trace_frames = 0;
@@ -2339,18 +2322,17 @@ worker(void *context)
 				continue;
 			}
 			if (head.unused == HAKIOS_CAMERA_LOAN) {
-				/* Only the main camera has a live path on this board. Do
-				 * not substitute the rear camera for a missing front one. */
-				if (!hakios_camera_loan_shape(&head) || s->camera->front || !isp_frame_readable(&head)) {
+				if (!hakios_camera_loan_shape(&head) || head.sensor != expected ||
+				    (s->camera->front && !s->switchable) || !isp_frame_readable(&head)) {
 					say("no compatible wired sensor for this stream");
 					break;
 				}
 				mapped = true;
 				bytes = sizeof(loan);
-				say("IMX582 RAW10 4000x3000 stride 5008, read-only frame leases");
+				say("%s RAW10 %ux%u stride %u, read-only frame leases", head.chip, head.width, head.height, head.stride);
 				continue;
 			}
-			if (s->main_only) {
+			if (s->kona_live) {
 				say("wired camera did not offer a frame lease");
 				break;
 			}
@@ -2384,7 +2366,7 @@ worker(void *context)
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
 			continue;
 		}
-		bool profile = mapped && s->main_only && s->gpu_preview;
+		bool profile = mapped && s->kona_live && s->gpu_preview;
 		uint64_t cpu0 = profile ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
 		uint64_t r0 = mach_absolute_time();
 		n = read(device, mapped ? (void *)&loan : (void *)buffer, bytes);
@@ -2394,7 +2376,7 @@ worker(void *context)
 
 		const struct hakios_camera_frame *f = mapped ? &loan.frame : (const void *)buffer;
 		if (mapped && n >= 0 && (n != (ssize_t)sizeof(loan) || !hakios_camera_lease_valid(&loan) ||
-		    !same_shape(f, &head))) {
+		    f->sensor != expected || !same_shape(f, &head))) {
 			say("invalid RAW10 lease, closing the stream");
 			break;  /* close releases a lease even if the reply was malformed */
 		}
@@ -2426,12 +2408,12 @@ worker(void *context)
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
 		if (profile) lease_time(&lease, f, r0, r1, cpu1 >= cpu0 ? cpu1 - cpu0 : 0);
-		if (mapped && s->main_only && s->ae30) {
+		if (mapped && s->kona_live && s->ae30) {
 			isp.ae30 = preview_cadence(s, mapped);
 			isp_ae_feedback(&isp, f);
 			if (!s->frames || s->frames % 60 == 0) {
-				say("IMX582 ae30 mode=%u active=%u lines=%u frame=%u gain256=%u digital=%.3f pending=%u",
-				    s->ae30, isp.ae30, f->exposure_lines, f->frame_lines, f->gain, isp.digital, isp.pending_digital != 0);
+				say("%s ae30 mode=%u active=%u lines=%u frame=%u gain%u=%u digital=%.3f pending=%u",
+				    f->chip, s->ae30, isp.ae30, f->exposure_lines, f->frame_lines, f->gain_unity, f->gain, isp.digital, isp.pending_digital != 0);
 			}
 		}
 		isp_measure(&isp, f, raw, &st);
@@ -2463,7 +2445,7 @@ worker(void *context)
 		if (isp_ae(&isp, f, &st, &c)) {
 			if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c) && isp.ae30) {
 				isp_ae_refused(&isp);
-				if (s->frames % 60 == 0) say("IMX582 ae30 request refused, retry from current frame");
+				if (s->frames % 60 == 0) say("%s ae30 request refused, retry from current frame", f->chip);
 			}
 		}
 		if (!mapped && s->af_now) {
@@ -2531,9 +2513,9 @@ worker(void *context)
 			} else if (still) {
 				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
 				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE, NULL)) {
-					if (mapped && s->main_only && s->ae30 == 3)
-						say("IMX582 ae30 still active=%u exposure_ms=%.2f gain256=%u digital=%.3f frame=%u pending=%u",
-						    isp.ae30, f->exposure_lines * (double)f->line_ns / 1e6, f->gain, isp.digital,
+					if (mapped && s->kona_live && s->ae30 == 3)
+						say("%s ae30 still active=%u exposure_ms=%.2f gain%u=%u digital=%.3f frame=%u pending=%u",
+						    f->chip, isp.ae30, f->exposure_lines * (double)f->line_ns / 1e6, f->gain_unity, f->gain, isp.digital,
 						    f->frame_lines, isp.pending_digital != 0);
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
@@ -2542,7 +2524,7 @@ worker(void *context)
 				}
 			} else {
 				bool given = deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE,
-				    i == 0 && mapped && s->main_only ? &primary : NULL);
+				    i == 0 && mapped && s->kona_live ? &primary : NULL);
 #if defined(HAKIOS_IOS27) && defined(__APPLE__)
 				if (!given && i == 0 && s->video_trace)
 					hakios_video_given(0, 0, 0, false, (CMTime){0});
@@ -2617,7 +2599,7 @@ worker(void *context)
 				lease = (struct lease_times){0};
 			}
 			if (use_four) say("IMX582 isp4: %u complete conversions in 60 frames", s->render_four);
-			if (mapped && s->main_only) preview_report(&previews, s->frames, k * 60);
+			if (mapped && s->kona_live) preview_report(&previews, s->frames, k * 60, f->chip);
 			s->render_four = 0;
 			window_frames = 0;
 			window_start = mark;
@@ -2756,8 +2738,8 @@ stream_stop_locked(CMBaseObjectRef o)
 	for (int i = 0; i < OUTPUTS; i++) {
 		let_go(&s->out[i]);
 	}
+	stream_dark_locked(s);
 	pthread_mutex_unlock(&s->lock);
-	__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
 	if (s->worker_started) {
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
@@ -2882,8 +2864,8 @@ stream_finalize(CMBaseObjectRef o)
 static CFStringRef
 stream_description(CMBaseObjectRef o)
 {
-	(void)o;
-	return CFRetain(CFSTR("<HakiosCaptureStream: the wide camera>"));
+	return CFRetain(stream_of(o)->camera->front ? CFSTR("<HakiosCaptureStream: the front camera>") :
+	    CFSTR("<HakiosCaptureStream: the wide camera>"));
 }
 
 static const struct base_class stream_base = {
@@ -2894,7 +2876,7 @@ static const struct stream_class stream_derived = { 2, stream_start, stream_stop
 static const struct vtable stream_vtable = { NULL, &stream_base, &stream_derived };
 
 static CMBaseObjectRef
-stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef port, bool main_only)
+stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef port, const char *live_args)
 {
 	CMBaseObjectRef o = NULL;
 	struct stream *s;
@@ -2924,8 +2906,8 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 
 	struct fmt formats[FORMATS];
 	memcpy(formats, camera->formats, sizeof(formats));
-	s->main_only = main_only;
-	if (main_only) live_policy(s, formats);
+	s->kona_live = live_args != NULL;
+	if (live_args) live_policy(s, formats, live_args);
 	for (; n < FORMATS && formats[n].width != 0; n++) {
 		f[n] = format(&formats[n], false, camera->fov);
 	}
@@ -3003,14 +2985,26 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
 
+		/* The K40 has one IFE path. Reject a simultaneous reservation
+		 * before starting either port. A late stop for the old port
+		 * remains harmless because stream_stop is per stream. */
+		if (n > 1) {
+			CMBaseObjectRef selected = NULL;
+			for (CFIndex i = 0; i < n; i++) {
+				CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
+				if (!st || !stream_of(st)->switchable) continue;
+				if (selected && selected != st) return ERR_NOT_AVAILABLE;
+				selected = st;
+			}
+		}
 		for (CFIndex i = 0; i < n; i++) {
 			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
 
 			if (st != NULL) {
-				/* A permanently unavailable IMX582 must fail the reservation,
+				/* A permanently unavailable sensor must fail the reservation,
 				 * before another preview graph and its pools are built. */
 				OSStatus status = stream_begin(st, false);
-				if (status && stream_of(st)->main_only) return status;
+				if (status && stream_of(st)->kona_live) return status;
 			}
 		}
 	}
@@ -3065,7 +3059,8 @@ static const struct device_class device_derived = { 3, NULL, device_request_stre
 static const struct vtable device_vtable = { NULL, &device_base, &device_derived };
 
 #ifdef HAKIOS_IOS27
-/* Only the real IMX582 node publishes the single rear port. */
+/* A single K40 service feeds the graph, even with both ports listed.
+ * Keep the graph's unsupported-output filters for either position. */
 static bool single_live_camera;
 bool hakios_camera_single_live(void);
 
@@ -3084,14 +3079,20 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 {
 	static bool found, usable;
 	CMBaseObjectRef device = NULL, stream[2] = { NULL, NULL };
-	bool main_only = false;
+	const char *live_args = NULL;
 #ifdef HAKIOS_IOS27
-	/* Before the first read we must already know the port list. Only the
-	 * single-camera live node is private to the capture service. A stat
-	 * does not start the sensor. Access itself is checked by the kernel. */
+	/* stat identifies the private K40 service before any hardware runs.
+	 * Read one policy for both ports. A failed lookup stays rear only. */
 	struct stat st;
-	main_only = stat(HAKIOS_CAMERA_DEVICE, &st) == 0 && S_ISCHR(st.st_mode) &&
-	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
+	char args[2048] = "";
+	if (stat(HAKIOS_CAMERA_DEVICE, &st) == 0 && S_ISCHR(st.st_mode) &&
+	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600) {
+#ifdef __APPLE__
+		size_t n = sizeof(args) - 1;
+		if (sysctlbyname("kern.bootargs", args, &n, NULL, 0)) args[0] = 0;
+#endif
+		live_args = args;
+	}
 #endif
 	struct device *d;
 
@@ -3103,13 +3104,14 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back, main_only)) == NULL) {
+	if ((stream[0] = stream_create(allocator, &cameras[0], port_back, live_args)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
 #ifdef HAKIOS_IOS27
-	if (main_only) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
+	if (live_args) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
 #endif
-	if (!main_only && (stream[1] = stream_create(allocator, &cameras[1], port_front, false)) == NULL) {
+	bool front = !live_args || stream_of(stream[0])->switchable;
+	if (front && (stream[1] = stream_create(allocator, &cameras[1], port_front, live_args)) == NULL) {
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;
 	}
@@ -3121,7 +3123,7 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, main_only ? 1 : 2, &kCFTypeArrayCallBacks);
+	d->streams = CFArrayCreate(NULL, (const void **)stream, front ? 2 : 1, &kCFTypeArrayCallBacks);
 	pthread_mutex_lock(&run_lock);
 	all_streams[0] = stream[0];             /* (kept by the device's array) */
 	all_streams[1] = stream[1];
@@ -3130,10 +3132,11 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	CFRelease(stream[0]);
 	if (stream[1]) CFRelease(stream[1]);
 #ifdef HAKIOS_IOS27
-	__atomic_store_n(&single_live_camera, main_only, __ATOMIC_RELEASE);
+	__atomic_store_n(&single_live_camera, live_args != NULL, __ATOMIC_RELEASE);
 #endif
 	*out = device;
-	if (main_only) say("the device made: IMX582 back camera only, fixed focus");
+	if (!front) say("the device made: IMX582 back camera only, fixed focus");
+	else if (live_args) say("the device made: IMX582 back and S5K3T2 front, one sensor at a time");
 	else say("the device made: two streams, the back camera and the front one");
 	return 0;
 }

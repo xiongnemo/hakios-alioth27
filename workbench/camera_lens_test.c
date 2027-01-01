@@ -48,8 +48,9 @@ static int run_here(thread_continue_t fn, void *arg, thread_t *thread)
 #define kernel_thread_start(fn, arg, thread)    run_here(fn, arg, thread)
 #define thread_terminate(thread)                longjmp(driver_done, 1)
 #define mach_absolute_time()                    now_ns
-/* (nobody asks for more frames: the service's thread would sleep here for good) */
-#define msleep(channel, lock, priority, why, time) (lck_mtx_unlock(lock), (void)(time), longjmp(driver_done, 1), 0)
+/* (when nobody asks for more frames the service's thread would sleep here for good) */
+static bool reader_comes(void);
+#define msleep(channel, lock, priority, why, time) ((void)(time), reader_comes() ? 0 : (lck_mtx_unlock(lock), longjmp(driver_done, 1), 0))
 
 /* ---- memory the camera can reach ------------------------------------------------------------------------------- */
 
@@ -77,11 +78,17 @@ void kmem_free(void *map __unused, vm_offset_t address __unused, vm_size_t size 
 static const uint8_t *table_file;
 static uint64_t table_size;
 static char table_name[32];
+static const uint8_t *front_file;                       /* the front module's own, where the main one is served as well */
+static uint64_t front_size;
 
 const uint8_t *
 hakios_wifi_file(const char *name, uint64_t *size)
 {
 	snprintf(table_name, sizeof(table_name), "%s", name);
+	if (front_file && strstr(name, "s5k3t2")) {
+		*size = front_size;
+		return front_file;
+	}
 	*size = table_size;
 	return table_file;
 }
@@ -1191,6 +1198,112 @@ same_as_before(const char *args, unsigned reads, unsigned writes, uint64_t hash,
 	all_back();
 }
 
+/* ---- the main and the front one in turn, as the Camera application asks for them -------------------------------- */
+
+static const unsigned *asks;                            /* the sensors its readers want, one session after another; ~0u: no more */
+static unsigned sessions;
+
+static bool
+reader_comes(void)
+{
+	char line[96];
+
+	if (!asks || *asks == ~0u) {
+		return false;
+	}
+	if (sessions) {
+		all_back();             /* (the session before is over in every step, before the next one's sensor is chosen) */
+	}
+	lens = &modules[*asks++];
+	sessions++;
+	memset(chip_reg, 0, sizeof(chip_reg));
+	chip_reg[lens->id_at] = (uint8_t)(lens->id >> 8);
+	chip_reg[lens->id_at + 1] = (uint8_t)lens->id;
+	happenings = 0;
+	frames_wanted = frames_made + 6;
+	snprintf(line, sizeof(line), "session %u: sensor %u\n", sessions, (unsigned)(lens - modules));
+	CHECK(!kona_loan.serving && !darwin_open, "%s while the last is served", line);
+	kona_loan.sensor = (unsigned)(lens - modules);
+	kona_loan.selected = true;
+	darwin_open = darwin_wanted = true;
+	return true;
+}
+
+static unsigned
+said(const char *what)
+{
+	unsigned n = 0;
+
+	for (const char *at = log_text; (at = strstr(at, what)) != NULL; at++) {
+		n++;
+	}
+	return n;
+}
+
+static void
+two_modules(void)
+{
+	static uint8_t front[sizeof(table)];
+
+	make_table(&modules[1]);
+	memcpy(front, table, sizeof(front));
+	front_size = table_at;
+	phone(&modules[0]);
+	front_file = front;
+}
+
+static void
+in_turn(const unsigned *order, unsigned n, unsigned fronts)
+{
+	two_modules();
+	asks = order;
+	boot("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1");
+	CHECK(sessions == n, "%u sessions, not %u:\n%s", sessions, n, log_text);
+	CHECK(said("ok=1 restored=1 quarantine=0") == n && !broken, "not every session whole and put back:\n%s", log_text);
+	CHECK(said("S5K3T2 mclk3 XO /1 running id=0x3142 verified=1") == fronts &&
+	    said("running id=0x0582 verified=1") == n - fronts, "not the sensors asked for:\n%s", log_text);
+	CHECK(frames_made == 6 * n && !faults, "%u frames, %u accesses the phone would not have taken", frames_made, faults);
+	all_back();
+}
+
+static void switch_front(void) { in_turn((const unsigned[]){ 1, 0, 1, ~0u }, 3, 2); }
+static void switch_back(void) { in_turn((const unsigned[]){ 0, 1, ~0u }, 2, 1); }
+
+/* without the front module's file there is no second sensor, and the main one is served as ever */
+static void
+no_front_file(void)
+{
+	static const unsigned order[] = { 0, ~0u };
+
+	two_modules();
+	front_size--;
+	asks = order;
+	boot("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1");
+	CHECK(logged("S5K3T2 table missing or rejected: no front camera in this run") && sensor_count == 1, "taken:\n%s", log_text);
+	CHECK(sessions == 1 && said("ok=1 restored=1 quarantine=0") == 1 && !faults, "the main one not served:\n%s", log_text);
+	CHECK(!kona_take(1) && kona_part == &alioth_cam_parts[0] && hw_index == 0, "a sensor without its file taken");
+	all_back();
+}
+
+/* nothing is switched under a session: its sensor stays until it is down */
+static void
+no_switch_running(void)
+{
+	two_modules();
+	asks = (const unsigned[]){ 0, ~0u };
+	boot("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1");
+	CHECK(sensor_count == 2 && sessions == 1, "no second sensor:\n%s", log_text);
+	kprog.last = K_START;
+	CHECK(!kona_take(1) && kona_part == &alioth_cam_parts[0], "switched under a started session");
+	kprog.last = 0;
+	ring = MEMORY;
+	CHECK(!kona_take(1) && kona_part == &alioth_cam_parts[0], "switched over the ring");
+	ring = 0;
+	CHECK(!kona_take(2) && !kona_take(~0u), "a sensor that is none");
+	CHECK(kona_take(1) && kona_part == &alioth_cam_parts[1] && hw_index == 1 && darwin_mode->width == 2592 && kona_phy == 4, "not switched at rest");
+	CHECK(kona_take(0) && kona_part == &alioth_cam_parts[0] && hw_index == 0 && darwin_mode->width == 4000 && kona_phy == 1, "not switched back");
+}
+
 static void main_power(void) { same_as_before("alioth_cam=1 cam=1", 19712, 23000, 0xebfdedf4df1dcd78ull, 0xcbef3f9e2eabf262ull, false); }
 static void main_tables(void) { same_as_before("alioth_cam=1 cam=2", 22802, 26570, 0xde406cc634026b56ull, 0x16c0a0477206fc67ull, false); }
 static void main_inside(void) { same_as_before("alioth_cam=1 cam=3 alioth_cam_nom=1", 914, 256, 0x44580d44a8d9e78full, 0xe647c006cba9a5c8ull, false); }
@@ -1689,7 +1802,8 @@ main(int argc, char **argv)
 		{ "bars_black", bars_black }, { "frames_short", frames_short }, { "frame_short_first", frame_short_first }, { "frame_twice", frame_twice }, { "frames_missing", frames_missing }, { "wires_noisy", wires_noisy },
 		{ "front_leaving", front_leaving }, { "ultra_leaving", ultra_leaving }, { "macro_leaving", macro_leaving }, { "arguments", arguments },
 		{ "another_board", another_board }, { "another_file", another_file }, { "another_step", another_step },
-		{ "no_such_picture", no_such_picture },
+		{ "no_such_picture", no_such_picture }, { "switch_front", switch_front }, { "switch_back", switch_back },
+		{ "no_front_file", no_front_file }, { "no_switch_running", no_switch_running },
 	};
 
 	if (argc < 2) {

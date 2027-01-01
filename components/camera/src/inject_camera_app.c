@@ -329,7 +329,7 @@ camera_app_init(void)
 		return;
 	}
 #ifdef HAKIOS_IOS27
-	camera_iris_install(true);
+	camera_capabilities_install(true);
 	camera_zoom_install();
 	if (photo_trace_enabled()) photo_app_install();
 	if (video_trace_enabled()) video_app_install();

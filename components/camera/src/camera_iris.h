@@ -4,6 +4,7 @@
  * Set both before the first session. Do not alter the device-wide model. */
 #ifndef HAKIOS_CAMERA_IRIS_H
 #define HAKIOS_CAMERA_IRIS_H
+#include "camera_live_options.h"
 
 /* The K40's live rear camera (alioth_cam=1 cam=5 on the boot line) asks for it by itself since the phone showed it right
  * (no badge, stills opened in Photos). cam_noiris=0 leaves the answers alone, cam_noiris=1 asks for it without those two
@@ -28,11 +29,22 @@ iris_requested(const char *args)
 }
 
 static bool
-iris_unsupported(id self, SEL cmd)
+camera_unsupported(id self, SEL cmd)
 {
 	(void)self;
 	(void)cmd;
 	return false;
+}
+
+/* Never change an inherited method or a getter with an unknown ABI. */
+static Method
+camera_boolean_getter(Class cls, const char *name)
+{
+	SEL sel = sel_registerName(name);
+	Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+	const char *types = m ? method_getTypeEncoding(m) : NULL;
+	Class parent = cls ? class_getSuperclass(cls) : NULL;
+	return types && !strcmp(types, "B16@0:8") && (!parent || class_getInstanceMethod(parent, sel) != m) ? m : NULL;
 }
 
 static bool
@@ -49,17 +61,45 @@ iris_install(bool app, bool single)
 	 * Never change an implementation belonging to a superclass. */
 	for (unsigned i = 0; i < count; ++i) {
 		Class cls = objc_getClass(i ? "CAMCaptureCapabilities" : "FigCaptureSourceVideoFormat");
-		SEL sel = sel_registerName(names[i]);
-		Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
-		const char *types = m ? method_getTypeEncoding(m) : NULL;
-		Class parent = cls ? class_getSuperclass(cls) : NULL;
-		if (!types || strcmp(types, "B16@0:8") || (parent && class_getInstanceMethod(parent, sel) == m)) {
+		methods[i] = camera_boolean_getter(cls, names[i]);
+		if (!methods[i]) {
 			say("hakios: IMX582 noiris unchanged, no matching %s\n", names[i]);
 			return false;
 		}
-		methods[i] = m;
 	}
-	for (unsigned i = 0; i < count; ++i) method_setImplementation(methods[i], (IMP)iris_unsupported);
+	for (unsigned i = 0; i < count; ++i) method_setImplementation(methods[i], (IMP)camera_unsupported);
+	return true;
+}
+
+/* CameraUI 24B119, preferredDeviceForPosition...: a portrait depth
+ * suggestion can select Pearl (9) instead of RGB (8) even for Photo.
+ * This board has one RGB front module, fixed focus, no depth or front
+ * lamp, and one active capture path. Preserve device discovery, native
+ * switching and mirroring. In particular never force a camera present. */
+static inline bool
+front_capabilities_install(const char *args, bool loan_node)
+{
+	static const char *const names[] = {
+		"isFrontPearlSupported", "isFrontTimeOfFlightSupported",
+		"isFrontPortraitModeSupported", "isFrontSingleCameraPortraitModeSupported",
+		"_frontPhotoModeDepthSuggestionSupported", "_frontCameraAutoFocusSupported",
+		"isFrontTorchSupported", "isFrontFlashSupported",
+		"isFrontRearSimultaneousVideoSupported", "isFrontSuperWideSupported",
+		"isFrontSpatialOverCaptureSupported", "isFrontCinematicModeSupported"
+	};
+	if (!loan_node || !preview_live_front(args)) return false;
+	Class cls = objc_getClass("CAMCaptureCapabilities");
+	Method methods[sizeof(names) / sizeof(*names)];
+	for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+		methods[i] = camera_boolean_getter(cls, names[i]);
+		if (!methods[i]) {
+			say("hakios: Camera: front capabilities unchanged, no matching %s\n", names[i]);
+			return false;
+		}
+	}
+	for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i)
+		method_setImplementation(methods[i], (IMP)camera_unsupported);
+	say("hakios: Camera: front RGB capabilities applied, native switch and mirroring\n");
 	return true;
 }
 
@@ -68,15 +108,19 @@ iris_install(bool app, bool single)
 #include <sys/sysctl.h>
 #include "../../../include/board/camera_map.h"
 static void
-camera_iris_install(bool app)
+camera_capabilities_install(bool app)
 {
 	char args[2048] = "";
 	size_t size = sizeof(args) - 1;
 	struct stat st;
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !iris_requested(args)) return;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0)) return;
+	bool no_iris = iris_requested(args);
+	if (!no_iris && !(app && preview_live_front(args))) return;
 	/* Same live node test as the vendor factory, before it opens the sensor. */
 	bool single = stat(HAKIOS_CAMERA_DEVICE, &st) == 0 && S_ISCHR(st.st_mode) &&
 	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
+	if (app) front_capabilities_install(args, single);
+	if (!no_iris) return;
 	bool set = iris_install(app, single);
 	say("hakios: IMX582 noiris app=%d single=%d format=%d modes=%d\n", app, single, set, set && app);
 }

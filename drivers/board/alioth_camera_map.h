@@ -30,8 +30,8 @@ static struct {
 	void *memory, *map;
 	uint64_t owner, token;
 	int version;
-	unsigned slot;
-	bool detached, publishing, serving, gpu;
+	unsigned slot, sensor;
+	bool detached, publishing, serving, gpu, selected;
 	int read_error;
 } kona_loan;
 
@@ -92,6 +92,8 @@ kona_camera_open(proc_t p)
 	    kona_loan.publishing || kona_loan.map || darwin_readers) ? EBUSY : 0;
 	if (!e) {
 		kona_loan.read_error = 0;
+		kona_loan.sensor = 0;
+		kona_loan.selected = false;
 		kona_loan.owner = proc_uniqueid(p);
 		kona_loan.version = proc_pidversion(p);
 		darwin_open = true;
@@ -100,12 +102,29 @@ kona_camera_open(proc_t p)
 	return e;
 }
 
+/* Selection is local to one open. The first read publishes it to the
+ * worker. Do not switch underneath a queued request, DMA or a GPU loan.
+ * The caller holds darwin_lock. This function never touches the hardware. */
+static int
+kona_select_live(const struct hakios_camera_command *c)
+{
+	if (!kona_owner()) return EPERM;
+	if (c->bytes || c->b != ~0u || c->c || c->d || c->a > 1) return EINVAL;
+	if (broken || leaving) return EIO;
+	if (kona_loan.selected || kona_loan.serving || darwin_wanted || darwin_streaming ||
+	    darwin_readers || kona_loan.memory || kona_loan.publishing || kona_loan.map || kona_loan.gpu) return EBUSY;
+	kona_loan.sensor = c->a;
+	kona_loan.selected = true;
+	return 0;
+}
+
 /* Called under darwin_lock when taking a read and after ALL steps have
  * been unwound. A read while starting must not enqueue a second start. */
 static void
 kona_begin_request(void)
 {
 	kona_issue = KONA_START_OK;
+	kona_loan.selected = true;
 	darwin_wanted = false;
 	kona_loan.serving = true;
 }
@@ -132,8 +151,9 @@ kona_can_retry(bool restored)
 static bool
 kona_storage_alloc(vm_offset_t *out)
 {
-	if (PAGE_SIZE != HAKIOS_CAMERA_PAGE || ring_frame_bytes != HAKIOS_CAMERA_RAW ||
-	    ring_place_bytes != round_page((uint64_t)HAKIOS_CAMERA_RAW) + PLACE_SPARE ||
+	const uint64_t bytes = kona_loan.sensor ? HAKIOS_CAMERA_FRONT_RAW : HAKIOS_CAMERA_RAW;
+	if (PAGE_SIZE != HAKIOS_CAMERA_PAGE || ring_frame_bytes != bytes ||
+	    ring_place_bytes != round_page(bytes) + PLACE_SPARE ||
 	    ring_bytes != RING * ring_place_bytes || ring_bytes > (48u << 20)) return false;
 	vm_offset_t addr = 0;
 	/* No owner change between these checks: serving covers the entire
@@ -221,6 +241,8 @@ static int
 kona_lease_gpu(const struct hakios_camera_command *c)
 {
 	if (!kona_owner()) return EPERM;
+	/* The direct RAW import and Bayer shader have IMX582 geometry. */
+	if (kona_loan.sensor) return EPERM;
 	if (!kona_loan.map || c->bytes || c->c != kona_loan.slot ||
 	    (((uint64_t)c->b << 32) | c->a) != kona_loan.token) return EINVAL;
 	if (kona_loan.gpu == (bool)c->d) return EBUSY;
@@ -245,16 +267,17 @@ kona_lease_release(const struct hakios_camera_command *c)
 static int
 kona_lend(const struct hakios_camera_frame *f, unsigned slot, struct uio *uio)
 {
-	const uint64_t size = round_page((uint64_t)HAKIOS_CAMERA_RAW);
+	const uint32_t bytes = kona_loan.sensor ? HAKIOS_CAMERA_FRONT_RAW : HAKIOS_CAMERA_RAW;
+	const uint64_t size = round_page((uint64_t)bytes);
 	const uint64_t offset = slot * ring_place_bytes;
 	int e = kona_check_read((uint64_t)uio_resid(uio));
 	if (e) return e;
 	if (uio_resid(uio) != (user_ssize_t)sizeof(struct hakios_camera_lease) ||
-	    !hakios_camera_loan_shape(f) || slot >= RING || place[slot].state != PLACE_READING ||
-	    !darwin_readers || !kona_loan.memory || !ring || ring_frame_bytes != HAKIOS_CAMERA_RAW ||
+	    f->sensor != kona_loan.sensor || !hakios_camera_loan_shape(f) || slot >= RING || place[slot].state != PLACE_READING ||
+	    !darwin_readers || !kona_loan.memory || !ring || ring_frame_bytes != bytes ||
 	    ring_place_bytes != size + PLACE_SPARE || ring_bytes != RING * ring_place_bytes ||
 	    offset > ring_bytes || size > ring_bytes - offset || ring + ring_bytes < ring) return EIO;
-	struct hakios_camera_lease reply = { .frame = *f, .bytes = HAKIOS_CAMERA_RAW, .slot = slot };
+	struct hakios_camera_lease reply = { .frame = *f, .bytes = bytes, .slot = slot };
 	void *memory = kona_loan.memory;
 	if (++kona_loan.token == 0) ++kona_loan.token;
 	reply.token = kona_loan.token;

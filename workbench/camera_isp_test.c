@@ -411,8 +411,8 @@ continuous_scene(struct isp *v, struct hakios_camera_frame *f, double ms)
 		struct hakios_camera_command c;
 		if (!isp_ae(v, f, &stats, &c)) continue;
 		++changes;
-		CHECK(c.command == HAKIOS_CAMERA_EXPOSURE && c.c >= 3054 && c.c <= 6108 &&
-		    c.a >= 4 && c.a + 40 <= c.c && c.b >= 256 && c.b <= 4096, "safe exposure");
+		CHECK(c.command == HAKIOS_CAMERA_EXPOSURE && c.c >= f->frame_lines_min && c.c <= 2 * f->frame_lines_min &&
+		    c.a >= 4 && c.a + f->margin <= c.c && c.b >= f->gain_unity && c.b <= f->gain_max, "safe exposure");
 		CHECK(10 * abs((int)c.c - (int)f->frame_lines) <= (int)f->frame_lines &&
 		    v->pending_digital >= 1 && v->pending_digital <= 3.2f, "bounded step and digital");
 		float applied = v->digital;
@@ -489,6 +489,109 @@ scenario_continuous(void)
 			    "frame follows exposure");
 		}
 	}
+}
+
+/* S5K3T2 mode 1, 30.130 Hz. Its linear gain register is in 32nds. */
+static void
+scenario_front(void)
+{
+	struct isp v;
+	isp_init(&v);
+	struct hakios_camera_frame f = { .sensor = 1, .darwin_front = 1, .chip = "S5K3T2", .focus = HAKIOS_CAMERA_NO_FOCUS,
+	    .upside_down = 1, .width = 2592, .height = 1940, .stride = 3248, .bayer = 2, .black = 64, .format = 1,
+	    .exposure_lines = 4088, .gain_unity = 32, .gain = 512, .gain_max = 512, .frame_lines_min = 2064,
+	    .frame_lines_max = 0xfff0, .margin = 40, .frame_lines = 4128, .line_ns = 16080 };
+	v.digital = 1652e6 / (f.line_ns * 4088. * 16.);
+	struct isp_stats steady = { .mean = {0, 0.15 * WHITE / v.digital, 0} };
+	struct hakios_camera_command c = {0};
+	for (v.ae30 = 0; v.ae30 < 3; ++v.ae30)
+		CHECK(!isp_ae(&v, &f, &steady, &c), "only continuous mode on front");
+	for (unsigned i = 0; i < 6; ++i) {
+		struct hakios_camera_frame other = f;
+		switch (i) {
+		case 0: other.sensor = 0; break;
+		case 1: other.chip[3] = '4'; break;
+		case 2: other.line_ns--; break;
+		case 3: other.gain_unity = 256; break;
+		case 4: other.darwin_front = HAKIOS_CAMERA_NONE; break;
+		case 5: other.frame_lines_min = 1996; break; /* mode 2 */
+		}
+		CHECK(!isp_ae(&v, &other, &steady, &c), "reject a different header %u", i);
+	}
+	float prior = v.digital;
+	CHECK(isp_ae(&v, &f, &steady, &c) && c.c < 4128 && c.b == 512, "shorten at fixed brightness");
+	for (int i = 0; i < 2; ++i) {
+		isp_ae_feedback(&v, &f);
+		CHECK(v.pending_digital && v.digital == prior && !isp_ae(&v, &f, &steady, &c), "two old frames");
+	}
+	isp_ae_refused(&v);
+	CHECK(!v.asked && !v.pending_digital && v.digital == prior, "failed write leaves current gain");
+	unsigned changes = continuous_scene(&v, &f, 1652);
+	CHECK(changes && changes <= 9 && f.frame_lines == 2064 && f.gain == 512 &&
+	    v.digital > 3.1f && v.digital <= 3.2f, "front retries at 30 Hz, got %u lines", f.frame_lines);
+	continuous_scene(&v, &f, 2450);
+	CHECK(f.frame_lines > 2900 && f.frame_lines < 3200 && !continuous_scene(&v, &f, 2400) &&
+	    !continuous_scene(&v, &f, 2500), "intermediate rate, no hunting");
+	continuous_scene(&v, &f, 12000);
+	CHECK(f.frame_lines == 4128 && v.digital == 3.2f, "dark end");
+	continuous_scene(&v, &f, 220);
+	CHECK(f.frame_lines == 2064 && f.exposure_lines == 2024 && v.digital == 1 && f.gain < 512, "analog range");
+	continuous_scene(&v, &f, 7);
+	CHECK(f.frame_lines == 2064 && f.exposure_lines < 500 && f.gain == 32 && v.digital == 1, "bright end");
+
+	/* Without a module file only the front keeps neutral gains, even
+	 * after an earlier matrix or an intensely coloured scene. */
+	isp_init(&v);
+	struct isp_stats blue = { .mean = {40, 100, 200} };
+	isp_awb(&v, &blue);
+	CHECK(v.wb[0] > 1 && v.wb[2] < 1, "old grey world for the other cameras");
+	v.neutral_if_untuned = true;
+	v.ccm[0][1] = -0.2f;
+	v.lsc.on = true;
+	isp_awb_begin(&v);
+	for (unsigned i = 0; i < 30; i++) isp_awb(&v, &blue);
+	isp_tune(&v, 300, 5000);
+	CHECK(v.wb[0] == 1 && v.wb[1] == 1 && v.wb[2] == 1 && !v.lsc.on, "no guessed gains");
+	struct pipe pipe;
+	pipe_init(&v, &pipe);
+	CHECK(pipe.identity, "no stale matrix");
+
+	/* Four quadrants in GBRG order. Red, green / white, blue become
+	 * blue, white / green, red, before iOS mirrors the preview. */
+	struct frame fr;
+	frame_make(&fr, f.width, f.height, f.stride);
+	fr.f = f;
+	for (unsigned y = 0; y < f.height; ++y) {
+		uint8_t *row = fr.raw + y * f.stride;
+		for (unsigned x = 0; x < f.width; x += 4) {
+			unsigned quadrant = 2 * (y >= f.height / 2) + (x >= f.width / 2);
+			static const unsigned site[] = {1, 3, 0, 1};
+			for (unsigned k = 0; k < 4; ++k)
+				row[k] = quadrant == 2 || quadrant == site[(y & 1) * 2 + (k & 1)] ? 255 : 16;
+			row[4] = 0;
+			row += 5;
+		}
+	}
+	v.turned = f.upside_down;
+	for (int shot = 0; shot < 2; ++shot) {
+		struct picture p;
+		picture_make(&p, shot ? 64 : 1504, shot ? 48 : 1128);
+		if (shot) isp_render_still_nv12(&v, &f, fr.raw, p.y, p.y_stride, p.uv, p.uv_stride, p.width, p.height, 0, p.height, false);
+		else CHECK(isp_render_nv12(&v, &f, fr.raw, p.y, p.y_stride, p.uv, p.uv_stride,
+		    p.width, p.height, 0, p.height, false) == ISP_BILINEAR, "front runs the bilinear CPU path");
+		for (unsigned i = 0; i < 4; ++i) {
+			static const int luma[] = {29, 255, 150, 76};
+			uint32_t x = p.width / 4 * (i & 1 ? 3 : 1), y = p.height / 4 * (i & 2 ? 3 : 1);
+			CHECK(abs(p.y[y * p.y_stride + x] - luma[i]) <= 1, "turned quadrant %u of %s", i, shot ? "still" : "preview");
+		}
+		picture_free(&p);
+	}
+	free(fr.raw);
+	CHECK(!outstanding, "no outstanding frames");
+	struct isp_tuning t = { .refs = 2, .ref = { { .5f, .75f, 5000 }, { .6f, .5f, 7000 } } };
+	v.tuning = &t;
+	isp_awb_begin(&v);
+	CHECK(v.wb[0] == 2 && v.wb[2] > 1, "use tuning when present");
 }
 
 static void
@@ -812,6 +915,7 @@ main(int argc, char **argv)
 		{ "preview4", scenario_preview4 },
 		{ "cadence", scenario_cadence },
 		{ "continuous", scenario_continuous },
+		{ "front", scenario_front },
 		{ "gpu", scenario_gpu },
 		{ "gpu_video", scenario_gpu_video },
 		{ "first_white", scenario_first_white },

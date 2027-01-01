@@ -622,7 +622,7 @@ camera_init(void)
 	}
 	original_factory = (factory_fn)was;
 #ifdef HAKIOS_IOS27
-	camera_iris_install(false);
+	camera_capabilities_install(false);
 	graph_hooks();
 	preview_hooks();
 #ifdef __OBJC__

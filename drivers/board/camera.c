@@ -3995,9 +3995,10 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.sensor = hw_index;
 	f.focus = kona_live() ? HAKIOS_CAMERA_NO_FOCUS : af_position;
 	strlcpy(f.chip, hw->chip, sizeof(f.chip));
-	f.upside_down = hakios_board()->cameras.sensors[hw_index].upside_down;
+	/* (the K40's front module sits the other way up than its main one) */
+	f.upside_down = kona ? hw_index == 1 : hakios_board()->cameras.sensors[hw_index].upside_down;
 	f.darwin_back = hakios_board()->cameras.darwin_sensor;
-	f.darwin_front = kona ? 0xff : hakios_board()->cameras.darwin_front;
+	f.darwin_front = !kona ? hakios_board()->cameras.darwin_front : kr.front && sensor_count > 1 ? 1 : 0xff;
 	if (kona_live()) {
 		f.unused = HAKIOS_CAMERA_LOAN;
 		if (uio_resid(uio) == (user_ssize_t)sizeof(struct hakios_camera_lease)) {
@@ -4099,6 +4100,7 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		else if (uio_resid(uio) || c.bytes) error = EINVAL;
 		else if (c.command == HAKIOS_CAMERA_GPU && kr.gpu) error = kona_lease_gpu(&c);
 		else if (c.command == HAKIOS_CAMERA_RELEASE) error = kona_lease_release(&c);
+		else if (c.command == HAKIOS_CAMERA_SENSOR && kr.front) error = c.a < sensor_count ? kona_select_live(&c) : ENXIO;
 		else if (c.command != HAKIOS_CAMERA_EXPOSURE) error = EPERM;
 		lck_mtx_unlock(&darwin_lock);
 		if (error || c.command != HAKIOS_CAMERA_EXPOSURE) return error;

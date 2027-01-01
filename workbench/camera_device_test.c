@@ -684,6 +684,9 @@ static const char *tuning_path;         /* what /hakios/fw/camera-<chip>.isp is 
 static uintptr_t raw_address;
 static uint64_t loan_token;
 static unsigned returned, bad_loan;
+static bool front_capable, reject_select, selected, wrong_header, wrong_lease, force_pipe;
+static unsigned torch_tries, torch_zero, front_given;
+#define TORCH_FD 901
 
 static int
 test_stat(const char *path, struct stat *st)
@@ -696,6 +699,10 @@ test_stat(const char *path, struct stat *st)
 static int
 test_open(const char *path, int flags, ...)
 {
+	if (front_capable && !strcmp(path, "/dev/hakios-torch")) {
+		++torch_tries;
+		return TORCH_FD;
+	}
 	if (strcmp(path, HAKIOS_CAMERA_DEVICE) == 0) {
 		int fd = CAMERA_FD;
 
@@ -705,6 +712,8 @@ test_open(const char *path, int flags, ...)
 			errno = EIO;
 			fd = -1;
 		} else {
+			if (front_capable && (kernel.opens != kernel.closes || loan_token)) ++bad_loan;
+			selected = false;
 			kernel.opens++;
 		}
 		pthread_mutex_unlock(&kernel.lock);
@@ -732,7 +741,7 @@ test_read(int fd, void *buffer, size_t bytes)
 	usleep(500);                    /* (a frame's time, short) */
 	pthread_mutex_lock(&kernel.lock);
 	kernel.reads++;
-	if (kernel.pipe_at == kernel.opens && (kernel.opens == 2 || kernel.sequence == 5)) {
+	if (force_pipe || (kernel.pipe_at == kernel.opens && (kernel.opens == 2 || kernel.sequence == 5))) {
 		kernel.pipe_errors++;
 		pthread_mutex_unlock(&kernel.lock);
 		errno = EPIPE;
@@ -756,10 +765,25 @@ test_read(int fd, void *buffer, size_t bytes)
 		f.height = 3000;
 		f.stride = 5008;
 		f.unused = HAKIOS_CAMERA_LOAN;
-		f.darwin_front = HAKIOS_CAMERA_NONE;
+		f.darwin_front = front_capable ? 1 : HAKIOS_CAMERA_NONE;
+		if (front_capable && !selected) ++bad_loan;
+		if (bytes == sizeof(f) ? wrong_header : wrong_lease) f.sensor ^= 1;
 		f.focus = 300;  /* even a reported position must not enable a motor */
 		memcpy(f.chip, "IMX582", 7);
-		if (bytes == sizeof(f) && (f.sequence == 1 || kernel.opens > 1)) {
+		if (f.sensor == 1) {
+			memcpy(f.chip, "S5K3T2", 7);
+			f.width = 2592;
+			f.height = 1940;
+			f.stride = 3248;
+			f.bayer = 2;
+			f.upside_down = 1;
+			f.line_ns = 16080;
+			f.margin = 40;
+			f.frame_lines = f.frame_lines_min = 2064;
+			f.frame_lines_max = 0xfff0;
+			f.focus = HAKIOS_CAMERA_NO_FOCUS;
+		}
+		if (bytes == sizeof(f) && (front_capable || f.sequence == 1 || kernel.opens > 1)) {
 			memcpy(buffer, &f, sizeof(f));
 			return sizeof(f);
 		}
@@ -769,7 +793,7 @@ test_read(int fd, void *buffer, size_t bytes)
 			return -1;
 		}
 		loan_token = (1ull << 38) + f.sequence;
-		struct hakios_camera_lease lease = { .frame = f, .address = raw_address, .bytes = HAKIOS_CAMERA_RAW,
+		struct hakios_camera_lease lease = { .frame = f, .address = raw_address, .bytes = f.stride * f.height,
 			.slot = 2, .token = loan_token };
 		memcpy(buffer, &lease, sizeof(lease));
 		return sizeof(lease);
@@ -797,6 +821,10 @@ test_write(int fd, const void *buffer, size_t bytes)
 		memcpy(timing + strlen(timing), buffer, bytes);
 		return (ssize_t)bytes;
 	}
+	if (fd == TORCH_FD && bytes == sizeof(uint32_t)) {
+		if (!*(const uint32_t *)buffer) ++torch_zero;
+		return (ssize_t)bytes;
+	}
 	if (fd != CAMERA_FD) {
 		return write(fd, buffer, bytes);
 	}
@@ -806,6 +834,13 @@ test_write(int fd, const void *buffer, size_t bytes)
 		    c->a == (uint32_t)loan_token && c->b == (uint32_t)(loan_token >> 32)) {
 			loan_token = 0;
 			returned++;
+		} else if (front_capable && c->command == HAKIOS_CAMERA_SENSOR) {
+			if (selected || c->a > 1 || c->b != ~0u || c->c || c->d || c->bytes) ++bad_loan;
+			if (reject_select) {
+				errno = EBUSY;
+				return -1;
+			}
+			selected = true;
 		} else if (c->command != HAKIOS_CAMERA_EXPOSURE) bad_loan++;
 	}
 	if (bytes >= sizeof(*c) && c->command == HAKIOS_CAMERA_SENSOR) {
@@ -821,9 +856,11 @@ static int
 test_close(int fd)
 {
 	if (fd != CAMERA_FD) {
+		if (fd == TORCH_FD) return 0;
 		return close(fd);
 	}
 	pthread_mutex_lock(&kernel.lock);
+	if (front_capable && wrong_lease) loan_token = 0; /* kernel revoke on close */
 	kernel.closes++;
 	pthread_mutex_unlock(&kernel.lock);
 	return 0;
@@ -988,6 +1025,7 @@ picture_given(void *block, CVPixelBufferRef pb, CMTime t)
 	} else {
 		CHECK(pb != NULL && pb->width == WIDTH / 2 && pb->height == HEIGHT / 2, "a picture of the pool's size");
 	}
+	if (front_capable) __atomic_add_fetch(&front_given, 1, __ATOMIC_RELEASE);
 	pictures++;
 	if (pictures == 10 || pictures == 40) {
 		live_at[pictures == 40] = __atomic_load_n(&live, __ATOMIC_RELAXED);
@@ -1013,7 +1051,7 @@ device_make(void)
 	CFArrayRef streams = NULL;
 
 	CHECK(hakios_camera_device_create(NULL, NULL, &d) == 0 && d != NULL, "the device is made");
-	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == (raw_address ? 1 : 2),
+	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == (raw_address && !front_capable ? 1 : 2),
 	    "only the installed cameras");
 	device_made = d;
 	stream_back = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
@@ -1555,10 +1593,10 @@ scenario_photo43(void)
 	still_format_zoom(s, trial);
 	CHECK(!CFDictionaryGetValue(trial, still_zoom_key), "missing zoom is not borrowed from the new request");
 	md_put(trial, MD_ZOOM, number_f(2));
-	s->main_only = false;
+	s->kona_live = false;
 	still_format_zoom(s, trial);
 	CHECK(!CFDictionaryGetValue(trial, still_zoom_key), "other camera configurations stay unchanged");
-	s->main_only = true;
+	s->kona_live = true;
 	for (unsigned mode = 0; mode <= 2; mode += 2) {
 		s->zoom_mode = mode;
 		still_format_zoom(s, trial);
@@ -1607,7 +1645,7 @@ scenario_imx582(void)
 	check_picture_configs(stream_back);
 	preview_configure(stream_back);
 	struct stream *s = stream_of(stream_back);
-	CHECK(s->main_only && !s->camera->front, "only the wired rear camera");
+	CHECK(s->kona_live && !s->camera->front, "only the wired rear camera");
 	check_iris();
 	check_connections(true);
 	check_zoom_points(s);
@@ -1626,9 +1664,9 @@ scenario_imx582(void)
 	CHECK(!preview_cadence(s, true), "client maximum wins");
 	s->max_fps = 30;
 	CHECK(!preview_cadence(s, false) && preview_cadence(s, true) == 3, "leased preview only");
-	s->main_only = false;
+	s->kona_live = false;
 	CHECK(!preview_cadence(s, true), "single rear camera only");
-	s->main_only = true;
+	s->kona_live = true;
 	s->max_fps = before;
 	s->ae30 = 0;
 	s->preview4 = true;
@@ -1699,6 +1737,112 @@ static void scenario_gpu_video(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam
 static void scenario_gpu_video_default(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0", false); }
 static void scenario_gpu_video_profile(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu=2 cam_gpu_video=1", false); }
 static void scenario_gpu_video_off(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu=0 cam_gpu_video=1", false); }
+
+/* A switch is a new session, even when the previous one ended before
+ * the first header. No frame of one port can fulfil the other's ask. */
+static unsigned aim;
+static bool delivered(void) { return __atomic_load_n(&front_given, __ATOMIC_ACQUIRE) >= aim; }
+static bool front_ended(void) { return __atomic_load_n(&stream_of(all_streams[1])->worker_done, __ATOMIC_ACQUIRE); }
+
+static void
+scenario_front(void)
+{
+	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
+	void *p = mmap(NULL, bytes, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	CHECK(p != MAP_FAILED, "one RAW ring");
+	if (p == MAP_FAILED) return;
+	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
+#define LIVE_BOTH "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1 "
+	const char *deny[] = { "cam_front=1", LIVE_BOTH "cam_front=1", LIVE_BOTH "cam_fake=1", LIVE_BOTH "cam_lens=1",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=0", "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=01" };
+	for (unsigned i = 0; i < sizeof(deny) / sizeof(*deny); ++i) {
+		camera_args = deny[i];
+		device_make();
+		CHECK(!all_streams[1], "only a clean request on the real board can add a second port");
+		device_end();
+	}
+	camera_args = LIVE_BOTH "cam_isp4=1 cam_gpu=1";
+#undef LIVE_BOTH
+	front_capable = true;
+	device_make();
+	CMBaseObjectRef front = all_streams[1];
+	CHECK(front && hakios_camera_single_live(), "two ports, one live service");
+	if (!front) goto end;
+	struct stream *s = stream_of(front);
+	CHECK(s->camera->front && s->port == port_front && s->camera->base_zoom == 1 && !s->zoom_mode, "front identity and zoom");
+	CHECK(!s->gpu_preview && !s->preview4 && preview_cadence(s, true) == 3, "CPU preview and continuous exposure");
+	CHECK(CFArrayGetCount(s->formats) == 3, "N104 photo, FES and video");
+	CFDictionaryRef info = NULL;
+	CHECK(!stream_copy_property(front, CFSTR("ModuleInfo"), NULL, &info) && info, "front module");
+	if (info) {
+		const struct cf *id = CFDictionaryGetValue(info, CFSTR("sensorID"));
+		const struct cf *af = CFDictionaryGetValue(info, CFSTR("ModuleActuatorID"));
+		CHECK(id && id->integer == 0x0514 && af && !af->integer, "N104 fixed focus");
+		CFRelease(info);
+	}
+	CFNumberRef on = number_f(1);
+	stream_set_property(front, CFSTR("TorchLevel"), on);
+	stream_set_property(front, CFSTR("AutoFocusNow"), kCFBooleanTrue);
+	CHECK(!torch_tries && !s->af_now, "no focus or torch on front");
+	CFArrayRef pair = CFArrayCreate(NULL, (const void *[]){ stream_back, front }, 2, &kCFTypeArrayCallBacks);
+	OSStatus both = device_request_streams(device_made, pair, NULL);
+	CFRelease(pair);
+	CHECK(both == ERR_NOT_AVAILABLE && !kernel.opens, "never offer two running streams at once");
+	if (both != ERR_NOT_AVAILABLE) {
+		stream_stop(stream_back);
+		stream_stop(front);
+		CFRelease(on);
+		goto end;
+	}
+	check_picture_configs(front);
+	preview_configure(front);
+	preview_configure(stream_back);
+	/* Refused selection, camera returning the other header, and camera
+	 * changing between header and lease must all close without output. */
+	for (int i = 0; i < 3; ++i) {
+		reject_select = i == 0;
+		wrong_header = i == 1;
+		wrong_lease = i == 2;
+		unsigned before = kernel.reads;
+		CHECK(!stream_start(front), "worker started");
+		CHECK(wait_for(front_ended, 2000), "worker refused wrong sensor");
+		stream_stop(front);
+		CHECK(!pictures && kernel.reads == before + (unsigned)i && !kernel_fault, "no substituted frame on refusal %d", i);
+	}
+	wrong_lease = false;
+	for (int i = 0; i < 6; ++i) {
+		CMBaseObjectRef st = i % 2 ? stream_back : front;
+		CHECK(!stream_start(st), "start port %u", i % 2);
+		aim = __atomic_load_n(&front_given, __ATOMIC_ACQUIRE) + 2;
+		CHECK(wait_for(delivered, 2000), "two frames in new session");
+		if (!i) {
+			CHECK(!stream_set_property(st, CFSTR("StillImageCaptureNow"), kCFBooleanTrue), "front shutter accepted");
+			aim = __atomic_load_n(&front_given, __ATOMIC_ACQUIRE) + 3;
+			CHECK(wait_for(delivered, 2000) && __atomic_load_n(&s->stills_given, __ATOMIC_RELAXED) == 1, "front photograph delivered");
+		}
+		pthread_mutex_lock(&kernel.lock);
+		CHECK(kernel.sensor == (unsigned)!(i % 2), "right port active");
+		pthread_mutex_unlock(&kernel.lock);
+		if (st == stream_back) stream_set_property(st, CFSTR("TorchLevel"), on);
+	}
+	pthread_mutex_lock(&kernel.lock);
+	force_pipe = true; /* a clean failure while the rear torch is on */
+	pthread_mutex_unlock(&kernel.lock);
+	CHECK(wait_for(worker_ended, 2000), "rear session is gone");
+	force_pipe = false;
+	stream_set_property(stream_back, CFSTR("TorchLevel"), on);
+	CHECK(stream_of(stream_back)->torch < 0 && torch_zero == 3, "a late request cannot relight a dead stream");
+	for (int i = 0; i < 16; ++i)
+		CHECK(!stream_start(i % 2 ? stream_back : front), "rapid switch");
+	CHECK(!stream_stop(stream_back) && !stream_stop(front), "both stopped");
+	CHECK(kernel.sensor_commands + 1 == kernel.opens && !bad_loan && !loan_token, "one selection after each open, before read");
+	CHECK(torch_tries && torch_zero && !raw_allocs && !gpu_calls && gpu_warms == 11, "rear only warms GPU and releases torch");
+	CFRelease(on);
+end:
+	device_end();
+	CHECK(!outstanding, "released all workers' allocations");
+	munmap(p, bytes);
+}
 
 static void scenario_gpu_card(void)
 {
@@ -1865,7 +2009,7 @@ scenario_imx582_reopen(void)
 	struct stream *s = stream_of(stream_back);
 	CFArrayRef only = NULL;
 	device_copy_property(device_made, CFSTR("StreamArray"), NULL, &only);
-	CHECK(s->main_only && CFArrayGetCount(only) == 1, "the single rear device");
+	CHECK(s->kona_live && CFArrayGetCount(only) == 1, "the single rear device");
 	preview_configure(stream_back);
 	kernel.pipe_at = 1;
 	CHECK(stream_start(stream_back) == 0, "live");
@@ -2074,7 +2218,7 @@ scenario_timing(void)
 	preview_add(&w, &p, 1.99f, 10, 12);
 	p.paths = ISP_SKIPPED;
 	preview_add(&w, &p, 1, 10, 12);
-	preview_report(&w, 60, 1);
+	preview_report(&w, 60, 1, "IMX582");
 	CHECK(strstr(timing, "end=60 crop=1x path=isp4 n=2 cpu_ms=2.00 wall_ms=5.00 read_ms=15.00 stats_ms=13.00 "
 	    "samples=2 limit/asked_MHz g0=1200/1200 g1=2200/2400 g2=2500/3000"), "primary sums and averages: %s", timing);
 	CHECK(strstr(timing, "crop=1x path=nearest n=1"), "same zoom and different path");
@@ -2082,7 +2226,7 @@ scenario_timing(void)
 	    "missing clock data keeps timing");
 	CHECK(strstr(timing, "crop=other path=mixed n=1") && !strstr(timing, "crop=1x path=mixed"), "partial fallback and zoom");
 	timing[0] = 0;
-	preview_report(&w, 120, 1);
+	preview_report(&w, 120, 1, "IMX582");
 	CHECK(!timing[0], "no stale data from previous interval");
 }
 
@@ -2090,6 +2234,7 @@ static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+	{ "front", scenario_front },
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },

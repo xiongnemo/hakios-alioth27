@@ -246,7 +246,7 @@ isp_ae_refused(struct isp *isp)
 	isp->asked = false;
 }
 
-/* IMX582 only. The requested total is in exposure lines at unity
+/* IMX582 or S5K3T2. The requested total is in exposure lines at unity
  * gain. Use the first 30 Hz frame's integration time, then analog gain,
  * then digital gain. Only lengthen the period if 3.2x is insufficient.
  * The input to the slew limiter is the frame we got, not the last ask. */
@@ -312,8 +312,13 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	const bool settled = ratio > 0.94 && ratio < 1.06;
 	const bool imx582 = f->frame_lines_min == 3054 && f->margin == 40 &&
 	    f->gain_unity == 256 && f->gain_max == 4096;
-	const bool continuous = imx582 && isp->ae30 == 3 && f->frame_lines >= f->frame_lines_min &&
-	    f->frame_lines <= longest && longest <= 6108 && longest <= f->frame_lines_max;
+	/* The S5K3T2's other 2592x1940 mode runs at 60 Hz. Admit only
+	 * mode 1 of the wired front module, whose 16x limit is 512. */
+	const bool front = f->sensor == 1 && f->darwin_front == 1 && !memcmp(f->chip, "S5K3T2", sizeof("S5K3T2")) &&
+	    f->format == 1 && f->width == 2592 && f->height == 1940 && f->stride == 3248 && f->bayer == 2 &&
+	    f->frame_lines_min == 2064 && f->line_ns == 16080 && f->margin == 40 && f->gain_unity == 32 && f->gain_max == 512;
+	const bool continuous = (imx582 || front) && isp->ae30 == 3 && f->frame_lines >= f->frame_lines_min &&
+	    f->frame_lines <= longest && longest <= 2 * f->frame_lines_min && longest <= f->frame_lines_max;
 	const bool trial = continuous || (imx582 && (isp->ae30 == 1 || isp->ae30 == 2));
 	/* At constant brightness there may still be a shorter exposure with
 	 * the same integrated gain. Mode 1 allows no extra digital gain.
@@ -431,6 +436,16 @@ isp_awb_begin(struct isp *isp)
 	const struct isp_tuning *t = isp->tuning;
 	uint32_t best = 0;
 
+	if (!t && isp->neutral_if_untuned) {
+		/* Do not carry another module's calibration across a switch.
+		 * Digital gain belongs to exposure and stays independent. */
+		for (int i = 0; i < 3; ++i) {
+			isp->wb[i] = 1;
+			for (int j = 0; j < 3; ++j) isp->ccm[i][j] = i == j;
+		}
+		isp->lsc.on = false;
+		return;
+	}
 	if (t == NULL || t->refs < 2) {
 		return;
 	}
@@ -455,6 +470,7 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	 */
 	float r, b;
 
+	if (!isp->tuning && isp->neutral_if_untuned) return;
 	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
 		r = (float)(1 / s->neutral[0]);
 		b = (float)(1 / s->neutral[1]);

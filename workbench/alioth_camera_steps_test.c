@@ -78,6 +78,12 @@ int main(void)
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_photo_trace=1 cam_43=1 cam_isp4=1", &r) &&
 	    r.cam == 5 && r.nom && !r.fake && r.last == K_START);
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_photo_trace=0", &r));
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1", &r));
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=0", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=2", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_front=1 cam_front=0", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_front=1", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 cam_fake=1 cam_front=1", &r));
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_video_trace=1 cam_photo_trace=1", &r));
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_video_trace=0", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_video_trace=1 cam_video_trace=1", &r));

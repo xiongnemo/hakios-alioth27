@@ -16,6 +16,7 @@
 #define HAKIOS_CAMERA_RELEASE  5u     /* a/b: token low/high, c: slot, d: 0 */
 #define HAKIOS_CAMERA_SLOTS    3u
 #define HAKIOS_CAMERA_RAW      (5008u * 3000u)
+#define HAKIOS_CAMERA_FRONT_RAW (3248u * 1940u)
 #define HAKIOS_CAMERA_PAGE     16384u
 
 struct hakios_camera_lease {
@@ -30,9 +31,16 @@ static inline int
 hakios_camera_loan_shape(const struct hakios_camera_frame *f)
 {
 	for (unsigned i = 0; i < 8; ++i) if (f->magic[i] != HAKIOS_CAMERA_MAGIC[i]) return 0;
-	return f->unused == HAKIOS_CAMERA_LOAN && f->header_bytes == sizeof(*f) &&
-	    f->sensor == 0 && f->width == 4000 && f->height == 3000 && f->stride == 5008 &&
-	    f->format == 1 && f->bayer <= 3 && f->gain_unity && f->line_ns &&
+	if (f->unused != HAKIOS_CAMERA_LOAN || f->header_bytes != sizeof(*f) || f->format != 1) return 0;
+	if (f->sensor == 1)
+		return f->width == 2592 && f->height == 1940 && f->stride == 3248 &&
+		    f->bayer == 2 && f->gain_unity == 32 && f->gain_max == 512 && f->margin == 40 &&
+		    f->frame_lines_min == 2064 && f->line_ns == 16080 && f->focus == HAKIOS_CAMERA_NO_FOCUS &&
+		    f->upside_down == 1 && f->darwin_back == 0 && f->darwin_front == 1 &&
+		    f->chip[0] == 'S' && f->chip[1] == '5' && f->chip[2] == 'K' && f->chip[3] == '3' &&
+		    f->chip[4] == 'T' && f->chip[5] == '2' && !f->chip[6];
+	return f->sensor == 0 && f->width == 4000 && f->height == 3000 && f->stride == 5008 &&
+	    f->bayer <= 3 && f->gain_unity && f->line_ns &&
 	    f->chip[0] == 'I' && f->chip[1] == 'M' && f->chip[2] == 'X' && f->chip[3] == '5' &&
 	    f->chip[4] == '8' && f->chip[5] == '2' && !f->chip[6];
 }
@@ -41,7 +49,8 @@ static inline int
 hakios_camera_lease_valid(const struct hakios_camera_lease *l)
 {
 	return hakios_camera_loan_shape(&l->frame) && l->token && l->slot < HAKIOS_CAMERA_SLOTS &&
-	    l->bytes == HAKIOS_CAMERA_RAW && l->address && !(l->address & (HAKIOS_CAMERA_PAGE - 1)) &&
+	    l->bytes == (l->frame.sensor == 1 ? HAKIOS_CAMERA_FRONT_RAW : HAKIOS_CAMERA_RAW) &&
+	    l->address && !(l->address & (HAKIOS_CAMERA_PAGE - 1)) &&
 	    l->address <= UINT64_MAX - l->bytes;
 }
 

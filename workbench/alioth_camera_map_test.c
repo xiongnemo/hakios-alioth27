@@ -66,7 +66,7 @@ static int vnode_isreg(vnode_t v) { return v != NULL; }
 static int vnode_vfsisrdonly(vnode_t v) { (void)v; return readonly; }
 static void hakios_cache_flush(vm_offset_t from, vm_offset_t to)
 {
-	CHECK(!darwin_lock && from == ring + 2 * ring_place_bytes && to - from == HAKIOS_CAMERA_RAW);
+	CHECK(!darwin_lock && from == ring + 2 * ring_place_bytes && to - from == ring_frame_bytes);
 }
 static user_ssize_t uio_resid(struct uio *io) { return io->n; }
 static int uiomove(caddr_t bytes, int n, struct uio *io)
@@ -109,7 +109,7 @@ void hakios_cam_drop(void *storage)
 void *hakios_cam_readonly(void *storage, uint64_t offset, uint64_t length, uint64_t *out)
 {
 	CHECK(storage == &refs && refs && maps == 0 && !darwin_lock);
-	CHECK(offset == 2 * ring_place_bytes && length == round_page(HAKIOS_CAMERA_RAW));
+	CHECK(offset == 2 * ring_place_bytes && length == round_page(ring_frame_bytes));
 	CHECK(offset + length == ring_bytes - PLACE_SPARE);
 	if (fail == FAIL_MAP) return NULL;
 	*out = 0x50000000 + (fail == FAIL_VA);
@@ -137,6 +137,15 @@ int main(void)
 	struct hakios_camera_frame f = { .magic = HAKIOS_CAMERA_MAGIC, .width = 4000, .height = 3000,
 	    .header_bytes = sizeof(f), .stride = 5008, .format = 1, .chip = "IMX582", .gain_unity = 256,
 	    .line_ns = 16466, .sequence = 10, .unused = HAKIOS_CAMERA_LOAN };
+	struct hakios_camera_frame front = { .magic = HAKIOS_CAMERA_MAGIC, .width = 2592, .height = 1940,
+	    .header_bytes = sizeof(front), .stride = 3248, .format = 1, .chip = "S5K3T2", .sensor = 1,
+	    .line_ns = 16080, .sequence = 10, .unused = HAKIOS_CAMERA_LOAN, .bayer = 2, .gain_unity = 32,
+	    .gain_max = 512, .frame_lines_min = 2064, .upside_down = 1, .darwin_front = 1, .focus = HAKIOS_CAMERA_NO_FOCUS, .margin = 40 };
+	CHECK(hakios_camera_loan_shape(&front));
+	front.stride = 5008; CHECK(!hakios_camera_loan_shape(&front)); front.stride = 3248;
+	front.bayer = 0; CHECK(!hakios_camera_loan_shape(&front)); front.bayer = 2;
+	front.sensor = 0; CHECK(!hakios_camera_loan_shape(&front)); front.sensor = 1;
+	front.chip[5] = '3'; CHECK(!hakios_camera_loan_shape(&front)); front.chip[5] = '2';
 	CHECK(kona_live());
 	fake = true; CHECK(!kona_live()); fake = false;
 	level = 4; CHECK(!kona_live()); level = 5;
@@ -203,6 +212,60 @@ int main(void)
 	kona_end_request();
 	lck_mtx_unlock(&darwin_lock);
 	CHECK(!kona_loan.read_error && !refs);
+
+	/* The sensor is the owner's to choose, once an open and before its first read. */
+	struct hakios_camera_command pick = { .command = HAKIOS_CAMERA_SENSOR, .a = 1, .b = ~0u };
+	lck_mtx_lock(&darwin_lock);
+	CHECK(kona_select_live(&pick) == EBUSY);        /* (a request was begun on this open) */
+	lck_mtx_unlock(&darwin_lock);
+	kona_camera_close();
+	lck_mtx_lock(&darwin_lock);
+	CHECK(kona_select_live(&pick) == EPERM);
+	lck_mtx_unlock(&darwin_lock);
+	CHECK(!kona_camera_open(&who) && !kona_loan.sensor);
+	lck_mtx_lock(&darwin_lock);
+	id++; CHECK(kona_select_live(&pick) == EPERM); id--;
+	pick.a = 2; CHECK(kona_select_live(&pick) == EINVAL); pick.a = 1;
+	pick.b = 0; CHECK(kona_select_live(&pick) == EINVAL); pick.b = ~0u;
+	pick.c = 1; CHECK(kona_select_live(&pick) == EINVAL); pick.c = 0;
+	pick.d = 1; CHECK(kona_select_live(&pick) == EINVAL); pick.d = 0;
+	pick.bytes = 1; CHECK(kona_select_live(&pick) == EINVAL); pick.bytes = 0;
+	broken = true; CHECK(kona_select_live(&pick) == EIO); broken = false;
+	darwin_wanted = true; CHECK(kona_select_live(&pick) == EBUSY); darwin_wanted = false;
+	darwin_streaming = true; CHECK(kona_select_live(&pick) == EBUSY); darwin_streaming = false;
+	darwin_readers = 1; CHECK(kona_select_live(&pick) == EBUSY); darwin_readers = 0;
+	kona_loan.serving = true; CHECK(kona_select_live(&pick) == EBUSY); kona_loan.serving = false;
+	CHECK(!kona_loan.selected && !kona_loan.sensor && !kona_select_live(&pick) && kona_loan.sensor == 1);
+	CHECK(kona_select_live(&pick) == EBUSY);
+	lck_mtx_unlock(&darwin_lock);
+	/* Its memory and its loans are the front module's shape, and no other's. No picture of it goes to the GPU. */
+	CHECK(!kona_storage_alloc(&ring) && !refs);
+	ring_frame_bytes = HAKIOS_CAMERA_FRONT_RAW;
+	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
+	ring_bytes = RING * ring_place_bytes;
+	CHECK(kona_storage_alloc(&ring) && refs == 1);
+	lck_mtx_lock(&darwin_lock);
+	darwin_readers = 1;
+	place[2].state = PLACE_READING;
+	CHECK(lend(&f) == EIO && !maps);                /* (the main one's frame on the front one's stream) */
+	CHECK(!lend(&front) && maps && hakios_camera_lease_valid(&reply.reply) && reply.reply.bytes == HAKIOS_CAMERA_FRONT_RAW);
+	struct hakios_camera_command loan = { .command = HAKIOS_CAMERA_GPU, .a = (uint32_t)reply.reply.token, .b = (uint32_t)(reply.reply.token >> 32), .c = 2, .d = 17 };
+	CHECK(kona_lease_gpu(&loan) == EPERM && !kona_loan.gpu);
+	loan.command = HAKIOS_CAMERA_RELEASE;
+	loan.d = 0;
+	CHECK(!kona_lease_release(&loan) && !maps && place[2].state == PLACE_FREE);
+	darwin_readers = 0;
+	void *front_ring = kona_storage_detach();
+	lck_mtx_unlock(&darwin_lock);
+	hakios_cam_drop(front_ring);
+	ring = 0;
+	calls = 0;
+	kona_camera_close();
+	CHECK(!kona_camera_open(&who) && !kona_loan.sensor && !kona_loan.selected && !refs);
+	ring_frame_bytes = HAKIOS_CAMERA_RAW;
+	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
+	ring_bytes = RING * ring_place_bytes;
+
 	for (fail = FAIL_ALLOC; fail <= FAIL_ALIGN; fail++) CHECK(!kona_storage_alloc(&ring) && !refs);
 	fail = 0;
 	ring_bytes--; CHECK(!kona_storage_alloc(&ring)); ring_bytes++;
