@@ -86,7 +86,7 @@ changes on reboot. The table also covers separate development tests, including p
 | Brightness | Works | Owner · Adjusted in Control Center and automatically. |
 | Touch | Works | Owner and logs · Taps, scrolling and switching apps on the touchscreen. |
 | Side and volume buttons | Works | Owner · Screen off and on, volume up and down. |
-| Adreno 650 / Metal | Works | Logs · Arcturus draws the home screen and apps. [System Check](https://github.com/xiongnemo/ios-system-check) ran 211 graphics tests on 1 January 2027. **205 passed, 0 failed, 6 skipped**, no crashes. In that run an app heard within 0.25 ms that its work was done. A hung GPU is restarted after about five seconds and the system carries on: three of three in tests. |
+| Adreno 650 / Metal | Works | Logs · Arcturus draws the home screen and apps. [System Check](https://github.com/xiongnemo/ios-system-check) ran 214 graphics tests on 1 January 2027. **208 passed, 0 failed, 6 skipped**, no crashes. In that run an app heard within 0.25 ms that its work was done. A hung GPU is restarted after about five seconds and the system carries on: three of three in tests. |
 | CPU and thermal control | Works | Logs · CPU clusters reached 2,419 and 2,841 MHz. The phone reduces clocks as it warms up. |
 | Wi-Fi | Works | Owner and logs · Joined a network, transferred data on both bands and browsed in Safari. |
 | Bluetooth | Partly | Owner · Paired and connected with another phone. Headphones and other accessories are untested. |
