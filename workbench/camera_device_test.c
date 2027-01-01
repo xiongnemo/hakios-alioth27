@@ -1561,6 +1561,14 @@ scenario_imx582(void)
 	set_one(stream_back, "VideoOutputConfigurations", "PrimaryScaler", config);
 	CFRelease(config);
 	CFRelease(pool);
+	struct lease_times t = {0};
+	struct hakios_camera_frame frame = { .time = 300, .line_ns = 20000, .frame_lines = 3300 };
+	lease_time(&t, &frame, 100, 330, 18);
+	frame.frame_lines = 1650;
+	lease_time(&t, &frame, 400, 450, 20);
+	lease_time(&t, &frame, 100, 200, 1000);
+	CHECK(t.ready == 200 && t.tail == 80 && t.cpu_ns == 38 && t.long_frame == 1 &&
+	    t.queued == 1 && t.invalid == 1 && t.period_ns == 99000000, "READY split, queued, malformed and sensor cadence");
 	CHECK(preview4_requested("cam=5\tcam_isp4=1 cam_zoom=1") && !preview4_requested("") &&
 	    !preview4_requested("cam_isp4=0") && !preview4_requested("cam_isp4=11") &&
 	    !preview4_requested("xcam_isp4=1") && !preview4_requested("cam_isp4=1 cam_isp4=1"), "one explicit preview word");

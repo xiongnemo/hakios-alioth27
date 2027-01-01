@@ -535,7 +535,7 @@ struct stream {
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            preview4;
-	unsigned        ae30;
+	unsigned        ae30, gpu_preview;
 	uint64_t        render_wall, render_busy, render_cpu_ns;
 	unsigned        render_four;    /* complete conversions during this timing window */
 	bool            main_only;      /* IMX582 live, no switch or lens motor */
@@ -1163,6 +1163,7 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 #endif
 	s->preview4 = preview4_requested(args);
 	s->ae30 = preview_option(args, "cam_ae30", 2);
+	s->gpu_preview = preview_option(args, "cam_gpu", 2);
 	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
 	 * Keep the sensor, cadence and both FES scalers. Give the graph
 	 * Photo's 4:3 crop for StillImage and GDC before it builds pools.
@@ -1179,6 +1180,32 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 /* Split each existing 60-frame interval by the applied sensor crop and
  * the route actually taken by all the pieces of the primary preview.
  * Keep only bounded sums, including when zoom changes every frame. */
+/* place_written stamps READY with the same mach_absolute_time() as
+ * read. A queued frame costs zero waiting here. The tail includes wakeup,
+ * the RAW cache flush, mapping and the 144-byte reply. It is NOT copy time.
+ * Thread time overlaps wall time. No assumption about the sensor's rate. */
+struct lease_times {
+	uint64_t ready, tail, cpu_ns, period_ns;
+	unsigned queued, long_frame, invalid;
+};
+
+static void
+lease_time(struct lease_times *t, const struct hakios_camera_frame *f, uint64_t start, uint64_t end, uint64_t cpu)
+{
+	if (!f->time || f->time > end || start > end) {
+		++t->invalid;
+		return;
+	}
+	uint64_t ready = f->time > start ? f->time : start;
+	t->queued += ready == start;
+	t->ready += ready - start;
+	t->tail += end - ready;
+	t->cpu_ns += cpu;
+	uint64_t ns = (uint64_t)f->frame_lines * f->line_ns;
+	t->period_ns += ns;
+	t->long_frame += ns > 35000000;
+}
+
 struct preview_sample {
 	struct hakios_cpu_mhz_v1 mhz;
 	uint64_t cpu_ns, wall;
@@ -2028,6 +2055,7 @@ worker(void *context)
 	uint64_t t_read = 0, t_stats = 0, t_af = 0, t_out[OUTPUTS] = { 0 }, n_out[OUTPUTS] = { 0 }, t_wait = 0, window_start = 0, window_frames = 0;
 	uint64_t mark = mach_absolute_time();
 	struct preview_window previews = { 0 };
+	struct lease_times lease = { 0 };
 	unsigned trace_frames = 0;
 	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
@@ -2086,10 +2114,13 @@ worker(void *context)
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
 			continue;
 		}
+		bool profile = mapped && s->main_only && s->gpu_preview;
+		uint64_t cpu0 = profile ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
 		uint64_t r0 = mach_absolute_time();
 		n = read(device, mapped ? (void *)&loan : (void *)buffer, bytes);
 		int read_error = n < 0 ? errno : 0;
 		uint64_t r1 = mach_absolute_time();
+		uint64_t cpu1 = profile ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
 
 		const struct hakios_camera_frame *f = mapped ? &loan.frame : (const void *)buffer;
 		if (mapped && n >= 0 && (n != (ssize_t)sizeof(loan) || !hakios_camera_lease_valid(&loan) ||
@@ -2123,6 +2154,7 @@ worker(void *context)
 		if (window_start == 0) window_start = r0;
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
+		if (profile) lease_time(&lease, f, r0, r1, cpu1 >= cpu0 ? cpu1 - cpu0 : 0);
 		if (mapped && s->main_only && s->ae30) {
 			isp.ae30 = preview_cadence(s, mapped);
 			isp_ae_feedback(&isp, f);
@@ -2272,6 +2304,14 @@ worker(void *context)
 			    output_names[0], n_out[0] ? t_out[0] * k * 60 / n_out[0] : 0.0, (unsigned long long)n_out[0], output_names[1],
 			    n_out[1] ? t_out[1] * k * 60 / n_out[1] : 0.0, (unsigned long long)n_out[1], output_names[2],
 			    n_out[2] ? t_out[2] * k * 60 / n_out[2] : 0.0, (unsigned long long)n_out[2]);
+			if (profile) {
+				unsigned n = 60 - lease.invalid;
+				double ms = n ? k * 60 / n : 0;
+				say("IMX582 lease n=%u queued=%u invalid=%u pre_ready_ms=%.3f tail_ms=%.3f read_cpu_ms=%.3f sensor_ms=%.3f long=%u copied=0",
+				    n, lease.queued, lease.invalid, lease.ready * ms, lease.tail * ms,
+				    n ? lease.cpu_ns / 1e6 / n : 0, n ? lease.period_ns / 1e6 / n : 0, lease.long_frame);
+				lease = (struct lease_times){0};
+			}
 			if (use_four) say("IMX582 isp4: %u complete conversions in 60 frames", s->render_four);
 			if (mapped && s->main_only) preview_report(&previews, s->frames, k * 60);
 			s->render_four = 0;
