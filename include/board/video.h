@@ -2,7 +2,8 @@
  * /dev/hakios-video0 and /dev/hakios-video1: the SM8250's video unit for Darwin (boot-arg venus=2; the kernel's
  * bsd/dev/board/venus_service.h). Each is one session of the encoder, and is open once at a time (EBUSY).
  *
- *   BEGIN    the codec, the pictures' size and how a line of them lies in memory; the unit is switched on if it is not
+ *   open()   switches the unit on if it is not (a third of a second), or says that it cannot be had: EIO, ENXIO
+ *   BEGIN    the codec, the pictures' size and how a line of them lies in memory
  *   PICTURE  an IOSurface of that size, 420v or 420f, encoded from where it lies: nothing is copied. It is held until it is done.
  *            EAGAIN: as many as there is room for are on their way. EOPNOTSUPP: its memory is not laid out as the unit reads it
  *   TAKE     the next encoded picture, in the order they were given, copied out (that is the one copy, of some ten kilobytes).

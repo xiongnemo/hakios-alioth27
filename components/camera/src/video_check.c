@@ -171,7 +171,7 @@ main(int argc, char **argv)
 	height = (uint32_t)atoi(argv[3]);
 	stride = (width + 127) & ~127u;
 	began = now_us();
-	if ((error = video_unit_open(&u, hevc ? HAKIOS_VIDEO_HEVC : HAKIOS_VIDEO_H264, width, height, stride, 30000, bitrate, 30)) != 0) {
+	if ((error = video_unit_have(&u)) != 0 || (error = video_unit_begin(&u, hevc ? HAKIOS_VIDEO_HEVC : HAKIOS_VIDEO_H264, width, height, stride, 30000, bitrate, 30)) != 0) {
 		return fail("the session", error);
 	}
 	printf("video_check: %s %u x %u: begun in %.1f ms, rooms of %u bytes, %u places\n", argv[1], width, height, (now_us() - began) / 1000.0,

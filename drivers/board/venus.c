@@ -1075,13 +1075,14 @@ static struct {
 	vm_offset_t cached;                     /* memory of ours in one piece, used only ... */
 	vm_offset_t at;                         /* ... through this mapping: both sides write words of the same lines */
 	uint32_t bytes, space;                  /* space: how many of its addresses this run shows it anything at */
+	bool kept;                              /* made once and used again for every start (venus=2): a piece of this size is hard
+	                                         * to find once the system has run for some minutes (the phone, 2027-01-02) */
 } region;
 
+/* Memory of ours in one piece, and the mapping both sides' words go through. */
 static bool
-region_on(const struct hakios_board *b)
+region_make(void)
 {
-	bool ok;
-
 	region.bytes = (uint32_t)round_page(HFI_REGION_BYTES);
 	if (kmem_alloc_contig(kernel_map, &region.cached, region.bytes, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -1090,8 +1091,23 @@ region_on(const struct hakios_board *b)
 	}
 	hakios_cache_flush(region.cached, region.cached + region.bytes);
 	region.at = ml_io_map_unmappable(kvtophys(region.cached), region.bytes, VM_WIMG_WCOMB);
-	if (region.at == 0) {
-		return no("the shared region cannot be mapped");
+	return region.at != 0 || no("the shared region cannot be mapped");
+}
+
+static bool
+region_on(const struct hakios_board *b)
+{
+	bool ok;
+
+	if (!region.kept) {
+		if (!region_make()) {
+			return false;
+		}
+	} else {
+		for (uint32_t at = 0; at < region.bytes; at += 4) {
+			*(volatile uint32_t *)(region.at + at) = 0;
+		}
+		hakios_barrier();
 	}
 	hfi_region_make((volatile void *)region.at, REGION_AT);
 	if (!space_tables(region.space) || !space_show(0, region.cached, region.bytes)) {
@@ -1107,16 +1123,20 @@ region_on(const struct hakios_board *b)
 static void
 region_off(void)
 {
+	if (space.tables != 0) {
+		kmem_free(kernel_map, space.tables, space.tables_bytes);
+		space.tables = 0;
+	}
+	if (region.kept) {
+		return;
+	}
 	if (region.at != 0) {
 		ml_io_unmap(region.at, region.bytes);
 	}
 	if (region.cached != 0) {
 		kmem_free(kernel_map, region.cached, region.bytes);
 	}
-	if (space.tables != 0) {
-		kmem_free(kernel_map, space.tables, space.tables_bytes);
-	}
-	region.at = region.cached = space.tables = 0;
+	region.at = region.cached = 0;
 }
 
 /* ---- talking ---- */

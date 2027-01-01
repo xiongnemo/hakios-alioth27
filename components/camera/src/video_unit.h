@@ -105,10 +105,9 @@ struct video_unit {
 	uint8_t *room;                  /* an encoded picture, as it came */
 };
 
-/* The first of the devices that is free. 0, or an errno: ENOENT where there is no such unit, EOPNOTSUPP a size it has not. */
+/* The first of the devices that is free, and with it the unit switched on. 0, or an errno: ENOENT where there is none. */
 static inline int
-video_unit_open(struct video_unit *u, uint32_t codec, uint32_t width, uint32_t height, uint32_t stride, uint32_t fps_milli, uint32_t bitrate,
-    uint32_t key_interval)
+video_unit_have(struct video_unit *u)
 {
 	int error = ENOENT;
 
@@ -121,9 +120,16 @@ video_unit_open(struct video_unit *u, uint32_t codec, uint32_t width, uint32_t h
 		u->fd = open(path, O_RDWR | O_CLOEXEC);
 		error = u->fd < 0 ? errno : 0;
 	}
-	if (u->fd < 0) {
-		return error;
-	}
+	return error;
+}
+
+/* ... and a session of it. EOPNOTSUPP: a size it has not. */
+static inline int
+video_unit_begin(struct video_unit *u, uint32_t codec, uint32_t width, uint32_t height, uint32_t stride, uint32_t fps_milli, uint32_t bitrate,
+    uint32_t key_interval)
+{
+	int error;
+
 	u->asked = (struct hakios_video_begin){ .version = HAKIOS_VIDEO_VERSION, .codec = codec, .width = width, .height = height, .stride = stride,
 		.fps_milli = fps_milli, .bitrate = bitrate, .key_interval = key_interval };
 	error = ioctl(u->fd, HAKIOS_VIDEO_BEGIN, &u->asked) != 0 ? errno : (u->room = malloc(u->asked.room)) == NULL ? ENOMEM : 0;

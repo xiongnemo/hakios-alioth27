@@ -300,7 +300,7 @@ unit_open(struct encoder *e, uint32_t stride, OSType format)
 	if (seconds > 0 && (keys == 0 || seconds * fps < keys)) keys = seconds * fps;
 	if (keys < 1 || keys > 1000) keys = fps;
 	e->full_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-	error = video_unit_open(&e->unit, e->codec == kCMVideoCodecType_HEVC ? HAKIOS_VIDEO_HEVC : HAKIOS_VIDEO_H264, (uint32_t)e->size.width,
+	error = video_unit_begin(&e->unit, e->codec == kCMVideoCodecType_HEVC ? HAKIOS_VIDEO_HEVC : HAKIOS_VIDEO_H264, (uint32_t)e->size.width,
 	    (uint32_t)e->size.height, stride, (uint32_t)(fps * 1000), (uint32_t)MIN(rate, 100000000), (uint32_t)keys);
 	say("hakios: video unit: a session of %dx%d, %s, %.0f bits a second, %.3g pictures, a key picture every %.0f: %s\n", e->size.width, e->size.height,
 	    e->codec == kCMVideoCodecType_HEVC ? "HEVC" : "H.264", rate, fps, keys, error != 0 ? strerror(error) : "begun");
@@ -621,9 +621,9 @@ invalidate(CMBaseObjectRef o)
 		say("hakios: video unit: %llu pictures of %dx%d (%llu keys, %llu left out, %llu failed, %llu copied), %llu bytes, %.1f ms each, the longest %.1f\n",
 		    (unsigned long long)e->pictures, e->size.width, e->size.height, (unsigned long long)e->keys, (unsigned long long)e->dropped,
 		    (unsigned long long)e->failed, (unsigned long long)e->copied, (unsigned long long)e->bytes, e->busy_us / 1000.0 / good, e->longest_us / 1000.0);
-		video_unit_close(&e->unit);
 		e->open = false;
 	}
+	video_unit_close(&e->unit);
 	e->session = NULL;
 	for (unsigned i = 0; i < PLACES; i++) {
 		if (e->copy[i] != NULL) CFRelease(e->copy[i]);
@@ -669,11 +669,22 @@ create_instance(CMVideoCodecType codec, CFAllocatorRef allocator, CMBaseObjectRe
 	struct encoder *e;
 	OSStatus status;
 
+	struct video_unit unit;
+	int error;
+
 	if (out == NULL) return kVTParameterErr;
-	if ((status = derived_create(allocator, &table, class_id(), &o)) != noErr) return status;
+	/* (the unit is had here, or it is not: VideoToolbox then takes the next encoder on its list, the one in software) */
+	if ((error = video_unit_have(&unit)) != 0) {
+		say("hakios: video unit: not to be had: %s\n", strerror(error));
+		return kVTVideoEncoderNotAvailableNowErr;
+	}
+	if ((status = derived_create(allocator, &table, class_id(), &o)) != noErr) {
+		video_unit_close(&unit);
+		return status;
+	}
 	e = of(o);
 	e->codec = codec;
-	e->unit.fd = -1;
+	e->unit = unit;
 	pthread_mutex_init(&e->lock, NULL);
 	e->properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	e->taking = dispatch_queue_create("com.hakios.video-unit", DISPATCH_QUEUE_SERIAL);

@@ -422,6 +422,15 @@ comes(unsigned n, uint32_t crc, uint64_t time, bool key)
 	CHECK(seen == crc, "the unit saw the picture %08x and not %08x", seen, crc);
 }
 
+/* What is made once and kept for the run: given back here, to see that nothing else is out. */
+static void
+kept_back_too(void)
+{
+	kmem_free(NULL, service_spare, PAGE_SIZE);
+	region.kept = false;
+	region_off();
+}
+
 static void
 at_rest(void)
 {
@@ -430,7 +439,7 @@ at_rest(void)
 	surfaces_back();
 	hakios_venus_stop();
 	CHECK(!steps_run, "its thread has ended");
-	kmem_free(NULL, service_spare, PAGE_SIZE);
+	kept_back_too();
 }
 
 /* ---- the scenarios ------------------------------------------------------------------------------------------------ */
@@ -441,11 +450,29 @@ off_until_opened(void)
 	ready();
 	usleep(50000);
 	untouched();
-	CHECK(device(0) == 0 && done(0) == 0, "opened and closed");
-	untouched();
 	hakios_venus_stop();
 	untouched();
 	CHECK(!steps_run && device(0) == ENXIO, "nothing after the run's end");
+}
+
+/* Opened and closed again without a session; and later, with no memory in one piece left anywhere. */
+static void
+memory_later(void)
+{
+	uint32_t sid, crc;
+
+	ready();
+	CHECK(device(0) == 0 && service_on && done(0) == 0, "opening it switches it on");
+	WAIT_FOR(!service_on, 20000);
+	sid = make_surface(1280, 720, 1280, 0, 1280 * 736);
+	no_contig = true;
+	CHECK(device(0) == 0 && begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1280) == 0, "the piece it needs is its own");
+	crc = draw(sid, 4);
+	CHECK(give(0, sid, 0, 0) == 0, "a picture");
+	comes(0, crc, 0, true);
+	CHECK(done(0) == 0, "closed");
+	at_rest();
+	as_found();
 }
 
 /* A movie in HEVC from surfaces of three layouts, to its end, and another in the same unit. */
@@ -541,8 +568,7 @@ wrong_uses(void)
 	CHECK(videodev_open(makedev(3, 2), 0, 0, NULL) == ENXIO && device(0) == 0, "no third device");
 	CHECK(give(0, good, 0, 0) == EINVAL && take(0, &t, 0) == EINVAL, "nothing before it is begun");
 	CHECK(begin(0, HAKIOS_VIDEO_HEVC, 640, 480, 640) == EOPNOTSUPP && begin(0, 3, 1280, 720, 1280) == EOPNOTSUPP &&
-	    begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1300) == EOPNOTSUPP, "sizes, codecs and lines there are not");
-	untouched();
+	    begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1300) == EOPNOTSUPP && fw_sessions == 0, "sizes, codecs and lines there are not");
 	CHECK(begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1280) == 0 && begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1280) == EBUSY, "once");
 	CHECK(give(0, 7, 0, 0) == EINVAL && give(0, apart, 0, 0) == EOPNOTSUPP && give(0, narrow, 0, 0) == EOPNOTSUPP, "surfaces it cannot read");
 	CHECK(take(0, &t, 5) == EAGAIN && ask(0, 12345, &t) == ENOTTY, "nothing there, no such command");
@@ -685,7 +711,7 @@ no_image(void)
 {
 	as.refuses_image = true;
 	ready();
-	CHECK(device(0) == 0 && begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1280) == EIO && done(0) == 0 && !service_on, "TrustZone does not start it");
+	CHECK(device(0) == EIO && !service_on && device(0) == EIO, "TrustZone does not start it, and whoever opens it is told");
 	at_rest();
 	as_found();
 }
@@ -714,7 +740,7 @@ kept(void)
 	CHECK(device(0) == 0 && begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1280) == 0 && done(0) == 0, "a session");
 	WAIT_FOR(service_broken, 20000);
 	CHECK(service_broken && logged("NOT OFF AS IT SHOULD BE") && device(0) == ENXIO, "not used again");
-	CHECK(unit_reachable() && memory_out() == 3, "its clocks, tables and region stay: %u pieces", memory_out());
+	CHECK(unit_reachable() && memory_out() == 3, "its clocks, tables and region stay (and the spare page): %u pieces", memory_out());
 }
 
 static pthread_t taker;
@@ -745,7 +771,7 @@ run_ends(void)
 	CHECK(!steps_run && taken_error == EIO && !service_on, "told, and off: %d", taken_error);
 	CHECK(done(0) == 0 && device(0) == ENXIO, "closed");
 	surfaces_back();
-	kmem_free(NULL, service_spare, PAGE_SIZE);
+	kept_back_too();
 	as_found();
 }
 
@@ -780,7 +806,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "off_until_opened", off_until_opened }, { "movie", movie }, { "twice", twice }, { "two_at_once", two_at_once }, { "wrong_uses", wrong_uses },
+		{ "off_until_opened", off_until_opened }, { "memory_later", memory_later }, { "movie", movie }, { "twice", twice }, { "two_at_once", two_at_once }, { "wrong_uses", wrong_uses },
 		{ "left_out", left_out }, { "one_breaks", one_breaks }, { "breaks_down", breaks_down }, { "falls_silent", falls_silent }, { "not_started", not_started },
 		{ "no_image", no_image }, { "foreign_room", foreign_room }, { "kept", kept }, { "run_ends", run_ends }, { "panic_in_use", panic_in_use },
 		{ "panic_at_rest", panic_at_rest },

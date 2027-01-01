@@ -2,7 +2,7 @@
  * The video unit for programs (boot-arg venus=2): /dev/hakios-video0 and 1, a session of the encoder each (sys/board/video.h
  * says what they take). Included once by board/venus.c, behind everything that powers the unit and talks to it.
  *
- * The unit is switched on by the first session (board/venus.c's steps 1 to 3, without their pauses) and off again
+ * The unit is switched on by the first open() (board/venus.c's steps 1 to 3, without their pauses) and off again
  * SERVICE_REST_S after the last one is closed, by a thread of its own. Everything is done under one lock; whoever waits for
  * the unit looks at its messages every millisecond and lets the lock go in between. Its interrupt is not used.
  *
@@ -800,7 +800,7 @@ videodev_open(dev_t dev, __unused int flags, __unused int type, __unused struct 
 		error = ENXIO;
 	} else if (s->open || s->begun) {               /* (begun and closed: its memory is the unit's until that is off) */
 		error = EBUSY;
-	} else {
+	} else if ((error = service_unit_on()) == 0) {  /* (here and not at BEGIN: who cannot have it is told before it counts on it) */
 		s->open = true;
 		s->failed = false;
 	}
@@ -894,6 +894,11 @@ service_init(void)
 		return no("no memory");
 	}
 	hakios_cache_flush(service_spare, service_spare + PAGE_SIZE);
+	if (!region_make()) {
+		region_off();
+		return false;
+	}
+	region.kept = true;
 	pause_ms = 0;
 	step = 9;                                       /* (in the lines the steps' own code says) */
 	region.space = HFI_REGION_SAID + HAKIOS_VIDEO_DEVICES * SERVICE_WINDOW;

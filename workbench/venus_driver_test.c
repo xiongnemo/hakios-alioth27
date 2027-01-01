@@ -69,7 +69,13 @@ test_lock(lck_mtx_t *lock)
 static int test_scm(uint64_t function, uint64_t arguments, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *answer);
 static int test_contig(void *map, vm_offset_t *address, vm_size_t size, vm_offset_t mask, int max, int pnum, int flags, int tag);
 #define hakios_scm_call4 test_scm
-#define kmem_alloc_contig test_contig
+static bool no_contig;
+static int
+test_one_piece(void *map, vm_offset_t *address, vm_size_t size, vm_offset_t mask, int max, int pnum, int flags, int tag)
+{
+	return no_contig ? KERN_FAILURE : test_contig(map, address, size, mask, max, pnum, flags, tag);
+}
+#define kmem_alloc_contig test_one_piece
 #include "board/cache.h"
 static void test_barrier(void), test_flush(uintptr_t start, uintptr_t end), test_invalidate(uintptr_t start, uintptr_t end), test_clean(uintptr_t start, uintptr_t end);
 #define hakios_barrier test_barrier
