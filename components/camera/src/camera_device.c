@@ -1252,6 +1252,60 @@ lease_time(struct lease_times *t, const struct hakios_camera_frame *f, uint64_t 
 	t->long_frame += ns > 35000000;
 }
 
+#ifdef HAKIOS_IOS27
+/* Per stream worker. Only completed GPU conversions participate. A still,
+ * pipeline warmup or intermediate zoom converted on CPU is not a fast GPU
+ * frame. Neither is an unconfirmed command a performance fallback. */
+struct preview_gpu_watch {
+	uint64_t history, retry_ns;
+	unsigned valid, late, streak;
+	unsigned pictures, missed, longest;
+	uint64_t peak_ns;
+};
+
+static bool
+preview_gpu_ready(struct preview_gpu_watch *g, uint64_t now)
+{
+	if (!g->retry_ns) return true;
+	if (now < g->retry_ns) return false;
+	*g = (struct preview_gpu_watch){0};
+	say("cam-gpu retry after 5 s");
+	return true;
+}
+
+static void
+preview_gpu_report(struct preview_gpu_watch *g)
+{
+	if (!g->pictures) return;
+	say("cam-gpu late=%u of %u longest=%u rolling=%u/%u peak_ms=%.2f%s",
+	    g->missed, g->pictures, g->longest, g->late, g->valid, g->peak_ns / 1e6,
+	    g->retry_ns ? " CPU for 5 s" : "");
+	g->pictures = g->missed = g->longest = 0;
+	g->peak_ns = 0;
+}
+
+static void
+preview_gpu_completed(struct preview_gpu_watch *g, uint64_t now, uint64_t ns, uint64_t period)
+{
+	if (period < 33333333) period = 33333333;
+	bool late = ns > period;
+	if (g->valid < 60) ++g->valid;
+	else g->late -= (unsigned)(g->history >> 59);
+	g->history = ((g->history << 1) | late) & ((1ull << 60) - 1);
+	g->late += late;
+	g->streak = late ? g->streak + 1 : 0;
+	if (g->longest < g->streak) g->longest = g->streak;
+	g->missed += late;
+	if (ns > g->peak_ns) g->peak_ns = ns;
+	/* Keep both the streak and the sliding count across report boundaries.
+	 * A confirmed late picture is safe to show. The pause starts after
+	 * returning its RAW lease, never while the writer might still run. */
+	if (g->streak >= 8 || (g->valid == 60 && g->late > 20))
+		g->retry_ns = now + 5000000000ull;
+	if (++g->pictures == 60 || g->retry_ns) preview_gpu_report(g);
+}
+#endif
+
 struct preview_sample {
 	const struct hakios_camera_lease *loan;
 	int fd;
@@ -1614,8 +1668,6 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			preview->stop_gpu = true;
 		}
 		if (result == CAM_RENDERED) {
-			mach_timebase_info_data_t tb;
-			mach_timebase_info(&tb);
 			preview->cpu_ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu;
 			preview->wall = mach_absolute_time() - start;
 			preview->paths = ISP_GPU;
@@ -1626,15 +1678,6 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 #endif
 			s->render_wall += preview->wall;
 			s->render_cpu_ns += preview->cpu_ns;
-			double ns = (double)preview->wall * tb.numer / tb.denom;
-			double period = (double)f->frame_lines * f->line_ns;
-			if (period < 33333333) period = 33333333;
-			/* A completed late frame is still valid. Convert subsequent
-			 * frames on the CPU. Never race an in-flight plane writer. */
-			if (ns > period) {
-				preview->stop_gpu = true;
-				say("cam-gpu late=%.2f ms period=%.2f ms, CPU from next frame", ns/1e6, period/1e6);
-			}
 			goto attach;
 		}
 	}
@@ -2196,6 +2239,7 @@ worker(void *context)
 	struct lease_times lease = { 0 };
 	uint64_t cpu_start = 0;
 #ifdef HAKIOS_IOS27
+	struct preview_gpu_watch watch = {0};
 	bool gpu_preview = s->main_only && s->gpu_preview == 1;
 	if (gpu_preview) cam_gpu_warm();
 #endif
@@ -2371,7 +2415,8 @@ worker(void *context)
 		pthread_mutex_lock(&s->lock);
 		struct preview_sample primary = { 0 };
 #ifdef HAKIOS_IOS27
-		if (mapped && gpu_preview && !s->stills_wanted) {
+		if (mapped && gpu_preview && !s->stills_wanted &&
+		    (!watch.retry_ns || preview_gpu_ready(&watch, clock_gettime_nsec_np(CLOCK_MONOTONIC)))) {
 			primary.loan = &loan;
 			primary.fd = device;
 		}
@@ -2441,6 +2486,11 @@ worker(void *context)
 			}
 		}
 		mark = mach_absolute_time();
+#ifdef HAKIOS_IOS27
+		if (primary.paths == ISP_GPU)
+			preview_gpu_completed(&watch, clock_gettime_nsec_np(CLOCK_MONOTONIC),
+			    primary.wall * tb.numer / tb.denom, (uint64_t)f->frame_lines * f->line_ns);
+#endif
 		preview_add(&previews, &primary, isp.zoom, r1 - r0, a0 - r1);
 		/* (after a photograph, each frame said: where the next seconds' time goes) */
 		if (trace_frames > 0) {
@@ -2489,6 +2539,9 @@ worker(void *context)
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
+#ifdef HAKIOS_IOS27
+	preview_gpu_report(&watch);
+#endif
 	free(buffer);
 	close(device);
 	if (isp.tuning != NULL) {

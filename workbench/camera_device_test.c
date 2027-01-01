@@ -890,7 +890,7 @@ enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const s
 	if (card != (strstr(camera_args, "camera_card=1") ? 1 + (int)((gpu_calls+1)*48 % CAM_W) : 0))
 		++bad_loan;
 	++gpu_calls;
-	if (gpu_late) mock_delay += 1000000000u;
+	if (gpu_late && gpu_calls == 1) mock_delay += 1000000000u;
 	return gpu_result;
 }
 #pragma clang diagnostic pop
@@ -1630,12 +1630,12 @@ scenario_imx582(void)
 	}
 	CHECK(pictures == 4 && large_previews == 3 && s->stills_given == 1, "three previews and one still");
 	CHECK(gpu_warms == (gpu_result != CAM_PREPARING), "only an armed rear stream prepares");
-	CHECK(gpu_calls == (gpu_result == CAM_RENDERED ? (gpu_late ? 1u : 2u) : gpu_result == CAM_FALLBACK ? 1u : 0u),
+	CHECK(gpu_calls == (gpu_result == CAM_RENDERED ? 2u : gpu_result == CAM_FALLBACK ? 1u : 0u),
 	    "GPU receives only previews, refused once per stream");
 	CHECK(trace_given == (unsigned)(strstr(camera_args, "cam_photo_trace=1") != NULL),
 	    "a single accepted still logged only by request, no preview events");
 	CHECK(mhz_reads == 3, "one read per primary, no still read");
-	CHECK(s->render_four == (gpu_result == CAM_RENDERED ? (gpu_late ? 1u : 0u) : 2u), "CPU takes over from the next preview after a late completion");
+	CHECK(s->render_four == (gpu_result == CAM_RENDERED ? 0u : 2u), "an isolated late completion keeps GPU preview");
 	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
 	CHECK(!bad_loan && !kernel.sensor_commands, "only a header, leases, releases and exposure commands");
 	CHECK(!raw_allocs, "no second RAW frame");
@@ -1664,6 +1664,32 @@ static void scenario_gpu_default(enum cam_result result)
 }
 static void scenario_gpu_success(void) { scenario_gpu_default(CAM_RENDERED); }
 static void scenario_gpu_late(void) { gpu_late = true; scenario_gpu_success(); }
+static void
+scenario_gpu_cadence(void)
+{
+	struct preview_gpu_watch g = {0};
+	const uint64_t now = 7000000000ull, period = 34880000;
+	preview_gpu_completed(&g, now, 40640000, period);
+	CHECK(g.late == 1 && g.streak == 1 && preview_gpu_ready(&g, now), "ae3 slow frame still leaves GPU available");
+	preview_gpu_completed(&g, now, period, period);
+	CHECK(!g.streak && g.longest == 1 && g.late == 1, "meeting deadline resets only the streak");
+	for (unsigned i = 0; i < 54; i++) preview_gpu_completed(&g, now, 21700000, period);
+	for (unsigned i = 0; i < 7; i++) preview_gpu_completed(&g, now, period + 1, period);
+	CHECK(g.streak == 7 && g.late == 7 && !g.retry_ns, "seven across two reports; oldest bit expired");
+	preview_gpu_completed(&g, now, period + 1, period);
+	CHECK(!preview_gpu_ready(&g, now + 4999999999ull), "eight in a row, still paused");
+	CHECK(preview_gpu_ready(&g, now + 5000000000ull) && !g.valid && !g.late && !g.streak,
+	    "exactly five seconds, clean retry");
+	for (unsigned i = 0; i < 60; i++) preview_gpu_completed(&g, now, period + (i % 3 == 2), period);
+	CHECK(g.late == 20 && !g.retry_ns && g.pictures == 0, "exactly one third passes");
+	preview_gpu_completed(&g, now, period + 1, period);
+	CHECK(g.late == 21 && g.retry_ns && g.streak == 2, "rolling 21/60 crosses report boundary");
+	CHECK(preview_gpu_ready(&g, now + 5000000000ull), "retry also after distributed misses");
+	preview_gpu_completed(&g, now, 40640000, 66620000);
+	preview_gpu_completed(&g, now, 33000000, 0);
+	CHECK(!g.late && !g.streak && g.pictures == 2, "use actual long exposure period and 30 Hz floor");
+}
+
 static void scenario_gpu_refusal(void) { scenario_gpu_default(CAM_FALLBACK); }
 static void scenario_gpu_failure(void) { scenario_gpu_default(CAM_UNCONFIRMED); }
 static void scenario_gpu_profile(void)
@@ -1985,6 +2011,7 @@ static const struct {
 	{ "gpu_success", scenario_gpu_success },
 	{ "gpu_refusal", scenario_gpu_refusal },
 	{ "gpu_late", scenario_gpu_late },
+	{ "gpu_cadence", scenario_gpu_cadence },
 	{ "gpu_failure", scenario_gpu_failure },
 	{ "photo_trace", scenario_photo_trace },
 	{ "photo43", scenario_photo43 },
