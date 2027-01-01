@@ -57,6 +57,7 @@
 #include <sys/sysctl.h>
 #endif
 #include "camera_zoom.h"
+extern void hakios_photo_given(CMTime pts, uint64_t requested);
 #endif
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -521,6 +522,8 @@ struct stream {
 #ifdef HAKIOS_IOS27
 	CFDictionaryRef other_configs;
 	unsigned zoom_mode, zoom_lines, zoom_reads;
+	bool photo_trace;
+	uint64_t photo_requested;
 #endif
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
@@ -1051,6 +1054,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			pthread_mutex_unlock(&s->lock);
 			return ERR_NOT_AVAILABLE;
 		}
+#ifdef HAKIOS_IOS27
+		/* Only time isolated shutter requests. No guessing which request a burst served. */
+		if (s->photo_trace) s->photo_requested = s->stills_wanted ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC);
+#endif
 		s->stills_wanted++;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
@@ -1163,6 +1170,9 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 #endif
 	s->preview4 = preview4_requested(args);
 	s->ae30 = preview_option(args, "cam_ae30", 2);
+#ifdef HAKIOS_IOS27
+	s->photo_trace = preview_option(args, "cam_photo_trace", 1);
+#endif
 	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
 	 * Keep the sensor, cadence and both FES scalers. Give the graph
 	 * Photo's 4:3 crop for StillImage and GDC before it builds pools.
@@ -1579,6 +1589,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		}
 		pthread_mutex_unlock(lock);
 	} else {
+#ifdef HAKIOS_IOS27
+		/* The leased still runs under s->lock. Its handler may synchronously enter the graph. */
+		if (job.still && s->photo_requested) {
+			hakios_photo_given(pts, s->photo_requested);
+			s->photo_requested = 0;
+		}
+#endif
 		((pixel_buffer_handler)out->handler)(pb, pts);
 	}
 	/*

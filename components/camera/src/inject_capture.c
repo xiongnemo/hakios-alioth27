@@ -524,6 +524,10 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
+#ifdef HAKIOS_IOS27
+#include "camera_photo_capture.h"
+#endif
+
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
@@ -532,6 +536,9 @@ static void
 emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 {
 	if (sample_buffer != NULL) {
+#ifdef HAKIOS_IOS27
+		if (photo_encoder) photo_emit(self, sample_buffer);
+#endif
 		original_emit(self, selector, sample_buffer);
 	}
 }
@@ -624,7 +631,12 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
-	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	IMP gnr = (IMP)gnr_render;
+#ifdef HAKIOS_IOS27
+	bool trace_photo = photo_trace_enabled();
+	if (trace_photo) gnr = (IMP)photo_gnr;
+#endif
+	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", gnr, NULL);
 	/*
 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
 	 * one camera here, and its Core Image kernels (BWPreviewStitcherNodeCoreImageArchive's, compiled anew by
@@ -635,6 +647,9 @@ camera_init(void)
 	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
+#ifdef HAKIOS_IOS27
+		if (trace_photo) photo_encoder_install();
+#endif
 	}
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);

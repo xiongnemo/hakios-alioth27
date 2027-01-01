@@ -1520,6 +1520,15 @@ scenario_photo43(void)
 	CHECK(!outstanding, "no allocations left");
 }
 
+static unsigned trace_given;
+void
+hakios_photo_given(CMTime pts, uint64_t requested)
+{
+	CHECK(requested && requested <= clock_gettime_nsec_np(CLOCK_MONOTONIC), "accepted request before handoff");
+	CHECK(pts.timescale > 0 && pictures == large_previews, "handoff before the graph sees this still");
+	trace_given++;
+}
+
 static void
 scenario_imx582(void)
 {
@@ -1572,6 +1581,8 @@ scenario_imx582(void)
 	CHECK(wait_for(worker_ended, 20000), "worker stopped at the simulated fault");
 	CHECK(stream_stop(stream_back) == 0, "a live stop");
 	CHECK(pictures == 4 && large_previews == 3 && s->stills_given == 1, "three previews and one still");
+	CHECK(trace_given == (unsigned)(strstr(camera_args, "cam_photo_trace=1") != NULL),
+	    "a single accepted still logged only by request, no preview events");
 	CHECK(mhz_reads == 3, "one read per primary, no still read");
 	CHECK(s->render_four == 2, "the still request stays on the original path, then two full eight-piece previews");
 	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
@@ -1580,6 +1591,13 @@ scenario_imx582(void)
 	device_end();
 	CHECK(!outstanding && kernel.opens == 1, "no worker allocations left");
 	munmap(p, bytes);
+}
+
+static void
+scenario_photo_trace(void)
+{
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_photo_trace=1";
+	scenario_imx582();
 }
 
 /* writes a camera tuning of the smallest kind (one light, one colour temperature: components/camera/tools/camtuning.py) */
@@ -1883,6 +1901,7 @@ static const struct {
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },
+	{ "photo_trace", scenario_photo_trace },
 	{ "photo43", scenario_photo43 },
 	{ "live_preview", scenario_live_preview },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
