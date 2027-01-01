@@ -2547,7 +2547,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
 	 * submission goes on all the same, as before.
 	 */
-	const uint64_t shownFrom = mach_absolute_time();
+	uint64_t shownFrom;                     /* no initializer: the jumps to out above pass this line */
+
+	shownFrom = mach_absolute_time();
 	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
 		bool reading = false;
 		if (gShotPin) gpuShotCollect();
