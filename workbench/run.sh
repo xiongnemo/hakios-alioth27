@@ -151,6 +151,7 @@ run alioth_flip_test "$HERE/alioth_flip_test.c"
 run appcheck_test "$HERE/appcheck_test.c"
 run native_layout_test "$HERE/../components/statusbar/native_layout_test.c"
 run dial_test "$HERE/../components/statusbar/dial_test.c" -lm
+run app_motion_test "$HERE/../components/statusbar/app_motion_test.c"
 run chrono_reply_test "$HERE/chrono_reply_test.c"
 run poster_tmp_test "$HERE/poster_tmp_test.c"
 run install27_test "$HERE/install27_test.c"

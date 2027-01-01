@@ -18,6 +18,9 @@
 #include <mach-o/loader.h>
 #include <mach/vm_prot.h>
 #include "rate_policy.h"
+#include "app_motion.h"
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
@@ -254,6 +257,36 @@ rate_start(const char *args)
 	dispatch_async_f(dispatch_get_main_queue(), NULL, rate_report);
 }
 
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+
+/* app_motion=1: CMDeviceMotion for this application (app_motion.h). Before its own code runs, so before any fusion.
+ * Not the home screen: its glass would follow every small movement of the phone, which has a price of its own. */
+static void
+motion_start(const char *args)
+{
+	if (statusbar_option(args, "app_motion=") != 1 || !strcmp(getprogname(), "SpringBoard")) return;
+	size_t length = 0;
+	uintptr_t start = (uintptr_t)_dyld_get_shared_cache_range(&length);
+	if (!start) return;
+	uintptr_t slide = start - 0x180000000UL;
+	enum motion_state state = motion_look(slide, start, length);
+	unsigned done = 0;
+	for (unsigned i = 0; state == MOTION_AS_SHIPPED && i < MOTION_WORDS; i++) {
+		uint32_t *at = (uint32_t *)((uintptr_t)motion_words[i].at + slide);
+		vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
+		if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) break;
+		*at = motion_words[i].now;
+		vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+		sys_icache_invalidate(at, 4);
+		done++;
+	}
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd >= 0) {
+		dprintf(fd, "app-motion: %s[%d] state=%d changed=%u of %u\n", getprogname(), getpid(), (int)state, done, (unsigned)MOTION_WORDS);
+		close(fd);
+	}
+}
+
 #ifdef HAKIOS_RATE_ONLY
 /* The small image's @apps list is static. A later installation can use
  * this companion without importing the status bar, HEIC or other changes. */
@@ -265,8 +298,10 @@ rate_only_init(void)
 	(void)leading_shift(&alioth);
 	char args[4096];
 	size_t size = sizeof(args);
-	if (alioth && !sysctlbyname("kern.bootargs", args, &size, NULL, 0) && size && size <= sizeof(args) && !args[size - 1])
+	if (alioth && !sysctlbyname("kern.bootargs", args, &size, NULL, 0) && size && size <= sizeof(args) && !args[size - 1]) {
+		motion_start(args);
 		rate_start(args);
+	}
 }
 #else
 static Class
@@ -574,6 +609,7 @@ native_layout_init(void)
 		int armed = dial_install();
 		dial_log("armed", 0, 0, armed);
 	}
+	motion_start(args);
 	rate_start(args);
 	int rate = scroll_rate_mode(args, getprogname());
 	if (rate) {

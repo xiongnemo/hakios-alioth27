@@ -3042,7 +3042,7 @@ test_time(void)
 }
 
 /* The image enumerates @apps before a user can install an application.
- * Append one fixed, optional rate-only companion after the named groups.
+ * Append one fixed, optional companion (frame rate, device motion) after the named groups.
  * Keep the original configuration if the image is old or the table full. */
 static long
 rate_companion(char *conf, long n, size_t capacity)
@@ -3052,6 +3052,7 @@ rate_companion(char *conf, long n, size_t capacity)
 	const char *a = boot_arg("app_120");
 	if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) {
 		a = boot_arg("scroll_fixed");
+		if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) a = boot_arg("app_motion");
 		if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) return n;
 	}
 	if (strcmp(base, "/hakios") || lstat(in_image("/lib/libhakios-rate.dylib"), &st) ||

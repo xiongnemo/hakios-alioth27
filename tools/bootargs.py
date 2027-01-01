@@ -211,6 +211,7 @@ def render(found):
     out += [
         '## Compass diagnostics (user space)', '',
         '| Argument | Default | Use |', '| --- | --- | --- |',
+        '| `app_motion=1` | off | With `sensors=1`, applications get `CMDeviceMotion` (attitude, gravity, rotation, calibrated field), fused on the application processor as for a phone without a motion coprocessor. Without it they get none, and Compass has no heading of its own. Build 24B119 only. The home screen is left out. |',
         '| `mag_dial=1` | off | With `slpi_mag=1` on alioth only, Compass can show an approximate magnetic bearing from fresh foreground CoreMotion samples after 0.5 s without device motion. Aim with the top edge when flat or the back when upright. The direction blends from 40 to 60 degrees of tilt. No true north or calibration. |',
         '| `mag_trace=1` | off | With `slpi_mag=1`, print aggregate `mag:` diagnostics for HID, locationd and the Compass app. No positions, headings or raw magnetic field values. |', '',
         '## Single rear camera (user space)',
