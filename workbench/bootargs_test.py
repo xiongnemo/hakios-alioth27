@@ -82,7 +82,7 @@ class Repository(unittest.TestCase):
         # from both the generator and the reference. These are read in user space.
         section = bootargs.render({}).split('## Single rear camera (user space)', 1)[1].split('## ', 1)[0]
         for name, default in (('cam_noprimary', 'on'), ('cam_noover', 'off'), ('cam_noiris', 'on'), ('cam_isp4', 'off'), ('cam_gpu', 'on'),
-                              ('cam_preview_trace', 'off'), ('cam_photo_trace', 'off'), ('cam_zoom', 'on'), ('cam_43', 'on')):
+                              ('cam_preview_trace', 'off'), ('cam_photo_trace', 'off'), ('cam_photo_fast', 'off'), ('cam_zoom', 'on'), ('cam_43', 'on')):
             row = f'| `{name}=1` | {default} |'
             self.assertEqual(section.count(row), 1, name)
         for option in ('`cam_gpu=0`', '`cam_gpu=2`', '`cam_noprimary=0`', '`cam_noiris=0`', '`cam_zoom=0`', '`cam_zoom=2`', '`cam_43=0`'):

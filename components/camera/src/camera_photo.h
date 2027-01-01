@@ -11,13 +11,13 @@
 #include <time.h>
 
 static bool
-photo_trace_option(const char *args)
+photo_option(const char *args, const char *key)
 {
-	const char key[] = "cam_photo_trace";
+	const size_t k = strlen(key);
 	bool found = false;
 	while (*args) {
 		args += strspn(args, " \t");
-		size_t n = strcspn(args, " \t"), k = sizeof(key) - 1;
+		size_t n = strcspn(args, " \t");
 		if (n >= k && !memcmp(args, key, k) && (n == k || args[k] == '=')) {
 			if (found || n != k + 2 || args[k] != '=' || args[k + 1] != '1') return false;
 			found = true;
@@ -29,12 +29,12 @@ photo_trace_option(const char *args)
 
 #ifdef HAKIOS_IOS27
 static bool
-photo_trace_enabled(void)
+photo_enabled(const char *key)
 {
 	char args[2048] = "";
 	size_t n = sizeof(args) - 1;
 	struct stat st;
-	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && photo_trace_option(args) &&
+	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && photo_option(args, key) &&
 	    !stat(HAKIOS_CAMERA_DEVICE, &st) && S_ISCHR(st.st_mode) &&
 	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
 }
