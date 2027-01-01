@@ -1386,6 +1386,30 @@ apfs_rw_rename(struct vnop_rename_args *ap)
 	return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, 0);
 }
 
+/* RENAME_SECLUDE: only a file with one name that nobody has open or mapped, as in fs/ramfs/ramfs.c (ramfs_secluded()). */
+static int
+rw_secluded(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	int error;
+
+	if (node->n_type == VDIR) {
+		return EISDIR;
+	}
+	rw_lock(rm);
+	error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+	rw_unlock(rm);
+	if (error != 0) {
+		return error;
+	}
+	if (st.nlink != 1) {
+		return EMLINK;
+	}
+	return vnode_usecount(vp) > 0 || vnode_iocount(vp) > 1 ? EBUSY : 0;     /* (one is this rename's own) */
+}
+
 /*
  * renamex_np(2): RENAME_SWAP exchanges two names (iOS saves files "atomically" so -- usermanagerd's sessions among
  * them), RENAME_EXCL refuses an existing target.
@@ -1393,6 +1417,11 @@ apfs_rw_rename(struct vnop_rename_args *ap)
 static int
 apfs_rw_renamex(struct vnop_renamex_args *ap)
 {
+	if (ap->a_flags == VFS_RENAME_SECLUDE) {
+		const int error = rw_secluded(ap->a_fvp);
+
+		return error != 0 ? error : rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, 0);
+	}
 	if (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL)) {
 		return ENOTSUP;
 	}

@@ -1748,6 +1748,23 @@ out:
 }
 
 /*
+ * RENAME_SECLUDE: only a file that nobody else can reach any more is renamed -- one name, not open, not mapped; the conditions
+ * and their errors are HFS Plus's (hfs_vnops.c, CN_SECLUDE_RENAME). Photos takes every file that another program gives it into
+ * its library so, tries EBUSY again for a moment, and has no other way where it is refused (found on iOS 16.5).
+ */
+static int
+ramfs_secluded(vnode_t vp)
+{
+	if (vnode_isdir(vp)) {
+		return EISDIR;
+	}
+	if (RAMFS_NODE(vp)->rn_nlink != 1) {
+		return EMLINK;
+	}
+	return vnode_usecount(vp) > 0 || vnode_iocount(vp) > 1 ? EBUSY : 0;     /* (one is this rename's own) */
+}
+
+/*
  * renamex_np(2): RENAME_SWAP exchanges two names, RENAME_EXCL refuses an existing target. Darwin writes
  * files "atomically" by swapping a new copy in -- usermanagerd's user sessions and persona manifest in
  * /private/var/keybags among them, and with ENOTSUP here it never saved them and aborted at every start.
@@ -1767,6 +1784,10 @@ ramfs_renamex(struct vnop_renamex_args *ap)
 	struct ramfs_dirent *fde, *tde;
 	int error = 0;
 
+	if (ap->a_flags == VFS_RENAME_SECLUDE) {
+		error = ramfs_secluded(ap->a_fvp);
+		return error != 0 ? error : ramfs_rename(&plain);
+	}
 	if (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL)) {
 		return ENOTSUP;
 	}
