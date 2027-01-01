@@ -29,6 +29,9 @@
 #define SERVICE_REST_S          10u             /* the unit stays on for so long after the last session */
 #endif
 #define SERVICE_FAULTS          3u
+#define SERVICE_BEGIN_US        200000u         /* a firmware that has not begun by then does not (11 to 14 ms on the phone) */
+#define SERVICE_TRIES           4u              /* ... and is started again: of four starts on the phone one came to nothing and the
+	                                         * next, at once, was good (2027-01-02); why is not known */
 #define SERVICE_ANSWER_MS       2000u           /* a command of a session's is answered within that time */
 #define SERVICE_ROOMS           4u              /* encoded pictures a session has room for */
 #define SERVICE_PLACES          4u              /* pictures of a session's on their way */
@@ -378,20 +381,24 @@ service_unit_on(void)
 	if (service_broken || ending) {
 		return ENXIO;
 	}
-	why = "the run ends";
-	service_on = true;                              /* (even a start that fails is undone) */
-	hfi_begin(&p, HFI_CMD_SYS_SET_PROPERTY);        /* the codec's domain is ours to switch: board/venus_encode.h */
-	hfi_add(&p, 1);
-	hfi_add(&p, HFI_SYS_CODEC_POWER);
-	hfi_add(&p, 0);
-	if (!step_look() || !region_on(hakios_board()) || !step_firmware() || !step_speak() || !tell(&p)) {
+	for (unsigned tries = 1;; tries++) {
+		why = "the run ends";
+		service_on = true;                      /* (even a start that fails is undone) */
+		hfi_begin(&p, HFI_CMD_SYS_SET_PROPERTY);        /* the codec's domain is ours to switch: board/venus_encode.h */
+		hfi_add(&p, 1);
+		hfi_add(&p, HFI_SYS_CODEC_POWER);
+		hfi_add(&p, 0);
+		if (step_look() && region_on(hakios_board()) && step_firmware() && step_speak() && tell(&p)) {
+			say("venus: on in %llu ms%s\n", (unsigned long long)(now_us() - began) / 1000, tries > 1 ? ", not at the first try" : "");
+			return 0;
+		}
 		say("venus: the unit does not start: %s\n", why);
-		service_sick = true;
+		service_sick = tries == SERVICE_TRIES || ending;        /* (only then is it a failure that counts) */
 		service_unit_off();
-		return EIO;
+		if (service_sick || service_broken || tries == SERVICE_TRIES || ending) {
+			return EIO;
+		}
 	}
-	say("venus: on in %llu ms\n", (unsigned long long)(now_us() - began) / 1000);
-	return 0;
 }
 
 /* ---- a session ---- */
@@ -900,6 +907,7 @@ service_init(void)
 	}
 	region.kept = true;
 	pause_ms = 0;
+	begin_us = SERVICE_BEGIN_US;
 	step = 9;                                       /* (in the lines the steps' own code says) */
 	region.space = HFI_REGION_SAID + HAKIOS_VIDEO_DEVICES * SERVICE_WINDOW;
 	steps_run = true;

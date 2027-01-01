@@ -73,6 +73,7 @@ void hakios_venus_quiesce(void);
 #define VENUS_PAS               9u              /* kona.dtsi: qcom,pas-id of qcom,venus@aab0000 */
 
 static uint32_t last_step, pause_ms = 2200;
+static uint32_t begin_us = 1000000;             /* the firmware begins within that time: on the phone in 11 to 14 ms */
 static uint32_t step;                           /* the one being performed */
 static bool leaving;                            /* on a panic's way back: no lock is taken, nothing sleeps, nothing is freed */
 static volatile bool ending;                    /* the run ends: the steps stop where they are */
@@ -1298,7 +1299,7 @@ step_speak(void)
 	}
 	began = now_us();
 	unit_wr(U_BEGIN, 1);
-	while ((status = unit_rd(U_STATUS)) == 0 && now_us() - began < 1000000 && !ending) {
+	while ((status = unit_rd(U_STATUS)) == 0 && now_us() - began < begin_us && !ending) {
 		rest_us(100);
 	}
 	say("venus: %u: the firmware %s after %llu us: status %#x\n", step, status != 0 ? "begins" : "DOES NOT BEGIN",

@@ -728,7 +728,7 @@ image_differs(void)
 
 /* ---- TrustZone ------------------------------------------------------------------------------------------------- */
 
-static char scm_calls[32];                      /* a letter a call, in order */
+static char scm_calls[64];                      /* a letter a call, in order */
 static bool protected_told;
 
 static bool
@@ -1185,13 +1185,16 @@ late_firmware(void *none __unused)
 	return NULL;
 }
 
+static unsigned begins_not;                     /* so many starts that come to nothing */
+
 static void
 fw_begins(void)
 {
 	const uint32_t size = unit_words[0xa0068 / 4];
 
 	CHECK(fw_state == FW_WAITS && protected_told, "told to begin before its time");
-	if (as.never_begins || (unit_words[0xe0000 / 4] & 1)) {         /* (or its bus is still at rest) */
+	if (as.never_begins || (unit_words[0xe0000 / 4] & 1) || begins_not != 0) {      /* (or its bus is still at rest) */
+		begins_not -= begins_not != 0;
 		return;
 	}
 	region_at = unit_words[0xa0064 / 4];

@@ -712,6 +712,26 @@ no_image(void)
 	as.refuses_image = true;
 	ready();
 	CHECK(device(0) == EIO && !service_on && device(0) == EIO, "TrustZone does not start it, and whoever opens it is told");
+	CHECK(strlen(scm_calls) == 2 * 4 * strlen("?hps") && service_faults == 2, "four tries each time, one failure each: %s", scm_calls);
+	at_rest();
+	as_found();
+}
+
+/* A start that comes to nothing, as one of four did on the phone: the next try is good, and it is no failure that counts. */
+static void
+second_try(void)
+{
+	uint32_t sid, crc;
+
+	ready();
+	sid = make_surface(1280, 720, 1280, 0, 1280 * 736);
+	begins_not = 3;
+	CHECK(device(0) == 0 && begin(0, HAKIOS_VIDEO_HEVC, 1280, 720, 1280) == 0, "the fourth is good");
+	CHECK(!strcmp(scm_calls, "?hpsvx?hpsvx?hpsvx?hpsv") && service_faults == 0 && logged("not at the first try"), "%s, %u", scm_calls, service_faults);
+	crc = draw(sid, 8);
+	CHECK(give(0, sid, 0, 0) == 0, "a picture");
+	comes(0, crc, 0, true);
+	CHECK(done(0) == 0, "closed");
 	at_rest();
 	as_found();
 }
@@ -808,7 +828,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "off_until_opened", off_until_opened }, { "memory_later", memory_later }, { "movie", movie }, { "twice", twice }, { "two_at_once", two_at_once }, { "wrong_uses", wrong_uses },
 		{ "left_out", left_out }, { "one_breaks", one_breaks }, { "breaks_down", breaks_down }, { "falls_silent", falls_silent }, { "not_started", not_started },
-		{ "no_image", no_image }, { "foreign_room", foreign_room }, { "kept", kept }, { "run_ends", run_ends }, { "panic_in_use", panic_in_use },
+		{ "no_image", no_image }, { "second_try", second_try }, { "foreign_room", foreign_room }, { "kept", kept }, { "run_ends", run_ends }, { "panic_in_use", panic_in_use },
 		{ "panic_at_rest", panic_at_rest },
 	};
 
