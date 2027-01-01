@@ -62,6 +62,18 @@
 #define ISP_TAIL
 #endif
 
+/* Same rounded BT.601 coefficients as render_nv12_nearest and
+ * render_nv12_bilinear. Chroma is computed on the sum of four pixels. */
+#ifdef ISP_VIDEO
+#define ISP_LUMA_SUM (16829*rgb[0]+33039*rgb[1]+6416*rgb[2]+(16<<16)+32768)
+#define ISP_U_SUM (-9714*sums[0]-19070*sums[1]+28784*sums[2]+33685503)
+#define ISP_V_SUM (28784*sums[0]-24103*sums[1]-4681*sums[2]+33685503)
+#else
+#define ISP_LUMA_SUM (19595*rgb[0]+38470*rgb[1]+7471*rgb[2]+32768)
+#define ISP_U_SUM (-11058*sums[0]-21710*sums[1]+32768*sums[2]+33685503)
+#define ISP_V_SUM (32768*sums[0]-27439*sums[1]-5329*sums[2]+33685503)
+#endif
+
 ISP_PROGRAM(
 ISP_ABI
 ISP_KERNEL {
@@ -97,7 +109,7 @@ ISP_KERNEL {
 				ISP_LOOKUP
 				sums[c] += rgb[c];
 			}
-			int l = (19595*rgb[0]+38470*rgb[1]+7471*rgb[2]+32768)>>16;
+			int l = ISP_LUMA_SUM>>16;
 			if (card) {
 				int bar = card - 1;
 				l = x+i >= bar && x+i < bar+48 ? 250 : 90+8*(((x+i)/64+5*((y+j)/64)) & 15);
@@ -105,11 +117,14 @@ ISP_KERNEL {
 			ISP_LUMA(x+i,y+j,l);
 		}
 	}
-	int u = (-11058*sums[0]-21710*sums[1]+32768*sums[2]+33685503)>>18;
-	int v = (32768*sums[0]-27439*sums[1]-5329*sums[2]+33685503)>>18;
+	int u = ISP_U_SUM>>18;
+	int v = ISP_V_SUM>>18;
 	ISP_UV(card ? 128 : cam_saturate(u,255),card ? 128 : cam_saturate(v,255));
 }
 )
+#undef ISP_LUMA_SUM
+#undef ISP_U_SUM
+#undef ISP_V_SUM
 #undef ISP_BINDINGS
 #undef ISP_TABLES
 #undef ISP_AXES

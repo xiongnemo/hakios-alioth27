@@ -13,6 +13,12 @@ struct cam_gpu_time {
 	uint32_t fence;
 	bool sampled;
 };
-void cam_gpu_warm(void);
+static inline bool
+cam_gpu_shape(size_t width, size_t height, uint32_t format, bool video)
+{
+	return (format == 0x34323066 && width == CAM_W && height == CAM_H) ||
+	    (video && format == 0x34323076 && width == CAM_VIDEO_W && height == CAM_VIDEO_H);
+}
+void cam_gpu_warm(bool video);
 enum cam_result cam_gpu_run(int, const struct hakios_camera_lease *, const struct isp *, CVPixelBufferRef, int, const char **, struct cam_gpu_time *);
 #endif

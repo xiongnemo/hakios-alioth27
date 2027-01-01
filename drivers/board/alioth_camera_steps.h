@@ -30,7 +30,8 @@ kona_request_parse(const char *s, struct kona_request *r)
 		    KONA_KEY("cam_noiris") ? 32 : KONA_KEY("cam_isp4") ? 64 : KONA_KEY("cam_ae30") ? 128 :
 		    KONA_KEY("cam_43") ? 256 : KONA_KEY("cam_photo_trace") ? 512 : KONA_KEY("cam_gpu") ? 1024 :
 		    KONA_KEY("cam_lens") ? 2048 : KONA_KEY("cam_bars") ? 4096 : KONA_KEY("cam_video_trace") ? 8192 :
-		    KONA_KEY("cam_video_drain") ? 32768 : KONA_KEY("cam_video_avc") ? 65536 : 0;
+		    KONA_KEY("cam_video_drain") ? 32768 : KONA_KEY("cam_video_avc") ? 65536 :
+		    KONA_KEY("cam_gpu_video") ? 131072 : 0;
 		/* the capture service's and the Camera application's own switches (components/camera): nothing of the hardware's */
 		bool user = KONA_KEY("cam_noprimary") || KONA_KEY("cam_noover") || KONA_KEY("cam_preview_trace") ||
 		    KONA_KEY("cam_graph_trace") || KONA_KEY("cam_zoom");
@@ -54,7 +55,7 @@ kona_request_parse(const char *s, struct kona_request *r)
 		if (bit == 4096) r->bars = x;
 		if (bit == 2) r->cam = x;
 		if (bit == 4) step = x;
-		if ((bit & (32 | 64 | 256 | 512 | 8192 | 32768 | 65536)) && x > 1) return false; /* user space only, boolean, no duplicates */
+		if ((bit & (32 | 64 | 256 | 512 | 8192 | 32768 | 65536 | 131072)) && x > 1) return false; /* user space only, boolean, no duplicates */
 		if (bit == 8 || bit == 16) {
 			if (x > 1) return false;
 			if (bit == 8) r->fake = x;

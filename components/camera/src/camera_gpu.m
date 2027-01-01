@@ -22,22 +22,26 @@
 
 static id<IMX582Reader> gpu;
 static id<MTLCommandQueue> queue;
-static id<MTLComputePipelineState> pipelines[CAM_PIPELINES];
+struct preview_set {
+	id<MTLComputePipelineState> pipelines[CAM_PIPELINES];
+	id<MTLTexture> columns, rows, lut;
+	unsigned width, height;
+};
+static struct preview_set photo, movie;
 static id<MTLBuffer> tables;
-static id<MTLTexture> columns, rows, lut;
-static int ready; /* 0 building, -1 unavailable, 1 ready */
+static int ready, video_ready; /* 0 building, -1 unavailable, 1 ready */
 
 static bool
-prepare_pipe(unsigned k, const char *source, NSString *name, unsigned threads)
+prepare_pipe(struct preview_set *set, unsigned k, const char *source, NSString *name, unsigned threads)
 {
 	NSError *err = nil;
 	id<MTLLibrary> lib = [[gpu newLibraryWithSource:[NSString stringWithUTF8String:source]
 	    options:nil error:&err] autorelease];
 	id<MTLFunction> fn = [[lib newFunctionWithName:name] autorelease];
-	if (fn) pipelines[k] = [gpu newComputePipelineStateWithFunction:fn error:&err];
-	bool ok = pipelines[k] && pipelines[k].maxTotalThreadsPerThreadgroup >= threads;
+	if (fn) set->pipelines[k] = [gpu newComputePipelineStateWithFunction:fn error:&err];
+	bool ok = set->pipelines[k] && set->pipelines[k].maxTotalThreadsPerThreadgroup >= threads;
 	fprintf(stderr, "hakios: camera: cam-gpu pipeline=%s ok=%d group=%u wave=%u\n",
-		    name.UTF8String, ok, threads, (unsigned)pipelines[k].threadExecutionWidth);
+		    name.UTF8String, ok, threads, (unsigned)set->pipelines[k].threadExecutionWidth);
 	return ok;
 }
 
@@ -53,22 +57,23 @@ view(id<MTLBuffer> buffer, MTLPixelFormat format, unsigned w, unsigned h, unsign
 }
 
 static bool
-prepare_preview(void)
+prepare_preview(struct preview_set *set, bool video)
 {
-	/* Both zoom settings share these three views. Nothing is created
-	 * or recompiled when the lens button is tapped. */
-	tables = [gpu newBufferWithLength:CAM_TEXTURE_WORDS*sizeof(int) options:MTLResourceStorageModeShared];
-	if (!tables.contents) return false;
-	columns = view(tables, MTLPixelFormatRGBA32Uint, CAM_W, 1, CAM_X*4, CAM_W*16);
-	rows = view(tables, MTLPixelFormatRGBA32Uint, 18, CAM_H, CAM_Y*4, CAM_ROW_INTS*4);
-	lut = view(tables, MTLPixelFormatR8Uint, 64, 64, CAM_LUT*4, 64);
-	return columns && rows && lut &&
-	    prepare_pipe(CAM_C, cam_c_source, @"cam_c", 128) &&
-	    prepare_pipe(CAM_E, cam_e_source, @"cam_e", 128);
+	/* Both zoom settings share these three views. Only one format is
+	 * dispatched at a time, so the two sets can share the same buffer. */
+	set->width = video ? CAM_VIDEO_W : CAM_W;
+	set->height = video ? CAM_VIDEO_H : CAM_H;
+	set->columns = view(tables, MTLPixelFormatRGBA32Uint, set->width, 1, CAM_X*4, set->width*16);
+	set->rows = view(tables, MTLPixelFormatRGBA32Uint, 18, set->height,
+	    (video ? CAM_VIDEO_Y : CAM_Y)*4, CAM_ROW_INTS*4);
+	set->lut = view(tables, MTLPixelFormatR8Uint, 64, 64, (video ? CAM_VIDEO_LUT : CAM_LUT)*4, 64);
+	return set->columns && set->rows && set->lut &&
+	    prepare_pipe(set, CAM_C, video ? cam_vc_source : cam_c_source, video ? @"cam_vc" : @"cam_c", 128) &&
+	    prepare_pipe(set, CAM_E, video ? cam_ve_source : cam_e_source, video ? @"cam_ve" : @"cam_e", 128);
 }
 
 void
-cam_gpu_warm(void)
+cam_gpu_warm(bool video)
 {
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
@@ -79,7 +84,8 @@ cam_gpu_warm(void)
 					gpu = (id<IMX582Reader>)MTLCreateSystemDefaultDevice();
 					if ([gpu respondsToSelector:@selector(newHakiosRAW10Texture:length:)]) {
 						why = "pipeline";
-						if (prepare_preview()) {
+						tables = [gpu newBufferWithLength:CAM_TEXTURE_WORDS*sizeof(int) options:MTLResourceStorageModeShared];
+						if (tables.contents && prepare_preview(&photo, false)) {
 							why = "queue";
 							queue = [gpu newCommandQueue];
 							if (queue) why = NULL;
@@ -88,6 +94,14 @@ cam_gpu_warm(void)
 				} @catch (id exception) { why = "exception"; }
 				fprintf(stderr, "hakios: camera: cam-gpu prepare=%s\n", why ? why : "ready");
 				__atomic_store_n(&ready, why ? -1 : 1, __ATOMIC_RELEASE);
+				/* A failed movie warmup must not take down the photo preview. */
+				if (video && !why) {
+					bool ok = false;
+					@try { ok = prepare_preview(&movie, true); }
+					@catch (id exception) { ok = false; }
+					fprintf(stderr, "hakios: camera: cam-gpu 1920x1080 420v prepare=%s\n", ok ? "ready" : "CPU");
+					__atomic_store_n(&video_ready, ok ? 1 : -1, __ATOMIC_RELEASE);
+				}
 			}
 		});
 	});
@@ -102,11 +116,11 @@ reader(int device, const struct hakios_camera_lease *loan, uint32_t sid)
 }
 
 static id<MTLTexture>
-plane(IOSurfaceRef s, unsigned i)
+plane(const struct preview_set *set, IOSurfaceRef s, unsigned i)
 {
-	unsigned w = CAM_W >> i, h = CAM_H >> i;
+	unsigned w = set->width >> i, h = set->height >> i;
 	if (IOSurfaceGetWidthOfPlane(s,i) != w || IOSurfaceGetHeightOfPlane(s,i) != h ||
-	    IOSurfaceGetBytesPerElementOfPlane(s,i) != (1u<<i) || IOSurfaceGetBytesPerRowOfPlane(s,i) < CAM_W) return nil;
+	    IOSurfaceGetBytesPerElementOfPlane(s,i) != (1u<<i) || IOSurfaceGetBytesPerRowOfPlane(s,i) < set->width) return nil;
 	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
 	    i ? MTLPixelFormatRG8Uint : MTLPixelFormatR8Uint width:w height:h mipmapped:NO];
 	d.usage = MTLTextureUsageShaderWrite;
@@ -121,7 +135,7 @@ uptime_seconds(void)
 }
 
 static bool
-run_pass(unsigned k, id<MTLTexture> raw, id<MTLTexture> y, id<MTLTexture> uv,
+run_pass(const struct preview_set *set, unsigned k, id<MTLTexture> raw, id<MTLTexture> y, id<MTLTexture> uv,
     bool *pending, const char **why, struct cam_gpu_time *t)
 {
 	*why = "encoder";
@@ -133,18 +147,18 @@ run_pass(unsigned k, id<MTLTexture> raw, id<MTLTexture> y, id<MTLTexture> uv,
 	} @catch (id exception) {}
 	id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
 	if (!e) return false;
-	[e setComputePipelineState:pipelines[k]];
+	[e setComputePipelineState:set->pipelines[k]];
 	/* Only the matrix and three scalar controls go through the
 	 * 48-byte immediate binding. No image bytes go through it. */
 	[e setBytes:tables.contents length:12*sizeof(int) atIndex:0];
 	[e setTexture:raw atIndex:0];
 	[e setTexture:y atIndex:1];
 	[e setTexture:uv atIndex:2];
-	[e setTexture:columns atIndex:3];
-	[e setTexture:rows atIndex:4];
-	[e setTexture:lut atIndex:5];
+	[e setTexture:set->columns atIndex:3];
+	[e setTexture:set->rows atIndex:4];
+	[e setTexture:set->lut atIndex:5];
 	/* The last group row has four spare rows. */
-	[e dispatchThreadgroups:MTLSizeMake(CAM_W/32,(CAM_H+15)/16,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
+	[e dispatchThreadgroups:MTLSizeMake(set->width/32,(set->height+15)/16,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
 	[e endEncoding];
 	*why = "dispatch";
 	if (![cmd respondsToSelector:@selector(hakiosCameraDispatchReady)] || ![cmd hakiosCameraDispatchReady])
@@ -172,18 +186,18 @@ run_pass(unsigned k, id<MTLTexture> raw, id<MTLTexture> y, id<MTLTexture> uv,
 }
 
 static bool
-render(enum cam_program k, IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, const char **why,
+render(const struct preview_set *set, enum cam_program k, IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, const char **why,
     struct cam_gpu_time *t)
 {
 	double begin = uptime_seconds();
 	*why = "planes";
-	id<MTLTexture> y = plane(s,0), uv = plane(s,1);
+	id<MTLTexture> y = plane(set,s,0), uv = plane(set,s,1);
 	if (!y || !uv) return false;
 	*why = "import";
 	id<MTLTexture> raw = [[gpu newHakiosRAW10Texture:(void *)(uintptr_t)loan->address length:loan->bytes] autorelease];
 	if (!raw) return false;
 	t->import_ms = (uptime_seconds() - begin) * 1000;
-	return run_pass(k, raw, y, uv, pending, why, t);
+	return run_pass(set, k, raw, y, uv, pending, why, t);
 }
 
 enum cam_result
@@ -196,8 +210,14 @@ cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp
 	*why = "unavailable";
 	if (state != 1) return CAM_FALLBACK;
 	*why = "shape";
-	if (!hakios_camera_lease_valid(loan) || CVPixelBufferGetWidth(pb) != CAM_W ||
-	    CVPixelBufferGetHeight(pb) != CAM_H || CVPixelBufferGetPixelFormatType(pb) != '420f') return CAM_FALLBACK;
+	uint32_t pf = CVPixelBufferGetPixelFormatType(pb);
+	if (!hakios_camera_lease_valid(loan) ||
+	    !cam_gpu_shape(CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), pf, true)) return CAM_FALLBACK;
+	bool video = pf == '420v';
+	if (video) {
+		int status = __atomic_load_n(&video_ready, __ATOMIC_ACQUIRE);
+		if (status != 1) return status ? CAM_INTERMEDIATE : CAM_PREPARING;
+	}
 	enum cam_program k = cam_program_for(isp->zoom);
 	if (k == CAM_PIPELINES) return CAM_INTERMEDIATE;
 	bool armed = false, pending = false, finished = false;
@@ -205,7 +225,7 @@ cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp
 		@autoreleasepool {
 			*why = "parameters";
 			int *p = tables.contents;
-			if (!isp_gpu_tables(p, isp, &loan->frame)) return CAM_FALLBACK;
+			if (!isp_gpu_tables(p, isp, &loan->frame, video)) return CAM_FALLBACK;
 			p[11] = card;
 			*why = "planes";
 			IOSurfaceRef s = CVPixelBufferGetIOSurface(pb);
@@ -213,7 +233,7 @@ cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp
 			*why = "lease-or-indirect-output";
 			uint32_t sid = IOSurfaceGetID(s);
 			if (!sid || !(armed = reader(device, loan, sid))) return CAM_FALLBACK;
-			finished = render(k, s, loan, &pending, why, t);
+			finished = render(video ? &movie : &photo, k, s, loan, &pending, why, t);
 		}
 	} @catch (id exception) { *why = "exception"; }
 

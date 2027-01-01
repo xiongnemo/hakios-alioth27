@@ -527,7 +527,7 @@ struct stream {
 	CFDictionaryRef other_configs;
 	unsigned zoom_mode, zoom_lines, zoom_reads;
 	bool photo_trace;
-	bool video_trace;
+	bool video_trace, gpu_video;
 	uint64_t photo_requested;
 #endif
 	CFArrayRef      formats;
@@ -1220,6 +1220,7 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 #ifdef HAKIOS_IOS27
 	s->photo_trace = preview_option(args, "cam_photo_trace", 1);
 	s->video_trace = preview_option(args, "cam_video_trace", 1);
+	s->gpu_video = s->gpu_preview == 1 && preview_option(args, "cam_gpu_video", 1);
 #endif
 	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
 	 * Keep the sensor, cadence and both FES scalers. Give the graph
@@ -1715,7 +1716,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA, preview };
 #ifdef HAKIOS_IOS27
-	if (!lock && preview && preview->loan && !job.still && pf == PF_420F && width == CAM_W && height == CAM_H) {
+	if (!lock && preview && preview->loan && !job.still && cam_gpu_shape(width, height, pf, s->gpu_video)) {
 		const char *why = "unknown";
 		uint64_t start = mach_absolute_time(), cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 		/* The worker owns the frame and joins before another stream starts.
@@ -2323,7 +2324,7 @@ worker(void *context)
 #ifdef HAKIOS_IOS27
 	struct preview_gpu_watch watch = {0};
 	bool gpu_preview = s->main_only && s->gpu_preview == 1;
-	if (gpu_preview) cam_gpu_warm();
+	if (gpu_preview) cam_gpu_warm(s->gpu_video);
 #endif
 	unsigned trace_frames = 0;
 	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;

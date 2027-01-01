@@ -62,6 +62,30 @@ static inline isp_i4 isp_gpu_texel(const int *p) { return (isp_i4){p[0], p[1], p
 #define ISP_VERSION 4
 #include "camera_gpu_pair.h"
 
+/* The movie pool uses video-range BT.601 and has four padded
+ * half-resolution rows. Do not change the full-range programs. */
+#undef ISP_GUARD
+#ifdef ISP_GPU_HOST
+#undef ISP_ROW
+#undef ISP_GAMMA
+#define ISP_ROW(i,j) isp_gpu_texel(p + CAM_VIDEO_Y + (j)*CAM_ROW_INTS + (i)*4)
+#define ISP_GAMMA(i) ((const uint8_t *)(p + CAM_VIDEO_LUT))[i]
+#define ISP_GUARD if (y >= 1080) return;
+#else
+#define ISP_GUARD if (tid.y >= 540u) return;
+#endif
+#define ISP_VIDEO
+#define ISP_SOURCE cam_vc_source
+#define ISP_NAME cam_vc
+#define ISP_VERSION 2
+#include "camera_gpu_pair.h"
+
+#define ISP_SOURCE cam_ve_source
+#define ISP_NAME cam_ve
+#define ISP_VERSION 4
+#include "camera_gpu_pair.h"
+#undef ISP_VIDEO
+
 #ifndef ISP_GPU_HOST
 #undef ISP_OUT
 #undef ISP_IN

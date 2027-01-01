@@ -877,16 +877,18 @@ sysctlbyname(const char *key, void *dst, size_t *len, void *src, size_t size)
 #include "../components/camera/src/camera_device.c"
 #pragma pop_macro("__APPLE__")
 static enum cam_result gpu_result;
-static bool gpu_late;
+static bool gpu_late, video_pool, video_enabled;
 static unsigned gpu_calls, gpu_warms;
-void cam_gpu_warm(void) { ++gpu_warms; }
+static bool warmed_video;
+void cam_gpu_warm(bool video) { ++gpu_warms; warmed_video = video; }
 enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const struct isp *isp, CVPixelBufferRef pb, int card,
     const char **why, struct cam_gpu_time *t)
 {
 	*t = (struct cam_gpu_time){0};
 	(void)isp;
 	if (fd != CAMERA_FD || !l || !loan_token || l->token != loan_token || l->address != raw_address ||
-	    !pb || pb->width != CAM_W || pb->height != CAM_H) ++bad_loan;
+	    !pb || (video_pool ? pb->width != 1920 || pb->height != 1080 || pb->format != PF_420V :
+	    pb->width != CAM_W || pb->height != CAM_H || pb->format != PF_420F)) ++bad_loan;
 	*why = "mock";
 	/* First preview was on CPU with the photograph, followed by two GPU frames. */
 	if (card != (strstr(camera_args, "camera_card=1") ? 1 + (int)((gpu_calls+1)*48 % CAM_W) : 0))
@@ -980,7 +982,8 @@ picture_given(void *block, CVPixelBufferRef pb, CMTime t)
 {
 	(void)block;
 	(void)t;
-	if (raw_address && pb && pb->width == 1504 && pb->height == 1128) {
+	if (raw_address && pb && (video_pool ? pb->width == 1920 && pb->height == 1080 && pb->format == PF_420V :
+	    pb->width == 1504 && pb->height == 1128)) {
 		++large_previews;
 	} else {
 		CHECK(pb != NULL && pb->width == WIDTH / 2 && pb->height == HEIGHT / 2, "a picture of the pool's size");
@@ -1629,8 +1632,10 @@ scenario_imx582(void)
 	s->max_fps = before;
 	s->ae30 = 0;
 	s->preview4 = true;
-	CVPixelBufferPoolRef pool = pool_make(1504, 1128, PF_420F);
-	CFDictionaryRef config = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("BufferPool") }, (const void *[]){ pool }, 1, NULL, NULL);
+	CVPixelBufferPoolRef pool = video_pool ? pool_make(1920, 1080, PF_420V) : pool_make(1504, 1128, PF_420F);
+	CFMutableDictionaryRef config = (CFMutableDictionaryRef)new_dict();
+	put(config, "BufferPool", CFRetain(pool));
+	if (video_pool) put(config, "PixelFormat", number_i(PF_420V));
 	set_one(stream_back, "VideoOutputConfigurations", "PrimaryScaler", config);
 	CFRelease(config);
 	CFRelease(pool);
@@ -1661,13 +1666,14 @@ scenario_imx582(void)
 		return;
 	}
 	CHECK(pictures == 4 && large_previews == 3 && s->stills_given == 1, "three previews and one still");
-	CHECK(gpu_warms == (gpu_result != CAM_PREPARING), "only an armed rear stream prepares");
-	CHECK(gpu_calls == (gpu_result == CAM_RENDERED ? 2u : gpu_result == CAM_FALLBACK ? 1u : 0u),
+	CHECK(gpu_warms == (mode == 1), "only an armed rear stream prepares");
+	CHECK(warmed_video == video_enabled, "1080p prewarm requires opt-in and active GPU");
+	CHECK(gpu_calls == (video_pool && !video_enabled ? 0u : gpu_result == CAM_RENDERED ? 2u : gpu_result == CAM_FALLBACK ? 1u : 0u),
 	    "GPU receives only previews, refused once per stream");
 	CHECK(trace_given == (unsigned)(strstr(camera_args, "cam_photo_trace=1") != NULL),
 	    "a single accepted still logged only by request, no preview events");
 	CHECK(mhz_reads == 3, "one read per primary, no still read");
-	CHECK(s->render_four == (gpu_result == CAM_RENDERED ? 0u : 2u), "an isolated late completion keeps GPU preview");
+	CHECK(s->render_four == (video_pool || gpu_result == CAM_RENDERED ? 0u : 2u), "an isolated late completion keeps GPU preview");
 	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
 	CHECK(!bad_loan && !kernel.sensor_commands, "only a header, leases, releases and exposure commands");
 	CHECK(!raw_allocs, "no second RAW frame");
@@ -1675,6 +1681,24 @@ scenario_imx582(void)
 	CHECK(!outstanding && kernel.opens == 1, "no worker allocations left");
 	munmap(p, bytes);
 }
+
+static void
+movie_pool(const char *args, bool enabled)
+{
+	camera_args = args;
+	video_pool = true;
+	CHECK(!cam_gpu_shape(1920, 1080, PF_420V, false) && !cam_gpu_shape(1920, 1080, PF_420F, true) &&
+	    !cam_gpu_shape(1504, 1128, PF_420V, true) && !cam_gpu_shape(1920, 1088, PF_420V, true) &&
+	    !cam_gpu_shape(1280, 720, PF_420V, true) && cam_gpu_shape(1504, 1128, PF_420F, true),
+	    "only the two verified shape/format pairs");
+	video_enabled = enabled;
+	gpu_result = CAM_RENDERED;
+	scenario_imx582();
+}
+static void scenario_gpu_video(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu_video=1", true); }
+static void scenario_gpu_video_default(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0", false); }
+static void scenario_gpu_video_profile(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu=2 cam_gpu_video=1", false); }
+static void scenario_gpu_video_off(void) { movie_pool("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_gpu=0 cam_gpu_video=1", false); }
 
 static void scenario_gpu_card(void)
 {
@@ -2070,6 +2094,10 @@ static const struct {
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },
 	{ "gpu_card", scenario_gpu_card },
+	{ "gpu_video", scenario_gpu_video },
+	{ "gpu_video_default", scenario_gpu_video_default },
+	{ "gpu_video_profile", scenario_gpu_video_profile },
+	{ "gpu_video_off", scenario_gpu_video_off },
 	{ "gpu_profile", scenario_gpu_profile },
 	{ "gpu_trace", scenario_gpu_trace },
 	{ "gpu_success", scenario_gpu_success },
