@@ -361,10 +361,9 @@ static TUNABLE(uint32_t, gSwapGuard, "fb_swap_guard", 0);
  * submission on an unchanged direct repeat of the front or pending page. Still wait
  * for GPU completion and a real display latch. Off by default. */
 static TUNABLE(uint32_t, gSwapRepeat, "fb_swap_repeat", 0);
-/* Boot-arg fb_swap_return=1: with fb_swap_guard=2 on alioth, show at once a page that was shown before and has not been drawn
- * since, instead of holding every later picture back for 33 ms. =2 keeps the picture on the panel, also at once. +4 compares
- * 2880 points of the page with the panel's (linear pages) and counts how many pages differ. On by default: with the camera's
- * viewfinder open the wait let the GPU draw into the page on the panel. =0 waits as before. */
+/* Boot-arg fb_swap_return=0 (default 1): with fb_swap_guard=2 on alioth, a page that was shown before and has not been drawn
+ * since is shown at once. 0 waits for it 33 ms, as before: with the camera open the GPU then drew into the page on the panel.
+ * 2 keeps the picture on the panel, also at once. +4 compares 2880 points of the page with the panel's (linear pages). */
 static TUNABLE(uint32_t, gSwapReturn, "fb_swap_return", 1);
 /* Boot-arg fb_time_at=N records four seconds of direct flips, observed latches, waits,
  * VSync sends and coordinate-free input starting at uptime N seconds (1 to 86400, default off,
