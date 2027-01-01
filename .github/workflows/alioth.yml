@@ -101,7 +101,7 @@ jobs:
           export ASAN_OPTIONS=detect_leaks=0
           failed=0
           for test in tlmm_test i2c_gpio_test touch_fts_wiring_test touch_fts_read_test touch_fts_reports_test \
-              touch_fts_thread_test camera_wiring_test a64emu_test a64emu_stats_test user_exception_trace_test amfi_jit_test \
+              touch_fts_thread_test camera_wiring_test camera_lens_test a64emu_test a64emu_stats_test user_exception_trace_test amfi_jit_test \
               adreno_driver_test sdx55_driver_test speaker_driver_test speaker_cs35l41_test haptic_driver_test \
               fuel_gauge_driver_test battery_driver_test nfc_driver_test ir_driver_test torch_driver_test bt_qca_test \
               wifi_qca6390_test mic_driver_test slpi_driver_test slpi_start_test cpufreq_driver_test thermal_driver_test \
