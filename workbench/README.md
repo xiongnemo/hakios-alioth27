@@ -584,11 +584,42 @@ The binary must be at $engine_builds/$sha/ArcturusEngine. The new worker
 uses the Git source at that revision with --device-order --apple3 1
 --icb-gpu 1. When the capture belongs to another revision, explicitly
 supply --from-engine "$capture_sha" at build time. Recovery uses that
-revision's keys. Recompile every available request under the target
-revision and compare the full emitted bytes to the original device
-reference before publishing. An unresolvable input stays out. A generation
-mismatch or divergent output stops publication. This comparison does
-not prove which stages a later device run will request.
+revision's keys. An unresolvable input stays out. A generation mismatch
+stops publication. Nothing here proves which stages a later device run
+will request.
+
+A program is admitted on two findings. The capture's own compiler, built
+on this PC, makes the phone's record of it again, every byte: then the PC
+compiles this request as the phone does. And the target's compiler comes
+to the same bytes twice, the second time with other garbage in memory
+nobody initialised, blocks elsewhere and the equal elements of every sort
+in the other order (`seed-host --disturb 1`): then the result does not
+hang on the machine. That the new record differs from the phone's old one
+is no reason to leave it out. The reasons, counted in the output and in
+manifest.json (`left_out`):
+
+* `unproved`: the capture's compiler makes something else of the request
+  here. The recipe lacks an input, or this PC does not compile as the phone.
+* `unsteady`: the target's compiler did not come to the same bytes twice.
+* `compile_failed`, and `unreadable`: a record the engine itself refuses.
+* `missing_source`: no library and no private module holds the bitcode.
+
+`--leave N` lets at most N programs out for the first three, 0 by
+default. `admitted` counts the rest: `identical`, or `changed:` with the
+parts of the record the newer compiler makes otherwise, `layout` for a
+record with fields the tool was not told of. `changed` names those
+programs: they rest on this PC's compiler alone, so doubt them first
+when a picture is wrong. --strict is the older gate, which admits only
+a record equal to the phone's, fields of --inserted aside.
+
+The order in which a C compiler evaluates arguments decides the order of
+instructions, and GCC's is not the phone's. --device-order builds the
+passes known to care with Clang. Another pass could begin to matter when
+the front end emits something new. `--second-mesa DIR` has the second
+compile done on a Mesa built by Clang throughout, for which set
+CC=clang-19 CXX=clang++-19 and an XNUDEPS of its own, then run
+tools/mk-mesa-host.sh. build-seed-host.py refuses a Mesa whose patches
+are not those of the engine's revision.
 
 Read-only buffers through the texture cache are a setting with a
 generation of its own (`metal_isam_ssbo`, on by default). Pass
@@ -602,7 +633,8 @@ directory as ARCTURUS_CACHE_SEED. Keep manifest.json outside the seed. Do
 not distribute the cache or include the private capture in a build log.
 
 The fixture inputs are chain_fs.bc, thread_grid.bc and isam_read.bc from
-the existing host test build. The test captures plain, folded, mask-only and compute
+the existing host test build. The last one compiles otherwise with the
+read-only buffer setting, which stands for a newer compiler in the test. The test captures plain, folded, mask-only and compute
 requests. It checks a private sidecar, masked bytes, the original filename
 and every byte on replay. Changing the library or a descriptor while leaving
 the instruction stream intact must prevent admission.
@@ -612,7 +644,8 @@ To replay the arm64e build using a GCC-built Mesa 25.0.7 on Linux, add
 It builds AIR and the engine plus three order-sensitive Mesa passes from
 the matching host sources, retaining the host ABI. Objects stay private and
 the shared Mesa build is unchanged. The generation is only an input check.
-Only a byte match to the device reference admits an entry. In a private
+On its own seed-replay.py admits only a byte match to the device
+reference, seed-image.py what the gate above admits. In a private
 capture, `incomplete` counts failed tagged captures, `untagged` counts
 requests without an owner marker and `missing_raw` counts requests missing
 at least one raw module. Recover may still find those in local libraries.

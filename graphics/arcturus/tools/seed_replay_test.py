@@ -13,8 +13,8 @@ import tempfile
 TOOL = Path(__file__).resolve().with_name('seed-replay.py')
 
 
-def call(*args, data='', code=0):
-    result = subprocess.run(args, input=data, text=True, capture_output=True)
+def call(*args, data='', code=0, env=None):
+    result = subprocess.run(args, input=data, text=True, capture_output=True, env=env)
     if result.returncode != code:
         raise AssertionError((result.returncode, result.stdout, result.stderr[:240]))
     return result.stdout.strip()
@@ -65,6 +65,36 @@ def layouts_with(added):
         else:
             raise AssertionError('truncated words passed')
     assert compare(b'x', b'y', 'x-fold-1.stage', (1656, 8), layout) == 'fold_diff'
+    # The count of what changed. A layout nobody described leaves the descriptors out of it, never a broken record.
+    changes = replay['changes']
+    words = new[:-12] + b'Z' + new[-11:]
+    for known, blob, want in ((True, new, 'identical'), (False, new, 'changed:layout'),
+                              (False, words, 'changed:layout+words')):
+        assert changes(old, blob, key, (1656, 8), layout, known) == want, (known, want)
+    # (a capture of the target's own engine, with the option for an older one still on the command line)
+    assert changes(old, old, key, (1656, 8), (layout[0], layout[0]), True) == 'identical'
+    try:
+        changes(old, new[:-1], key, (1656, 8), layout, False)
+    except ValueError as e:
+        assert 'word extent' in str(e)
+    else:
+        raise AssertionError('a truncated record was counted')
+    assert changes(b'x', b'y', 'x-fold-1.stage', None, layout, True) == 'changed:mask'
+
+
+def test_mesa_mark(tmp):
+    """A worker is built only on a Mesa with the patches of the engine's own revision."""
+    same = runpy.run_path(str(TOOL.with_name('build-seed-host.py')))['same_patches']
+    root = TOOL.parents[1]
+    line = next(l for l in (root/'tools/mk-mesa-host.sh').read_text().splitlines() if l.startswith('PATCHES='))
+    want = call('bash', '-c', line+'; echo "$PATCHES"', env=dict(os.environ, HERE=str(root/'tools')))
+    mark = tmp/'mesa-1/.hakios-patches'
+    assert not same(root, tmp)
+    mark.parent.mkdir()
+    mark.write_text(want+'\n')
+    assert same(root, tmp)
+    mark.write_text('0'+want[1:]+'\n' if want[0] != '0' else '1'+want[1:]+'\n')
+    assert not same(root, tmp)
 
 
 def transcript(gen, files, size):
@@ -114,6 +144,118 @@ def test_capture_setting(host, fixtures, tmp):
                            '--reference', tmp/'late-ref', '--recipe', tmp/'late-recipe', '--out', tmp/'late-out')) == {'identical': 1}
 
 
+def test_newer_compiler(host, fixtures, tmp):
+    """The gate for a compiler that is not the capture's. The same worker with read-only buffers through the texture
+    cache plays the newer one: isam_read becomes another program with it, the others stay as they are."""
+    image = runpy.run_path(str(TOOL.with_name('seed-image.py')))
+    replay, ref, raw = image['R'], tmp/'ref', tmp/'engine'
+    root, libs = system_of(tmp, fixtures, ('chain_fs', 'thread_grid', 'isam_read'), (1, 2, 2))
+    ref.mkdir(mode=0o700)
+    raw.write_bytes(b'an engine')
+    for kind, name, tail in (('S','chain_fs','0 1 0 0 0'), ('K','thread_grid','1 0'), ('K','isam_read','1 0'), ('F','chain_fs','2 4')):
+        p = fixtures/(name+'.bc')
+        leaf = call(host, 'capture-test', ref, data=f'{kind} 0 {p.stat().st_size} {p}\n0 0 {tail}')
+        if name == 'isam_read':
+            buffers = leaf
+    plain, fast = (call(host, '--isam-ssbo', i, 'info').split() for i in '01')
+    recipe = tmp/'recipe'
+    call(sys.executable, '-IB', TOOL, 'recover', '--host', host, '--root', root, '--libraries', libs,
+         '--reference', ref, '--recipe', recipe)
+    sizes = replay['worker_layout'](plain)
+    def run(out, source=True, target=host, layouts=(sizes, sizes), **other):
+        args = argparse.Namespace(host=[target,'--isam-ssbo','1'], layouts=layouts, root=root.resolve(), recipe=recipe,
+                                  reference=ref, private_air=True, out=out, report=None, candidates=False, **other)
+        if source:
+            args.source = [host]
+        return args, *replay['replay_all'](args, fast[0])
+    def without(counts, **gone):
+        assert counts == gone, counts
+    changed = 'descriptor+words'
+    # Strict leaves the changed program out, as the comparison with the phone alone always did.
+    _, results, counts = run(tmp/'strict', source=False)
+    without(counts, **{'identical': 3, changed: 1})
+    name = results[buffers][1]
+    assert not (tmp/'strict'/name).exists()
+    # The capture's compiler makes the phone's record of it again here: it goes in, and is counted as changed.
+    args, results, counts = run(tmp/'proved')
+    without(counts, **{'identical': 3, 'changed:'+changed: 1})
+    assert (tmp/'proved'/name).is_file() and name.startswith(fast[0]) and len(list((tmp/'proved').iterdir())) == 4
+    # A record the capture's compiler does not make again proves nothing, whichever program it is.
+    for victim in (buffers, next(f.name for f in ref.glob('*.stage') if '-fold-' not in f.name), next(f.name for f in ref.glob('*-fold-*.stage'))):
+        good = (ref/victim).read_bytes()
+        (ref/victim).write_bytes(good[:-1]+bytes([good[-1]^1]))
+        _, bad, counts = run(tmp/('bad-'+victim))
+        assert counts['unproved'] == 1 and bad[victim][0] == 'unproved' and sum(counts.values()) == 4
+        assert not (tmp/('bad-'+victim)/bad[victim][1]).exists()
+        (ref/victim).write_bytes(good)
+    # Nor does a request with something missing or added: it names another program.
+    text = recipe.read_text()
+    data = json.loads(text)
+    row = data['entries'][buffers][0].split()
+    row[4:5] = ['1', '7', '1', '0', '0', '0']
+    data['entries'][buffers][0] = ' '.join(row)
+    recipe.write_text(json.dumps(data))
+    without(run(tmp/'other')[2], **{'identical': 3, 'unproved': 1})
+    recipe.write_text(text)
+    # A compiler that comes to something else under other conditions: nothing of it goes in.
+    shaky = tmp/'shaky'
+    shaky.write_text('#!/bin/sh\n"%s" "$@" || exit\ncase " $* " in *" --disturb 1 emit "*) for d; do :; done; for f in "$d"/*; do printf x >> "$f"; done;; esac\n' % host)
+    shaky.chmod(0o700)
+    _, _, counts = run(tmp/'unsteady', target=shaky)
+    without(counts, unsteady=4)
+    assert not list((tmp/'unsteady').iterdir())
+    # (the second worker, when there is one, is the one that is disturbed)
+    without(run(tmp/'second', second=[shaky,'--isam-ssbo','1'])[2], unsteady=4)
+    def failing(op, rc):
+        path = tmp/('no-'+op)
+        path.write_text('#!/bin/sh\ncase " $* " in *" %s "*) exit %d;; esac\nexec "%s" "$@"\n' % (op, rc, host))
+        path.chmod(0o700)
+        return path
+    without(run(tmp/'unreadable', target=failing('emit', 5))[2], unreadable=4)
+    without(run(tmp/'uncompiled', target=failing('emit', 3))[2], compile_failed=4)
+    # An engine whose record has fields this tool was never told of: the proof does not need to know them, the
+    # comparison does. (the list is the same layout under another name, so that the two are not one)
+    later = dict(target=failing('span', 4), layouts=(sizes, list(sizes)))
+    without(run(tmp/'later', **later)[2], **{'identical': 3, 'changed:layout+words': 1})
+    try:
+        run(tmp/'later-strict', source=False, **later)
+    except ValueError as e:
+        assert 'unknown layout' in str(e)
+    else:
+        raise AssertionError('strict compared a layout it does not know')
+    # Publishing takes exactly the files the proof was about, and says in the manifest what rests on what.
+    staging, target = tmp/'staging', tmp/'image'
+    cache = staging/image['CACHE']
+    cache.parent.mkdir(parents=True)
+    (tmp/'proved').rename(cache)
+    for path in (staging, cache.parent, cache):
+        path.chmod(0o700)
+    for path in cache.iterdir():
+        path.chmod(0o600)
+    args.proofs = results
+    notes = dict(gate='proved', admitted={'identical': 3, 'changed:'+changed: 1}, left_out={}, changed={name: changed})
+    good = (cache/name).read_bytes()
+    (cache/name).write_bytes(good[:-1]+bytes([good[-1]^1]))
+    def refused(fn, *a, **k):
+        try:
+            fn(*a, **k)
+        except image['Refusal']:
+            return
+        raise AssertionError('accepted invalid image')
+    refused(image['publish'], staging, target, args, 'build', raw, fast[0], **notes)
+    (cache/name).write_bytes(good)
+    args.proofs = {**results, buffers: ('unsteady', *results[buffers][1:])}
+    refused(image['publish'], staging, target, args, 'build', raw, fast[0], **notes)
+    (staging/'manifest.json').unlink(missing_ok=True)
+    args.proofs = results
+    manifest = image['publish'](staging, target, args, 'build', raw, fast[0], **notes)
+    assert manifest['count'] == 4 and manifest['changed'] == {name: changed}
+    assert image['verify'](target, 'build', raw, fast[0]) == manifest
+    manifest['admitted']['identical'] = 4
+    (target/'manifest.json').write_text(json.dumps(manifest))
+    refused(image['verify'], target, 'build', raw, fast[0])
+
+
 def main():
     test_layouts()
     host, fixtures = map(Path, sys.argv[1:])
@@ -133,10 +275,18 @@ def main():
         assert int(default, 16) ^ int(fast, 16) == 0x80000000
         call(host, '--isam-ssbo', '2', 'info', code=2)
         call(host, '--isam-ssbo', '0', '--isam-ssbo', '1', 'info', code=2)
+    # What --disturb does: equal elements leave a sort the other way round, and unwritten memory holds a pattern.
+    assert call(host, 'disturb-test').split()[:4] == ['10','11','20','21']
+    assert call(host, '--disturb', '1', 'disturb-test').split() == ['11','10','21','20','a4']
+    call(host, '--disturb', '1', '--disturb', '0', 'info', code=2)
+    call(host, 'span')
     with tempfile.TemporaryDirectory() as tmp:
-        mask = os.umask(0o077)
-        test_capture_setting(host, fixtures, Path(tmp))
-        os.umask(mask)
+        test_mesa_mark(Path(tmp))
+    for test in (test_capture_setting, test_newer_compiler):
+        with tempfile.TemporaryDirectory() as tmp:
+            mask = os.umask(0o077)
+            test(host, fixtures, Path(tmp))
+            os.umask(mask)
     profile = next((a,i) for (a,i), g in profiles.items() if g != default)
     switches = ['--apple3', profile[0], '--icb-gpu', profile[1]]
     with tempfile.TemporaryDirectory() as tmp:
@@ -352,7 +502,8 @@ def main():
         p.write_bytes(p.read_bytes()+b'x')
         invoke('replay','--out',root/'bad',code=1)
         assert not (root/'bad').exists()
-        print('seed replay: 4 cold sidecars, masked bytes, whole uniform blocks omitted, 4 byte matches, descriptor and input changes refused')
+        print('seed replay: 4 cold sidecars, masked bytes, whole uniform blocks omitted, 4 byte matches, descriptor and input changes refused; '
+              'a newer compiler: 1 changed program proved, unproved, unsteady and unreadable ones left out')
 
 
 if __name__ == '__main__':

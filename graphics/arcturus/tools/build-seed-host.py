@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the single-job A650 replay worker. Use the source AND Mesa revision of the given device build."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,20 @@ ORDER_UNITS = (
     'compiler/nir/libnir.a.p/nir_lower_ubo_vec4.c',
     'freedreno/ir3/libfreedreno_ir3.a.p/ir3_a6xx.c',
 )
+
+
+def same_patches(root, mesa):
+    """Whether the host's Mesa carries the patches of ROOT's own revision (the mark mk-mesa-host.sh leaves). A program the
+    new compiler makes otherwise is never held against the phone again, so a stale Mesa would go unseen."""
+    listed = re.search(r'^PATCHES=\$\(cd "\$HERE/mesa" && cat ([^|]+)\| sha256sum', (root/'tools/mk-mesa-host.sh').read_text(), re.M)
+    marks = list(mesa.glob('mesa-*/.hakios-patches'))
+    if not listed or len(marks) != 1:
+        return False
+    h = hashlib.sha256()
+    for name in listed[1].split():
+        for path in sorted((root/'tools/mesa').glob(name)):
+            h.update(path.read_bytes())
+    return marks[0].read_text().strip() == h.hexdigest()
 
 
 def device_objects(ninja, build, temp):
@@ -72,10 +87,14 @@ def main():
     src = (root/'src/compiler.cpp').read_text()
     # The same tool also rebuilds the capture's pre-ISAM compiler.
     has_isam = int('bool compilerSetIsamSsbo(' in src)
+    has_bytes = int(bool(re.search(r'^\s*uint32_t byteSlots\b', (root/'include/arcturus-engine/kernel.hpp').read_text(), re.M)))
     token = 'uint32_t(sizeof(CompiledKernel))'
     if src.count(token) != 1:
         parser.error('unexpected kernel name layout')
-    build = Path(os.environ['MESA_HOST']).resolve()/'build'
+    mesa = Path(os.environ['MESA_HOST']).resolve()
+    if not same_patches(root, mesa):
+        parser.error('the host Mesa does not carry the patches of this engine')
+    build = mesa/'build'
     # Use the target AIR front end. Do not pick up libair from a different branch.
     ninja = (build/'build.ninja').read_text()
     flags = re.search(r'^build src/compiler/air/libair.a.p/air_to_nir.c.o:.*\n(?: .*\n){0,3}? ARGS = (.*)$',
@@ -100,7 +119,7 @@ def main():
             subprocess.run([*cc, '-O1', '-g0', '-c', root/f'tools/mesa/air/{name}.c',
                             '-o', temp/(name+'.o')], check=True, cwd=build)
         subprocess.run(['make', '-s', '-j1', '-f', 'Makefile', '-f', TOOLS/'seed-host.mk',
-                        'ARCTURUS_CHIP=650', 'MESA=1', f'CXXFLAGS=-O1 -Itools/mesa/air -DSEED_APPLE3={args.apple3} -DSEED_GPU_ICB={args.icb_gpu} -DSEED_HAS_ISAM={has_isam}',
+                        'ARCTURUS_CHIP=650', 'MESA=1', f'CXXFLAGS=-O1 -Itools/mesa/air -DSEED_APPLE3={args.apple3} -DSEED_GPU_ICB={args.icb_gpu} -DSEED_HAS_ISAM={has_isam} -DSEED_HAS_BYTES={has_bytes}',
                         'SEED_STAMP=' + stamp, 'SEED_TMP=' + tmp, 'SEED_TOOL=' + str(TOOLS/'seed-host.cpp'),
                         *extra, 'seedbench'], cwd=root, check=True)
         info = subprocess.check_output([temp/'seed-host','info']).decode().split()
