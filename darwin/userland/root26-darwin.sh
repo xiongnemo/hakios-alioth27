@@ -77,6 +77,10 @@ pac_strip "$OBJ/apfsrw_test"
 # XTRA, Qualcomm's predicted orbits, fetched for the modem's GNSS receiver and given to the kernel (darwin/userland/xtra_fetch.m)
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
 pac_strip "$OBJ/xtra_fetch"
+# Location Services' own switch, once, as the Setup Assistant would (darwin/userland/location_on.m; boot-arg location_on=0: not)
+$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "$OBJ/location_on" "$RN/userland/location_on.m"
+pac_strip "$OBJ/location_on"
+"$LDID" -S"$RN/userland/location_on.entitlements" "$OBJ/location_on"
 # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
 $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
 pac_strip "$OBJ/pm_test"
@@ -173,6 +177,7 @@ cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
+cp "$OBJ/location_on" "$T/bin/location_on"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
@@ -760,7 +765,7 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; echo "/hakios/bin/location_on &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 if [ "${ACTION_MARKS:-0}" = 1 ]; then
 	python3 -IB "$RN/tools/mark_actions.py" "$T/etc/rc.jobs" "$T/etc/rc.jobs.timed"
 	mv "$T/etc/rc.jobs.timed" "$T/etc/rc.jobs"

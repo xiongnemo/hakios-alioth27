@@ -43,7 +43,7 @@ CHANGED=$(git diff --name-only "$FROM" HEAD -- arch drivers kernel init lib grap
 [ -z "$CHANGED" ] || die "sources changed since $FROM: $CHANGED"
 
 # our programs by name: a library that only an option nobody has here asks for stays out, and nothing else gets in by accident
-OURS="init stage0 child var_store to_bench net_test rwtouch apfsrw_test xtra_fetch pm_test cpu_test torch_test record_test
+OURS="init stage0 child var_store to_bench net_test rwtouch apfsrw_test xtra_fetch location_on pm_test cpu_test torch_test record_test
 	devname_test blue_test oslog HakiosAudio ArcturusEngine hakios-tweaktest.dylib libhakios.dylib libhakios-app.dylib
 	libhakios-backlight.dylib libhakios-bluetool.dylib libhakios-brightness.dylib libhakios-camapp.dylib libhakios-capture.dylib
 	libhakios-chrono.dylib libhakios-console.dylib libhakios-gnss.dylib libhakios-heic.dylib libhakios-island.dylib
