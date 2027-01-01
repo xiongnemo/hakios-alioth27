@@ -92,7 +92,7 @@ changes on reboot. The table also covers separate development tests, including p
 | Bluetooth | Partly | Owner · Paired and connected with another phone. Headphones and other accessories are untested. |
 | Audio output | Partly | Owner and logs · Both speakers play system sounds. The amplifiers stop at −12 dB relative to full scale, or at −30 dB without the phone's own calibration files. Room sound levels were not measured. |
 | Microphone input | Not tested | Logs · The codec delivered digital test zeros. No recording from a real microphone was verified. |
-| Rear camera | Partly | Owner and logs · The main IMX582 gives a live preview, and photos taken at 1× and at a 2× crop reach Photos. Indoors the preview runs at about 14 frames a second, and black blocks can flicker in it. Camera is off in the kit. Stills are 4:3 and show the same view as the viewfinder. |
+| Rear camera | Partly | Owner and logs · The main IMX582 gives a live preview, and photos taken at 1× and at a 2× crop reach Photos. The preview ran at 30 frames a second in a room by day, drawn by the GPU. Black blocks were once seen flickering in it, and have not been caught since. Camera is off in the kit. Stills are 4:3 and show the same view as the viewfinder. |
 | Other cameras and video | Not tested | Logs · Only the main rear camera is driven. No video recording result yet. |
 | Flashlight | Works | Owner and logs · On, off and brightness changes from Control Center. |
 | NFC | Partly | Owner and logs · The test reader repeatedly read a contactless card. Core NFC and payments are unverified. |
@@ -101,7 +101,7 @@ changes on reboot. The table also covers separate development tests, including p
 | Battery gauge | Works | Logs · iOS reads the phone's fuel gauge. The percentage can differ from Android. |
 | Charging | Partly | Logs · The phone detected a PC USB port with a 500 mA input limit. Under load the battery may still discharge. Wall and fast charging are untested. |
 | Accelerometer and gyroscope | Works | Logs · Both supplied readings. |
-| Compass heading and device motion | Partly | Logs · With made-up sensor samples of a turning phone, the heading iOS gives apps followed: 282 to 290 degrees in ten seconds, where 286 were fed in. The Compass app has not been checked by a person since. |
+| Compass heading and device motion | Partly | Logs · With made-up sensor samples of a turning phone, the heading iOS gives apps followed (281 to 290 degrees in ten seconds, where 286 were fed in), and so did an app's own attitude (286 to 287). The Compass app has not been checked by a person since. |
 | Light sensor | Works | Owner and logs · iOS received readings and adjusted brightness. |
 | Vibration | Partly | Owner · Felt after the first few minutes of a run. |
 | Infrared | Partly | Logs · The controller sent a test frame. No receiver was used. |
