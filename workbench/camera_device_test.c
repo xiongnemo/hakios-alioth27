@@ -1535,6 +1535,15 @@ scenario_photo43(void)
 	CHECK(!outstanding, "no allocations left");
 }
 
+static unsigned trace_given;
+void
+hakios_photo_given(CMTime pts, uint64_t requested)
+{
+	CHECK(requested && requested <= clock_gettime_nsec_np(CLOCK_MONOTONIC), "accepted request before handoff");
+	CHECK(pts.timescale > 0 && pictures == large_previews, "handoff before the graph sees this still");
+	trace_given++;
+}
+
 static void
 scenario_imx582(void)
 {
@@ -1553,7 +1562,7 @@ scenario_imx582(void)
 	check_iris();
 	check_connections(true);
 	check_zoom_points(s);
-	CHECK(!s->preview4 && !s->ae30 && !s->gpu_preview, "off by default");
+	CHECK(!s->preview4 && !s->ae30 && s->gpu_preview == (unsigned)(strstr(camera_args, "cam_gpu=1") != NULL), "GPU only by request");
 	if (gpu_result != CAM_PREPARING) s->gpu_preview = 1;
 	CHECK(preview_option("cam=5 cam_ae30=1 cam_isp4=1", "cam_ae30", 2) == 1 &&
 	    preview_option("cam_ae30=2", "cam_ae30", 2) == 2 && !preview_option("cam_ae30=3", "cam_ae30", 2) &&
@@ -1607,6 +1616,8 @@ scenario_imx582(void)
 	CHECK(gpu_warms == (gpu_result != CAM_PREPARING), "only an armed rear stream prepares");
 	CHECK(gpu_calls == (gpu_result == CAM_RENDERED ? (gpu_late ? 1u : 2u) : gpu_result == CAM_FALLBACK ? 1u : 0u),
 	    "GPU receives only previews, refused once per stream");
+	CHECK(trace_given == (unsigned)(strstr(camera_args, "cam_photo_trace=1") != NULL),
+	    "a single accepted still logged only by request, no preview events");
 	CHECK(mhz_reads == 3, "one read per primary, no still read");
 	CHECK(s->render_four == (gpu_result == CAM_RENDERED ? (gpu_late ? 1u : 0u) : 2u), "CPU takes over from the next preview after a late completion");
 	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
@@ -1617,10 +1628,22 @@ scenario_imx582(void)
 	munmap(p, bytes);
 }
 
+static void scenario_gpu_trace(void)
+{
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_photo_trace=1 cam_gpu=1";
+	gpu_result = CAM_RENDERED;
+	scenario_imx582();
+}
 static void scenario_gpu_success(void) { gpu_result = CAM_RENDERED; scenario_imx582(); }
 static void scenario_gpu_late(void) { gpu_late = true; scenario_gpu_success(); }
 static void scenario_gpu_refusal(void) { gpu_result = CAM_FALLBACK; scenario_imx582(); }
 static void scenario_gpu_failure(void) { gpu_result = CAM_UNCONFIRMED; scenario_imx582(); }
+static void
+scenario_photo_trace(void)
+{
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_photo_trace=1";
+	scenario_imx582();
+}
 
 /* writes a camera tuning of the smallest kind (one light, one colour temperature: components/camera/tools/camtuning.py) */
 static void
@@ -1923,10 +1946,12 @@ static const struct {
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },
+	{ "gpu_trace", scenario_gpu_trace },
 	{ "gpu_success", scenario_gpu_success },
 	{ "gpu_refusal", scenario_gpu_refusal },
 	{ "gpu_late", scenario_gpu_late },
 	{ "gpu_failure", scenario_gpu_failure },
+	{ "photo_trace", scenario_photo_trace },
 	{ "photo43", scenario_photo43 },
 	{ "live_preview", scenario_live_preview },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },

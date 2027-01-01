@@ -134,6 +134,7 @@ run alioth_gpu_policy_test -I"$SRC" -I"$BOARDS" "$HERE/alioth_gpu_policy_test.c"
 run alioth_gpu_guard_test -I"$SRC" -I"$BOARDS" "$HERE/alioth_gpu_guard_test.c"
 # Standalone K40 camera models, one invocation tests every case.
 python3 -B "$HERE/../components/camera/tools/test_alioth_camera.py" 2>&1 | tail -3 || failed=1
+run camera_photo_test -pthread "$HERE/camera_photo_test.c"
 run alioth_camera_dma_test -I"$SRC" "$HERE/alioth_camera_dma_test.c"
 run alioth_camera_isp_test -I"$SRC" "$HERE/alioth_camera_isp_test.c"
 run alioth_camera_map_test "$HERE/alioth_camera_map_test.c"
