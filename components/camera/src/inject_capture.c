@@ -327,14 +327,26 @@ graph_object(id obj, const char *name)
 	return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
-static bool
-graph_has_still(id self)
+/* 24B119. Inspect the actual primary connection. The iris getter is
+ * itself filtered below, so do not ask it to identify its own source. */
+static unsigned long
+movie_list_count(id list)
 {
-	id still = graph_object(self, "parsedStillImageSinkConfigurations");
 	SEL count = sel_registerName("count");
+	return list && types_are(class_getInstanceMethod(object_getClass(list), count), "Q@:") ?
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(list, count) : 0;
+}
 
-	return still && types_are(class_getInstanceMethod(object_getClass(still), count), "Q@:") &&
-	    ((unsigned long (*)(id, SEL))objc_msgSend)(still, count) != 0;
+static int
+movie_sink_type(id list, unsigned long i)
+{
+	SEL at = sel_registerName("objectAtIndex:"), type = sel_registerName("sinkType");
+	if (!types_are(class_getInstanceMethod(object_getClass(list), at), "@@:Q")) return 0;
+	id parsed = ((id (*)(id, SEL, unsigned long))objc_msgSend)(list, at, i);
+	id primary = graph_object(parsed, "primaryVideoConnectionConfiguration");
+	id sink = graph_object(primary, "sinkConfiguration");
+	if (!sink || !types_are(class_getInstanceMethod(object_getClass(sink), type), "i@:")) return 0;
+	return ((int (*)(id, SEL))objc_msgSend)(sink, type);
 }
 
 static void
@@ -526,6 +538,7 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 
 #ifdef HAKIOS_IOS27
 #include "camera_photo_capture.h"
+#include "camera_video.h"
 #endif
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
@@ -634,6 +647,7 @@ camera_init(void)
 	IMP gnr = (IMP)gnr_render;
 #ifdef HAKIOS_IOS27
 	bool trace_photo = photo_trace_enabled();
+	if (video_trace_enabled()) video_install();
 	if (trace_photo) gnr = (IMP)photo_gnr;
 #endif
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", gnr, NULL);

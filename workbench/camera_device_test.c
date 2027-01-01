@@ -1078,11 +1078,12 @@ device_end(void)
 typedef void *id;
 typedef const char *SEL;
 typedef void (*IMP)(void);
-static bool want_still;
+static unsigned movie_count, movie_types[2];
 static bool test_spatial(id source, SEL cmd) { (void)cmd; return source != NULL; }
 static int edges, skipped, finished, failures_logged;
 static id test_tap(id request, SEL cmd) { (void)cmd; return request; }
-static bool graph_has_still(id self) { return self && want_still; }
+static unsigned long movie_list_count(id list) { return list ? movie_count : 0; }
+static int movie_sink_type(id list, unsigned long i) { return list && i < 2 ? (int)movie_types[i] : 0; }
 static void graph_missing(id input, id stage) { (void)input; (void)stage; skipped++; }
 static bool test_edge(id g, SEL cmd, id output, id input, id stage, bool defer)
 {
@@ -1192,15 +1193,23 @@ check_connections(bool one)
 	bool spatial = source_spatial(g, NULL);
 	CHECK(!source_spatial(NULL, NULL) && spatial == !one, "only the live rear device drops the spatial request");
 	CHECK(!(spatial && one), "parsed camera source cannot pair spatial=YES with primary=NO");
-	want_still = true;
+	movie_count = 1; movie_types[0] = 10;
 	CHECK(tap_thumbnails(g, NULL) == (one ? NULL : g) && !tap_thumbnails(NULL, NULL), "thumbnail tap");
 	CHECK(tap_companion(g, NULL) == (one ? NULL : g) && tap_iris(g, NULL) == (one ? NULL : g),
 	    "movie scaler is absent in the one-camera photo graph");
+	movie_types[0] = 4;
+	CHECK(tap_companion(g, NULL) == g, "Video keeps its real movie even beside a still");
+	movie_types[0] = 0;
+	CHECK(tap_companion(g, NULL) == g, "an unknown sink is never proof of Iris");
+	movie_types[0] = 10; movie_types[1] = 4; movie_count = 2;
+	CHECK(tap_companion(g, NULL) == g, "a mixed list keeps the real movie");
+	movie_count = 0;
+	CHECK(tap_companion(g, NULL) == g, "an empty movie list stays empty");
 	CHECK(tap_depth(g, NULL) == (one ? NULL : g) && tap_lidar(g, NULL) == (one ? NULL : g) &&
 	    tap_cloud(g, NULL) == (one ? NULL : g) && tap_cinema(g, NULL) == (one ? NULL : g), "no depth sources");
 	CHECK(tap_vision(g, NULL) == (one ? NULL : g) && tap_secure(g, NULL) == (one ? NULL : g) &&
 	    tap_calibration(g, NULL) == (one ? NULL : g), "no special-purpose ISP taps");
-	want_still = false;
+	movie_count = 1; movie_types[0] = 4;
 	CHECK(tap_companion(g, NULL) == g, "standalone movie still requested");
 	CHECK(graph_connect(g, NULL, NULL, g, g, false) == one && skipped == one && edges == !one,
 	    "nil source guarded only on the IMX582");
@@ -1565,6 +1574,11 @@ scenario_photo43(void)
 	device_end();
 	free(raw);
 	CHECK(!outstanding, "no allocations left");
+}
+
+void hakios_video_given(uint32_t w, uint32_t h, uint32_t pf, bool gpu, CMTime pts)
+{
+	CHECK((w && h && pf && pts.timescale > 0) || (!w && !h && !pf && !gpu), "primary frame or dropped");
 }
 
 static unsigned trace_given;

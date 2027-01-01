@@ -53,8 +53,20 @@ static IMP was_connect, was_commit, was_start, was_finished;
 	X(iris, "FigCaptureConnectionConfiguration", "irisSinkConfiguration", "Iris movie", false) \
 	X(companion, CAMERA_SESSION_CLASS, "parsedMovieFileSinkConfigurations", "companion movie", true)
 
-/* The film scaler cannot attach to a missing movie tail. A photo graph
- * gets just the real still and preview feeds. Keep standalone movies. */
+/* 24B119 FigCaptureConnectionConfiguration tests sinkType 10 for
+ * irisSinkConfiguration and 4 for movieFileSinkConfiguration. Video
+ * also has a still output. Only drop a nonempty list proven all Iris.
+ * Mixed and unknown lists keep their original identity and ordering. */
+static bool
+movie_only_iris(id list)
+{
+	unsigned long n = movie_list_count(list);
+	if (!n || n > 16) return false;
+	for (unsigned long i = 0; i < n; ++i)
+		if (movie_sink_type(list, i) != 10) return false;
+	return true;
+}
+
 #define TAP(name, cls, selector, reason, photo_only) \
 	static IMP was_##name; \
 	static id tap_##name(id self, SEL cmd) \
@@ -62,7 +74,7 @@ static IMP was_connect, was_commit, was_start, was_finished;
 		static bool told; \
 		id requested = ((graph_getter)was_##name)(self, cmd); \
 		if (!requested || !hakios_camera_single_live() || \
-		    (photo_only && !graph_has_still(self))) return requested; \
+		    (photo_only && !movie_only_iris(requested))) return requested; \
 		if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) \
 			say("hakios: cameracaptured: IMX582 no " reason ", preview retained\n"); \
 		return NULL; \

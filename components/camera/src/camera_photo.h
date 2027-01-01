@@ -11,13 +11,12 @@
 #include <time.h>
 
 static bool
-photo_trace_option(const char *args)
+capture_trace_option(const char *args, const char *key)
 {
-	const char key[] = "cam_photo_trace";
 	bool found = false;
 	while (*args) {
 		args += strspn(args, " \t");
-		size_t n = strcspn(args, " \t"), k = sizeof(key) - 1;
+		size_t n = strcspn(args, " \t"), k = strlen(key);
 		if (n >= k && !memcmp(args, key, k) && (n == k || args[k] == '=')) {
 			if (found || n != k + 2 || args[k] != '=' || args[k + 1] != '1') return false;
 			found = true;
@@ -27,17 +26,22 @@ photo_trace_option(const char *args)
 	return found;
 }
 
+static inline bool photo_trace_option(const char *args) { return capture_trace_option(args, "cam_photo_trace"); }
+static inline bool video_trace_option(const char *args) { return capture_trace_option(args, "cam_video_trace"); }
+
 #ifdef HAKIOS_IOS27
 static bool
-photo_trace_enabled(void)
+capture_trace_enabled(bool video)
 {
 	char args[2048] = "";
 	size_t n = sizeof(args) - 1;
 	struct stat st;
-	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && photo_trace_option(args) &&
+	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && (video ? video_trace_option(args) : photo_trace_option(args)) &&
 	    !stat(HAKIOS_CAMERA_DEVICE, &st) && S_ISCHR(st.st_mode) &&
 	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
 }
+static inline bool photo_trace_enabled(void) { return capture_trace_enabled(false); }
+static inline bool video_trace_enabled(void) { return capture_trace_enabled(true); }
 #endif
 
 /* At most eight timings per process. There is no oldest/nearest-frame
