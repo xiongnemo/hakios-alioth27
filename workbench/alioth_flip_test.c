@@ -1,6 +1,7 @@
 /* Host checks for the flip and scanout guards. No hardware registers are mapped. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../drivers/board/board.h"
@@ -466,6 +467,32 @@ test_swap_guard(void)
 	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 0, 0, 5, 5));
 	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 8, 5, 5));
 	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 7, 5, 6));
+	/* A page of two or three pictures ago comes round with nothing new drawn: at once, one way or the other. Only as a whole
+	 * page straight to the panel, not drawn into since, and never for the one on the panel or next (they have their rule). */
+	assert(fb_return_direct(0, 2, FB_ELSE, true, true, true, 7, 7, 5, 5) == FB_RETURN_WAIT);
+	assert(fb_return_direct(1, 2, FB_ELSE, true, true, true, 7, 7, 5, 5) == FB_RETURN_SHOW);
+	assert(fb_return_direct(5, 2, FB_ELSE, true, true, true, 7, 7, 5, 5) == FB_RETURN_SHOW);
+	assert(fb_return_direct(2, 2, FB_ELSE, true, true, true, 7, 7, 5, 5) == FB_RETURN_KEEP);
+	assert(fb_return_direct(6, 2, FB_ELSE, true, true, true, 7, 7, 5, 5) == FB_RETURN_KEEP);
+	const unsigned wrong[] = { 3, 4, 7, 8, 9, ~0u };
+	for (unsigned i = 0; i < 6; i++) assert(!fb_return_direct(wrong[i], 2, FB_ELSE, true, true, true, 7, 7, 5, 5));
+	assert(!fb_return_direct(1, 1, FB_ELSE, true, true, true, 7, 7, 5, 5));
+	assert(!fb_return_direct(1, 2, FB_SAME, true, true, true, 7, 7, 5, 5) && !fb_return_direct(1, 2, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(!fb_return_direct(1, 2, FB_ELSE, false, true, true, 7, 7, 5, 5) && !fb_return_direct(1, 2, FB_ELSE, true, false, true, 7, 7, 5, 5));
+	assert(!fb_return_direct(1, 2, FB_ELSE, true, true, false, 7, 7, 5, 5) && !fb_return_direct(1, 2, FB_ELSE, true, true, true, 0, 0, 5, 5));
+	assert(!fb_return_direct(1, 2, FB_ELSE, true, true, true, 7, 8, 5, 5)); /* (its GPU work is here: the ordinary way) */
+	assert(!fb_return_direct(1, 2, FB_ELSE, true, true, true, 7, 7, 5, 6));
+	{
+		enum { W = 1080, H = 2400, PITCH = 4352 };
+		uint8_t *one = calloc(H, PITCH), *two = calloc(H, PITCH);
+		assert(one && two && !fb_points_apart(one, two, PITCH, W, H));
+		for (unsigned y = 0; y < H; y++) for (unsigned x = 0; x < W; x++) ((uint32_t *)(two + y * PITCH))[x] = 1;
+		assert(fb_points_apart(one, two, PITCH, W, H) == 48 * 60);
+		for (unsigned y = 0; y < H; y++) for (unsigned x = 0; x < W; x++) ((uint32_t *)(two + y * PITCH))[x] = y >= 400 && y < 2000;
+		assert(fb_points_apart(one, two, PITCH, W, H) == 48 * 40);
+		free(one);
+		free(two);
+	}
 	const unsigned lim[] = { 1000, 4000, 8000, 16000, 33000 };
 	for (unsigned i = 0; i < 5; i++) {
 		assert(fb_submit_bucket(lim[i] - 1) == i);

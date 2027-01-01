@@ -268,7 +268,8 @@ gpuRefusalSaid(void)
 	return OSIncrementAtomic((volatile SInt32 *) &said) < 64;
 }
 #define GPU_SUBMIT_BOS          8192
-#define GPU_SHOWN_WAIT_MS       30              /* a submission waits for the display's copy of its surface this long at most */
+#define GPU_SHOWN_WAIT_MS       100             /* a submission waits for the display's copy of its surface this long at most (30 until
+                                                 * 2027-01: less than the display's own 33 ms for a late swap, FB_WAIT_OLD_US as well) */
 #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
@@ -335,6 +336,8 @@ static struct {
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
 	uint64_t making;                        /* ... and the time it took to make the others */
 	uint32_t shownWaits;                    /* submissions that waited for the display's copy of a surface they draw into */
+	uint32_t shownOver;                     /* ... and went on all the same, into the picture on the panel */
+	uint64_t shownMost;                     /* ... the longest of these waits */
 } gGPUStat;
 
 /*
@@ -2544,6 +2547,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
 	 * submission goes on all the same, as before.
 	 */
+	const uint64_t shownFrom = mach_absolute_time();
 	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
 		bool reading = false;
 		if (gShotPin) gpuShotCollect();
@@ -2557,8 +2561,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			if ((traceSwap || ranges) && reading && !heldSid) heldSid = b->surface->sid;
 		}
 		if (!reading) {
+			if (waited != 0 && mach_absolute_time() - shownFrom > gGPUStat.shownMost) gGPUStat.shownMost = mach_absolute_time() - shownFrom;
 			break;
 		}
+		if (waited + 1 == GPU_SHOWN_WAIT_MS * 10) gGPUStat.shownOver++;
 		if ((traceSwap || sample) && waited == 0) held = mach_absolute_time();
 		if (waited == 1) {
 			gGPUStat.shownWaits++;
@@ -2919,6 +2925,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
 		    fBufferBytes >> 20, gGPUStat.shownWaits);
+		if (gGPUStat.shownWaits) {
+			uint64_t most;
+
+			absolutetime_to_nanoseconds(gGPUStat.shownMost, &most);
+			IOLog("HakiosGPU: on the panel: %u waited, the longest %llu us, %u drew into it after %u ms\n",
+			    gGPUStat.shownWaits, most / NSEC_PER_USEC, gGPUStat.shownOver, GPU_SHOWN_WAIT_MS);
+		}
 		if (gGPUFairMs != 0) {
 			uint64_t waited;
 

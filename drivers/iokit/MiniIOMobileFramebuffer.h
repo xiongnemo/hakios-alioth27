@@ -536,6 +536,35 @@ fb_repeat_direct(unsigned enabled, unsigned guard, enum fb_scan_role role, bool 
 	       page && direct && no_event && previous && previous == current && seed == unlock;
 }
 
+/* A page that is neither on the panel nor next, drawn and shown before and not drawn since: CoreAnimation has gone round its
+ * pages with nothing new to draw and hands over the one whose turn it is, which already holds this picture. In 326 logs of
+ * iOS 27 no such swap's GPU work ever came within 16 ms of it (2027-01-01). What came later, while the page was waited for
+ * 33 ms, was the beginning of the NEXT picture, and the page went on the panel half drawn. So do not wait: 1 shows it at
+ * once, 2 keeps the picture that is there (CoreAnimation then takes that one for free, and draws over it). */
+enum { FB_RETURN_WAIT, FB_RETURN_SHOW, FB_RETURN_KEEP, FB_RETURN_LOOK = 4 };
+static inline unsigned
+fb_return_direct(unsigned mode, unsigned guard, enum fb_scan_role role, bool page, bool direct, bool no_event,
+    uint32_t previous, uint32_t current, uint32_t seed, uint32_t unlock)
+{
+	const unsigned what = mode & 3u;
+	return mode < 8 && what != 3 && guard == 2 && role == FB_ELSE && page && direct && no_event && previous &&
+	       previous == current && seed == unlock ? what : FB_RETURN_WAIT;
+}
+
+/* How many of 48 by 60 points, in the middle of equal cells, differ between two linear pages. */
+static inline unsigned
+fb_points_apart(const volatile uint8_t *a, const volatile uint8_t *b, uint32_t pitch, uint32_t width, uint32_t height)
+{
+	unsigned apart = 0;
+	for (unsigned y = 0; y < 60; y++) {
+		for (unsigned x = 0; x < 48; x++) {
+			const uint64_t at = (uint64_t)((2 * y + 1) * height / 120) * pitch + (2 * x + 1) * width / 96 * 4;
+			apart += *(const volatile uint32_t *)(a + at) != *(const volatile uint32_t *)(b + at);
+		}
+	}
+	return apart;
+}
+
 /* An IOLog on this path can lose everything past byte 191. Repeat
  * (swap, sid, entered_us) so reader and console replay may interleave,
  * and mark both ends explicitly to catch a clipped last number.

@@ -361,6 +361,10 @@ static TUNABLE(uint32_t, gSwapGuard, "fb_swap_guard", 0);
  * submission on an unchanged direct repeat of the front or pending page. Still wait
  * for GPU completion and a real display latch. Off by default. */
 static TUNABLE(uint32_t, gSwapRepeat, "fb_swap_repeat", 0);
+/* Boot-arg fb_swap_return=1: with fb_swap_guard=2 on alioth, show at once a page that was shown before and has not been drawn
+ * since, instead of holding every later picture back for 33 ms. =2 keeps the picture on the panel, also at once. +4 compares
+ * 2880 points of the page with the panel's (linear pages) and counts how many pages differ. Off by default. */
+static TUNABLE(uint32_t, gSwapReturn, "fb_swap_return", 0);
 /* Boot-arg fb_time_at=N records four seconds of direct flips, observed latches, waits,
  * VSync sends and coordinate-free input starting at uptime N seconds (1 to 86400, default off,
  * verified alioth 120 Hz with fb_swap_guard=2, use the matching input library). */
@@ -650,6 +654,7 @@ public:
 	struct {
 		uint32_t seen[FB_ROLES], timeout[FB_ROLES], late[6];
 		uint32_t drops, cpu, held, beforeShow, unknown, probes, sameRepeat, nextRepeat, pairs;
+		uint32_t back, backKept, backTaken, backSame, backApart, backMost;  /* fb_swap_return */
 		uint64_t maxUs, holdUs;
 		int32_t swapPid, writePid, signaller;
 		uint32_t events[ME_STATES], unchanged[ME_STATES];
@@ -804,6 +809,7 @@ public:
 	void releaseConsole(void);
 	bool wholePage(const uint8_t * swap, MiniIOSurface * s);
 	enum fb_scan_role scanRole(MiniIOSurface * s);
+	void returnLook(MiniIOSurface * s);
 	void swapReport(void);
 	void swapPair(MiniIOSurface *s, uint64_t began, uint32_t first, const struct mini_submit_stamp *stamp);
 	void discardSwap(uint64_t began);
@@ -3689,6 +3695,27 @@ IOMobileFramebuffer::scanRole(MiniIOSurface * s)
 	return role;
 }
 
+/* Diagnostic (fb_swap_return, +4): is the page that comes round again the picture that is on the panel? */
+void
+IOMobileFramebuffer::returnLook(MiniIOSurface * s)
+{
+	IOLockLock(fFlipLock);
+	MiniIOSurface * front = fPendingSurface ? fPendingSurface : fFrontSurface;
+	if (front) OSIncrementAtomic((volatile SInt32 *)&front->shownReading);
+	IOLockUnlock(fFlipLock);
+	if (!front) return;
+	if (!s->ubwcOwner && !front->ubwcOwner && s->kpixels && front->kpixels && s->info.offset == 0 && front->info.offset == 0 &&
+	    s->info.bytesPerRow == front->info.bytesPerRow && s->info.width == front->info.width && s->info.height == front->info.height &&
+	    s->holds(0, (uint64_t)s->info.height * s->info.bytesPerRow) && front->holds(0, (uint64_t)s->info.height * s->info.bytesPerRow)) {
+		const unsigned apart = fb_points_apart((const volatile uint8_t *)s->pixels(), (const volatile uint8_t *)front->pixels(),
+		    s->info.bytesPerRow, s->info.width, s->info.height);
+		if (apart) fStale.backApart++;
+		else fStale.backSame++;
+		if (apart > fStale.backMost) fStale.backMost = apart;
+	}
+	OSDecrementAtomic((volatile SInt32 *)&front->shownReading);
+}
+
 static void
 swapOwner(int pid, char *name, unsigned len)
 {
@@ -3758,6 +3785,10 @@ IOMobileFramebuffer::swapReport(void)
 	if (fGuard == 2 && gSwapRepeat == 1) {
 		IOLog("fb-stale: repeat front=%u pending=%u\n", g.sameRepeat, g.nextRepeat);
 	}
+	if (fGuard == 2 && gSwapReturn) {
+		IOLog("fb-stale: return mode=%u shown=%u kept=%u taken=%u same=%u differ=%u most=%u/2880\n", gSwapReturn,
+		    g.back, g.backKept, g.backTaken, g.backSame, g.backApart, g.backMost);
+	}
 	bzero(&fStale, sizeof(fStale));
 	fGuardSince = mach_absolute_time();
 }
@@ -3799,6 +3830,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	/* The legacy history is also used in observe mode. In guard mode only
 	 * the last accepted frame counts. A page swap changes no layer geometry. */
 	bool blocked = false;
+	/* (a page shown again is the display's from the moment that is decided: no GPU work begins in it while it is handed over) */
+	struct held_page {
+		MiniIOSurface * s = NULL;
+		~held_page() { if (s) OSDecrementAtomic((volatile SInt32 *)&s->shownReading); }
+	} again;
 	struct mini_submit_stamp stamps[SWAP_LAYERS] = {};
 	const bool trace = fGuard && gSwapPairs == 1 && (fShowFresh & 1) && surfaces[0];
 	const uint32_t firstFence = trace ? __atomic_load_n(&surfaces[0]->drawn, __ATOMIC_ACQUIRE) : 0;
@@ -3839,8 +3875,23 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    fb_repeat_direct(gSwapRepeat, fGuard, role, page, scanoutOf(swap, surfaces, &address) == s,
 			        fShowEvent.state == ME_NONE, prior, __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE),
 			        s->fbSeed, __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE));
+			unsigned back = page && fFlipCount != 0 ?
+			    fb_return_direct(gSwapReturn, fGuard, role, page, scanoutOf(swap, surfaces, &address) == s,
+			        fShowEvent.state == ME_NONE, prior, __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE),
+			        s->fbSeed, __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE)) : FB_RETURN_WAIT;
+			if (back) {
+				OSIncrementAtomic((volatile SInt32 *)&s->shownReading);
+				again.s = s;
+				if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) != prior) {
+					/* drawn into just now: a later picture's beginning, never to be taken for this one */
+					fStale.backTaken++;
+					back = FB_RETURN_KEEP;
+				} else if (gSwapReturn & FB_RETURN_LOOK) {
+					returnLook(s);
+				}
+			}
 			const uint64_t limit = page ? began + usToAbs(SWAP_NEW_MS * 1000) : 0;
-			while (!repeat && __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior && waitedUs < SWAP_NEW_MS * 1000) {
+			while (!repeat && !back && __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior && waitedUs < SWAP_NEW_MS * 1000) {
 				if (page && role == FB_ELSE && mach_absolute_time() >= limit) break;
 				delay_for_interval(200, NSEC_PER_USEC);
 				waitedUs += 200;
@@ -3854,6 +3905,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				if (role == FB_NEXT) fStale.nextRepeat++;
 				else fStale.sameRepeat++;
 				/* Fall through to MiniIOSurfaceDrawn and the normal flip. */
+			} else if (back == FB_RETURN_SHOW) {
+				fStale.back++;
+			} else if (back) {
+				fStale.backKept++;
+				blocked = true;
 			} else if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior) {
 				/* A completed CPU write also supplies new pixels. A shared
 				 * page's seed by itself changes at lock as well as unlock. */
