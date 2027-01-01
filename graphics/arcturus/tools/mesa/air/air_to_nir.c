@@ -665,7 +665,7 @@ static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
    if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
-       a->array_length != b->array_length || a->local != b->local)
+       a->write_array != b->write_array || a->array_length != b->array_length || a->local != b->local)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -3886,6 +3886,28 @@ fetch_target(struct air_ctx *c, const struct air_md *node, const struct air_type
    return air_val_ssa(c, fetched);
 }
 
+/* A writable handle must name a storage texture. In particular depth
+ * textures and a read/sample declaration never become writable because
+ * the surrounding parameter happens to carry air.write. */
+static bool
+write_texture_element(const char *name)
+{
+   if (strncmp(name, "texture2d<", 10) && strncmp(name, "texture3d<", 10) &&
+       strncmp(name, "texturecube<", 12))
+      return false;
+   const char *scalar = strchr(name, '<') + 1;
+   static const char *const types[] = { "half", "float", "int", "uint", "short", "ushort" };
+   for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
+      size_t len = strlen(types[i]);
+      if (!strncmp(scalar, types[i], len) && scalar[len] == ',') {
+         const char *access = scalar + len + 1;
+         while (*access == ' ') ++access;
+         return !strcmp(access, "write>");
+      }
+   }
+   return false;
+}
+
 /* Arrays of textures and samplers are a run of N direct
  * bindings. In AIR the entry point takes a pointer to the wrapper array;
  * a GEP and a handle load select its element. A texture2d_array has one
@@ -3897,26 +3919,28 @@ translate_direct_array(struct air_ctx *c, const struct air_md *node, unsigned pa
    uint64_t base, length;
    int loc = md_key(node, "air.location_index");
    unsigned limit = sampler ? 16 : AIR_MAX_TEXTURES;
+   bool write = md_key(node, "air.write") >= 0;
    if (loc < 0 || !md_int(node, loc + 1, &base) || !md_int(node, loc + 2, &length) ||
        !length || base >= limit || length > limit - base ||
-       md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0)
+       md_key(node, "air.read_write") >= 0 ||
+       (write && (sampler || md_key(node, "air.read") >= 0 || md_key(node, "air.sample") >= 0)))
       return air_error(c, "interface: invalid or unsupported direct resource array %s", name);
 
    const char *tn = resource_array_element(c, name, sampler, length);
-   if (!tn)
+   if (!tn || (write && !write_texture_element(tn)))
       return air_error(c, "interface: invalid type or binding count for direct array %s", name);
-   const bool image = !sampler && cube_image_read(c, node, tn);
+   const bool image = write || (!sampler && cube_image_read(c, node, tn));
    enum air_resource_kind kind = sampler ? AIR_RESOURCE_SAMPLER :
                                  image ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
    for (unsigned i = 0; i < length; i++) {
-      struct air_resource *r = add_resource(c, kind, base + i, 0, true, false, param, node);
+      struct air_resource *r = add_resource(c, kind, base + i, 0, !write, write, param, node);
       if (!r)
          return false;
       r->type_name = tn;
    }
    c->params[param] = air_val_ptr(c, (struct air_ptr) {
       .class = sampler ? AIR_PTR_SAMPLER_ARRAY : AIR_PTR_TEXTURE_ARRAY,
-      .binding = (unsigned)base, .array_length = length, .is_image = image,
+      .binding = (unsigned)base, .array_length = length, .is_image = image, .write_array = write,
    });
    return true;
 }
@@ -4645,6 +4669,8 @@ direct_array_load(struct air_ctx *c, struct air_ptr p, const struct air_type *t)
       handle.binding += off / 8;
       return air_val_ptr(c, handle);
    }
+   if (p.write_array)
+      return air_error(c, "instruction: write texture array indexed at run time"), NULL;
    struct air_val *value = air_val_ptr(c, handle);
    for (unsigned i = 1; i < p.array_length; ++i) {
       handle.binding = p.binding + i;
@@ -4742,6 +4768,22 @@ retype_choice(struct air_ctx *c, struct air_val *v, const struct air_type *point
    return air_val_ptr_select(c, v->def, a, b);
 }
 
+/* Resolve a write-array GEP before narrowing the index to 32 bits.
+ * A dynamic index or a wrapped byte offset must never alias output zero. */
+static bool
+write_array_step(struct air_ctx *c, struct air_ptr *p, const struct air_value *idx, uint64_t stride)
+{
+   uint64_t i;
+   if (!air_const_uint(idx, &i))
+      return air_error(c, "instruction: write texture array indexed at run time");
+   if (!i)
+      return true;
+   if (!stride || i > (8u * p->array_length - 1) / stride)
+      return air_error(c, "instruction: write texture array index out of range");
+   *p = air_ptr_add(c, *p, nir_imm_int(&c->b, i * stride));
+   return true;
+}
+
 static bool
 gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
          struct air_val **out)
@@ -4773,7 +4815,10 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
     */
    uint64_t stride = air_type_alloc_size(c->m, t);
    uint64_t first_const;
-   if (air_const_uint(in->operands[1], &first_const)) {
+   if (p.write_array) {
+      if (!write_array_step(c, &p, in->operands[1], stride))
+         return false;
+   } else if (air_const_uint(in->operands[1], &first_const)) {
       uint32_t off = (uint32_t)first_const * (uint32_t)stride;
       if (off)
          p = air_ptr_add(c, p, nir_imm_int(&c->b, off));
@@ -4796,6 +4841,8 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
          if (n >= t->num_members)
             return air_error(c, "instruction: struct field %u of %u", n, t->num_members);
          uint64_t off = air_struct_member_offset(c->m, t, n);
+         if (p.write_array && off >= 8u * p.array_length)
+            return air_error(c, "instruction: write texture array field out of range");
          if (off)
             p = air_ptr_add(c, p, nir_imm_int(&c->b, off));
          t = t->members[n];
@@ -4813,7 +4860,10 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
           * identical number rather than to a more correct one.
           */
          uint64_t ci;
-         if (air_const_uint(in->operands[i], &ci)) {
+         if (p.write_array) {
+            if (!write_array_step(c, &p, in->operands[i], es))
+               return false;
+         } else if (air_const_uint(in->operands[i], &ci)) {
             uint32_t off = (uint32_t)ci * (uint32_t)es;
             if (off)
                p = air_ptr_add(c, p, nir_imm_int(&c->b, off));

@@ -118,6 +118,7 @@ LINK_SCOPE_LL    = $(addprefix tools/kernels/linked_,fc_fs.ll fc_green.ll fc_blu
 DRIVER_LL        = $(addprefix tools/kernels/,apple3_int64.ll vary_many_vs.ll vary_many_fs.ll barrier_array.ll uint_lod_fs.ll grid_calls.ll tri_gated_fs.ll tri_ctarget_fs.ll)
 # The direct texture and sampler array ABI needs the driver's opt-in compiler option.
 DRIVER_LL       += tools/kernels/apple3_arrays.ll
+DRIVER_LL       += tools/kernels/apple3_array_write.ll tools/kernels/apple3_array_write_dynamic.ll
 DRIVER_LL       += tools/kernels/apple3_array_direct.ll tools/kernels/apple3_array_set.ll
 DRIVER_LL       += tools/kernels/tri_cshadow_fs.ll
 DRIVER_LL       += tools/kernels/apple3_patch.ll tools/kernels/apple3_patch_quad.ll
