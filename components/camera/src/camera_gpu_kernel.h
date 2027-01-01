@@ -33,7 +33,7 @@ static inline int cam_value(unsigned hi, unsigned lo, int i) {
 ISP_KERNEL {
 	ISP_COORD
 	int sums[3] = {0,0,0};
-	int r = p[9], linear = p[10];
+	int r = p[9], linear = p[10], card = p[11];
 	for (int j = 0; j < 2; ++j) {
 		int row = 6032 + (y+j)*53;
 		for (int i = 0; i < 2; ++i) {
@@ -72,12 +72,16 @@ ISP_KERNEL {
 				sums[c] += rgb[c];
 			}
 			int l = (19595*rgb[0]+38470*rgb[1]+7471*rgb[2]+32768)>>16;
+			if (card) {
+				int bar = card - 1;
+				l = x+i >= bar && x+i < bar+48 ? 250 : 90+8*(((x+i)/64+5*((y+j)/64)) & 15);
+			}
 			ISP_LUMA(x+i,y+j,l);
 		}
 	}
 	int u = (-11058*sums[0]-21710*sums[1]+32768*sums[2]+33685503)>>18;
 	int v = (32768*sums[0]-27439*sums[1]-5329*sums[2]+33685503)>>18;
-	ISP_UV(cam_saturate(u,255),cam_saturate(v,255));
+	ISP_UV(card ? 128 : cam_saturate(u,255),card ? 128 : cam_saturate(v,255));
 }
 )
 _Static_assert(CAM_Y == 6032 && CAM_GAMMA == 65816 && LSC_W == 17 && LSC_H == 13, "camera compute table ABI");
