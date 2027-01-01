@@ -3,6 +3,8 @@
 #ifndef _HAKIOS_CPU_MHZ_H
 #define _HAKIOS_CPU_MHZ_H
 
+#include <stdint.h>
+
 #define HAKIOS_MHZ_GROUPS 4
 struct hakios_cpu_mhz_v1 {
 	uint32_t groups;
