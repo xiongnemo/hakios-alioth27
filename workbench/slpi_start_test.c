@@ -67,6 +67,7 @@ test_lock(lck_mtx_t *lock)
 static int test_scm(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer);
 #define hakios_scm_call test_scm
 #define SLPI_WATCH_US 60000ull
+bool hakios_alioth_dark(void) { abort(); } /* no display policy during bring-up */
 #include "board/slpi.c"
 #undef hakios_scm_call
 #undef printf

@@ -530,8 +530,12 @@ T:	workbench/smem_test.c
 T:	workbench/mdt_test.c
 T:	workbench/ipc_test.c
 T:	workbench/glink_queue_test.c
+T:	workbench/adsp_driver_test.c
+T:	workbench/slpi_driver_test.c
+T:	workbench/slpi_start_test.c
 T:	workbench/qrtr_frame_test.c
 T:	workbench/qmi/run.sh
+K:	glink_idle=, glink_dark=
 
 QUALCOMM'S CLOCKS AND POWER DOMAINS
 F:	drivers/board/gcc_votes.h
