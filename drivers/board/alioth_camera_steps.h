@@ -65,6 +65,9 @@ kona_request_parse(const char *s, struct kona_request *r)
 	/* The other modules have the stages of a trial, no service yet. A
 	 * sensor's own bars are looked for in its frames, all the way on. */
 	if ((r->lens && (r->cam == 3 || r->cam == 5)) || (r->bars && (r->cam != 4 || step))) return false;
+	/* The lease command is only for a real main-camera stream. Keep
+	 * cam_gpu=0 (off) and 2 (CPU timings) distinct from an absent key. */
+	r->gpu = r->cam == 5 && !r->fake && !r->lens && (!(seen & 1024) || r->gpu);
 	r->limit = r->cam == 1 && step ? step : 4;
 	switch (r->cam) {
 	case 1: r->last = K_SENSOR; return step <= 4;

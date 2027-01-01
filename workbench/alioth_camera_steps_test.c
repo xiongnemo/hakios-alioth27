@@ -92,8 +92,13 @@ int main(void)
 	for (unsigned i = 0; i <= 2; ++i) {
 		char line[] = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_gpu=0";
 		line[sizeof(line) - 2] += i;
-		REQUIRE(kona_request_parse(line, &r));
+		REQUIRE(kona_request_parse(line, &r) && r.gpu == (i == 1));
 	}
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1", &r) && r.gpu);
+	REQUIRE(kona_request_parse("cam_lens=0 cam=5 alioth_cam=1 alioth_cam_nom=1", &r) && r.gpu);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 cam_fake=1", &r) && !r.gpu);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 cam_fake=1 cam_gpu=1", &r) && !r.gpu);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_lens=1 cam_gpu=1", &r) && !r.gpu);
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_gpu=1 cam_gpu=1", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_gpu=3", &r));
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_gpu=1 cam_photo_trace=1", &r) && r.gpu);

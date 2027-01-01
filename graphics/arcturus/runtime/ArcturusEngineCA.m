@@ -4810,10 +4810,7 @@ hm_device_policy(uint32_t chip)
 				    !setenv("ARCTURUS_ENGINE_RECIPE_AIR", name, 1))
 					hm_print("metal-recipe: private A1 inputs for %s (RAM only)\n", name);
 			}
-			const char *camMode = NULL;
-			size_t camLength = 0;
-			hm_cam_raw = chip == 0x06050002u && name && !strcmp(name, "cameracaptured") &&
-			    hm_device_option(args, "cam_gpu", &camMode, &camLength) && camMode && camLength == 1 && *camMode == '1';
+			hm_cam_raw = hm_camera_raw_requested(chip, name, args);
 			hm_nocopy = hm_nocopy_requested(chip, name, args);
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);

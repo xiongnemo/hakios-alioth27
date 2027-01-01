@@ -1410,7 +1410,17 @@ photo_given(void *block, CVPixelBufferRef pb, CMTime t)
 static void
 scenario_photo43(void)
 {
-	const char *on = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=1 cam_isp4=1 cam_43=1";
+	#define LIVE_REAR "alioth_cam=1 cam=5 alioth_cam_nom=1 "
+	CHECK(preview_gpu_mode(LIVE_REAR "cam_lens=0 cam_fake=0 cam_bars=0") == 1, "explicit main");
+	CHECK(preview_gpu_mode(LIVE_REAR "cam_lens=0 cam_gpu=2") == 2, "measure only");
+	const char *deny[] = { "cam=5 cam_gpu=1", "alioth_cam=1 cam=5", LIVE_REAR "cam_gpu=0",
+	    LIVE_REAR "cam_gpu=1 cam_lens=1", LIVE_REAR "cam_fake=1", LIVE_REAR "cam_bars=1",
+	    LIVE_REAR "cam_gpu=01", LIVE_REAR "cam_gpu=1 cam_gpu=1", LIVE_REAR "cam_lens=0 cam_lens=0",
+	    LIVE_REAR "alioth_cam_plan=1", LIVE_REAR "cam_step=0", LIVE_REAR "alioth_cam_bus=0" };
+	for (unsigned i = 0; i < sizeof(deny) / sizeof(*deny); ++i)
+		CHECK(!preview_gpu_mode(deny[i]), "no automatic lease outside real main");
+	const char *on = LIVE_REAR "cam_zoom=1 cam_isp4=1 cam_43=1";
+#undef LIVE_REAR
 	const char *off[] = { on, "", "alioth_cam=1 cam=5 cam_43=0", "cam=5", "alioth_cam=1", "alioth_cam=1 cam=1",
 	    "alioth_cam=1 cam=5 cam_43=1 cam_43=0", "cam_43=0", "cam_43=2", "cam_43=1 cam_43=1", "xcam_43=1", "cam_43=01" };
 	struct hakios_camera_frame f = { .width = 4000, .height = 3000, .stride = 5008, .format = 1, .black = 64 };
@@ -1433,6 +1443,7 @@ scenario_photo43(void)
 	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1";
 	device_make();
 	CFDictionaryRef def = CFArrayGetValueAtIndex(stream_of(stream_back)->formats, 1);
+	CHECK(stream_of(stream_back)->gpu_preview == 1, "K40 live rear preview defaults to the GPU");
 	CHECK(dimension(def, CFSTR("SensorCropWidth")) == 4032 && dimension(def, CFSTR("SensorCropHeight")) == 3024,
 	    "K40 live rear sensor defaults to Photo aspect");
 	device_end();
@@ -1565,8 +1576,9 @@ scenario_imx582(void)
 	check_iris();
 	check_connections(true);
 	check_zoom_points(s);
-	CHECK(!s->preview4 && !s->ae30 && s->gpu_preview == (unsigned)(strstr(camera_args, "cam_gpu=1") != NULL), "GPU only by request");
-	if (gpu_result != CAM_PREPARING) s->gpu_preview = 1;
+	unsigned mode = strstr(camera_args, "cam_gpu=2") ? 2 :
+	    (strstr(camera_args, "alioth_cam=1") && !strstr(camera_args, "cam_gpu=0"));
+	CHECK(!s->preview4 && !s->ae30 && s->gpu_preview == mode, "GPU default, opt out and timing only");
 	CHECK(preview_option("cam=5 cam_ae30=1 cam_isp4=1", "cam_ae30", 2) == 1 &&
 	    preview_option("cam_ae30=2", "cam_ae30", 2) == 2 && !preview_option("cam_ae30=3", "cam_ae30", 2) &&
 	    !preview_option("cam_ae30=1 cam_ae30=2", "cam_ae30", 2) &&
@@ -1643,14 +1655,25 @@ static void scenario_gpu_trace(void)
 	gpu_result = CAM_RENDERED;
 	scenario_imx582();
 }
-static void scenario_gpu_success(void) { gpu_result = CAM_RENDERED; scenario_imx582(); }
+static void scenario_gpu_default(enum cam_result result)
+{
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0";
+	gpu_result = result;
+	scenario_imx582();
+}
+static void scenario_gpu_success(void) { scenario_gpu_default(CAM_RENDERED); }
 static void scenario_gpu_late(void) { gpu_late = true; scenario_gpu_success(); }
-static void scenario_gpu_refusal(void) { gpu_result = CAM_FALLBACK; scenario_imx582(); }
-static void scenario_gpu_failure(void) { gpu_result = CAM_UNCONFIRMED; scenario_imx582(); }
+static void scenario_gpu_refusal(void) { scenario_gpu_default(CAM_FALLBACK); }
+static void scenario_gpu_failure(void) { scenario_gpu_default(CAM_UNCONFIRMED); }
+static void scenario_gpu_profile(void)
+{
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_lens=0 cam_gpu=2";
+	scenario_imx582();
+}
 static void
 scenario_photo_trace(void)
 {
-	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_photo_trace=1";
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=0 cam_photo_trace=1 cam_gpu=0";
 	scenario_imx582();
 }
 
@@ -1956,6 +1979,7 @@ static const struct {
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },
 	{ "gpu_card", scenario_gpu_card },
+	{ "gpu_profile", scenario_gpu_profile },
 	{ "gpu_trace", scenario_gpu_trace },
 	{ "gpu_success", scenario_gpu_success },
 	{ "gpu_refusal", scenario_gpu_refusal },

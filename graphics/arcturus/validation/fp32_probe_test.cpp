@@ -517,6 +517,28 @@ TEST(camera_real_rear_preview_needs_metal_before_the_first_graph) {
         CHECK(!visible(bad));
 }
 
+TEST(camera_raw_import_defaults_only_to_the_live_main_module) {
+    constexpr uint32_t chip = 0x06050002u;
+    const char* who = "cameracaptured";
+    const std::string live = "alioth_cam=1 cam=5 alioth_cam_nom=1 ";
+    auto raw = [&](const std::string& args) { return hm_camera_raw_requested(chip, who, args.c_str()); };
+    CHECK(raw(live));
+    CHECK(raw(live + "cam_lens=0 cam_fake=0 cam_bars=0 cam_gpu=1"));
+    CHECK(!hm_camera_raw_requested(chip, "Camera", live.c_str()));
+    CHECK(!hm_camera_raw_requested(0x06030500u, who, live.c_str()));
+    CHECK(!raw("metal_camera=1 cam_gpu=1"));
+    CHECK(!raw("cam=4 alioth_cam=1 alioth_cam_nom=1"));
+    CHECK(!raw("cam=5 alioth_cam=1 cam_fake=1"));
+    for (auto s : {"cam_gpu=0", "cam_gpu=2"}) {
+        CHECK(!raw(live + s));
+        CHECK(hm_camera_requested(true, who, (live + s).c_str()));
+    }
+    for (auto s : {"cam_lens=1", "cam_lens=2 cam_gpu=1 metal_camera=1", "cam_lens=0 cam_lens=0",
+                   "cam_gpu=1 cam_gpu=1", "cam_gpu=", "cam_gpu=01", "cam_gpu", "cam_bars=1", "cam_fake=1",
+                   "cam_step=1", "alioth_cam_plan=1", "alioth_cam_gcc=0", "alioth_cam_bus=1"})
+        CHECK(!raw(live + s));
+}
+
 TEST(surface_row_selector_requires_a_unique_bounded_decimal_pitch) {
     CHECK_EQ(hm_surface_row("surf_row=992"), 992u);
     CHECK_EQ(hm_surface_row("gpu=1 surf_row=262144\tmetal=1"), 262144u);

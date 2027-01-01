@@ -81,11 +81,11 @@ class Repository(unittest.TestCase):
         # Neither --check nor a comparison to the checked-in file catches a deletion
         # from both the generator and the reference. These are read in user space.
         section = bootargs.render({}).split('## Single rear camera (user space)', 1)[1].split('## ', 1)[0]
-        for name, default in (('cam_noprimary', 'on'), ('cam_noover', 'off'), ('cam_noiris', 'on'), ('cam_isp4', 'off'), ('cam_gpu', 'off'),
+        for name, default in (('cam_noprimary', 'on'), ('cam_noover', 'off'), ('cam_noiris', 'on'), ('cam_isp4', 'off'), ('cam_gpu', 'on'),
                               ('cam_preview_trace', 'off'), ('cam_photo_trace', 'off'), ('cam_zoom', 'on'), ('cam_43', 'on')):
             row = f'| `{name}=1` | {default} |'
             self.assertEqual(section.count(row), 1, name)
-        for option in ('`cam_noprimary=0`', '`cam_noiris=0`', '`cam_zoom=0`', '`cam_zoom=2`', '`cam_43=0`'):
+        for option in ('`cam_gpu=0`', '`cam_gpu=2`', '`cam_noprimary=0`', '`cam_noiris=0`', '`cam_zoom=0`', '`cam_zoom=2`', '`cam_43=0`'):
             self.assertIn(option, section)
 
     def test_alioth_automatic_scanout_and_manual_switches(self):

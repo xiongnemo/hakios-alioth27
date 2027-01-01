@@ -92,6 +92,22 @@ hm_readonly_requested(const char *name, const char *args)
 	       value && strlen(name) == length && !memcmp(value, name, length);
 }
 
+static inline bool
+hm_camera_live(const char *args)
+{
+	const char *value;
+	size_t length;
+	/* 24B119 constructs the preview pipeline only after Metal has
+	 * returned a device and queue. The first lookup is cached, before
+	 * any camera session exists. Limit the implicit request to the
+	 * explicit K40 live-camera boot, excluding diagnostics and fakes. */
+	return hm_device_option(args, "alioth_cam", &value, &length) && length == 1 && value[0] == '1' &&
+	       hm_device_option(args, "cam", &value, &length) && length == 1 && value[0] == '5' &&
+	       hm_device_option(args, "alioth_cam_nom", &value, &length) && length == 1 && value[0] == '1' &&
+	       hm_device_option(args, "cam_fake", &value, &length) && (!value || (length == 1 && value[0] == '0')) &&
+	       hm_device_option(args, "cam_step", &value, &length) && !value;
+}
+
 /* Shown at device enumeration, before a kernel GPU client exists. The
  * general exclusion lists in hm_shown still take precedence. */
 static inline bool
@@ -103,15 +119,23 @@ hm_camera_requested(bool a650, const char *name, const char *args)
 	    !hm_device_option(args, "metal_camera", &value, &length)) return false;
 	if (value) return length == 1 && value[0] == '1';
 
-	/* 24B119 constructs the preview pipeline only after Metal has
-	 * returned a device and queue. The first lookup is cached, before
-	 * any camera session exists. Limit the implicit request to the
-	 * explicit K40 live-camera boot, excluding diagnostics and fakes. */
-	return hm_device_option(args, "alioth_cam", &value, &length) && length == 1 && value[0] == '1' &&
-	       hm_device_option(args, "cam", &value, &length) && length == 1 && value[0] == '5' &&
-	       hm_device_option(args, "alioth_cam_nom", &value, &length) && length == 1 && value[0] == '1' &&
-	       hm_device_option(args, "cam_fake", &value, &length) && (!value || (length == 1 && value[0] == '0')) &&
-	       hm_device_option(args, "cam_step", &value, &length) && !value;
+	return hm_camera_live(args);
+}
+
+/* A process visible to Metal by some other policy does not thereby
+ * qualify for a live RAW lease. CPU-only mode still needs the graph. */
+static inline bool
+hm_camera_raw_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	if (chip != 0x06050002u || !name || strcmp(name, "cameracaptured") || !hm_camera_live(args)) return false;
+	return hm_device_option(args, "cam_lens", &value, &length) && (!value || (length == 1 && *value == '0')) &&
+	       hm_device_option(args, "cam_bars", &value, &length) && (!value || (length == 1 && *value == '0')) &&
+	       hm_device_option(args, "alioth_cam_plan", &value, &length) && !value &&
+	       hm_device_option(args, "alioth_cam_bus", &value, &length) && !value &&
+	       hm_device_option(args, "alioth_cam_gcc", &value, &length) && !value &&
+	       hm_device_option(args, "cam_gpu", &value, &length) && (!value || (length == 1 && *value == '1'));
 }
 
 /* Value 1 is the original unrestricted experiment. Only the exact K40
