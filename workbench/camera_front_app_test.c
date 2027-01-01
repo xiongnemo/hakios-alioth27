@@ -41,6 +41,7 @@ static Method class_getInstanceMethod(Class c, SEL sel)
 	return NULL;
 }
 static const char *method_getTypeEncoding(Method m) { return m->type; }
+static IMP method_getImplementation(Method m) { return m->fn; }
 static void method_setImplementation(Method m, IMP f) { m->fn = f; }
 static void say(const char *format, ...) { (void)format; }
 #include "../components/camera/src/camera_iris.h"

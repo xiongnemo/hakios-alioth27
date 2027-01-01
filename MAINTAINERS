@@ -162,6 +162,7 @@ T:	workbench/camera_device_test.c
 T:	workbench/camera_driver_test.c
 T:	workbench/camera_isp_test.c
 T:	workbench/camera_front_app_test.c
+T:	workbench/camera_wide_app_test.c
 T:	workbench/camera_photo_test.c
 T:	workbench/camera_video_app_test.c
 T:	workbench/camera_lens_test.c

@@ -127,6 +127,14 @@ kona_release(void)
 	return kona_unwind(&kprog, &kr, kona_down) && !kona_off_error;
 }
 
+/* Nothing of a session's is left: its steps, its receiver, its supplies, its memory. */
+static bool
+kona_at_rest(void)
+{
+	return !kprog.last && !kprog.quarantine && !kona_dma.quarantine && !kona_dma.active && !kona_dma.taken &&
+	    !ring && !page_tables && !kp.active && !darwin_sensor_on;
+}
+
 /* RDI0 RUP and composite DONE share the low IRQ word on Titan 480.
  * As in the K40 16.5 driver, poll the latched status. No CPU interrupt
  * handler owns these lines. Never publish a range which may still be
@@ -387,24 +395,50 @@ kona_report(void)
 }
 
 /* After a failed capture, permit a new open, never a restart behind
- * an outstanding read. The worker owns this budget for the whole boot.
+ * an outstanding read. The worker owns this budget for the whole boot,
+ * each module its own: one that does not answer must not spend the others'.
  * An unconfirmed shutdown, a failed revoke, or an outstanding write
  * cannot be made safe by clearing the error on the descriptor. */
 static bool
 kona_allow_reopen(bool restored)
 {
-	static unsigned reopens;
-	if (!kona_live() || !restored || broken || leaving || kprog.last || kprog.quarantine ||
-	    kona_dma.quarantine || kona_dma.active || kona_dma.taken || ring || page_tables ||
-	    kona_issue != KONA_START_OK) return false;
-	if (reopens >= 3) {
+	static unsigned reopens[3];
+	unsigned *spent = &reopens[kona_loan.sensor % 3];
+	if (!kona_live() || !restored || broken || leaving || !kona_at_rest() || kona_issue != KONA_START_OK) return false;
+	if (*spent >= 3) {
 		say("camera: alioth: clean restart limit reached (3)\n");
 		return false;
 	}
 	kona_issue = KONA_INTERRUPTED;
-	++reopens;
-	say("camera: alioth: stream interrupted, restored, close and reopen (%u/3)\n", reopens);
+	++*spent;
+	say("camera: alioth: stream interrupted, restored, close and reopen (%u/3)\n", *spent);
 	return true;
+}
+
+/* A module that failed for good, where a reader has a choice: it alone is
+ * refused from here on, at the command that asks for it, and the others
+ * are served as before. Its reader is told as at any end of a session.
+ * Only when every step of its session is confirmed down. Its standby may
+ * be the one thing that is not (a sensor that no longer answers cannot
+ * acknowledge it either): its supplies are off, which ends its stream too.
+ * A fault of the shared blocks is judged the same way, and is not tried
+ * again with this module. Nothing is forgiven that left memory lent. */
+static bool
+kona_refuse(unsigned sensor)
+{
+	if (!kona_choice() || leaving || !kona_at_rest()) return false;
+	lck_mtx_lock(&darwin_lock);
+	const bool alone = !kona_loan.lost;
+	if (alone) {
+		kona_there &= ~(1u << sensor);
+		broken = false;
+		kona_issue = KONA_INTERRUPTED;
+	}
+	lck_mtx_unlock(&darwin_lock);
+	if (alone)
+		say("camera: %s is refused for the rest of this run, every step of it put back; the others are served (%#x)\n",
+		    alioth_cam_parts[sensor].at.chip, kona_there);
+	return alone;
 }
 
 static bool
@@ -424,7 +458,7 @@ kona_session(void)
 	/* (the sensor the reader asked for before its first read: nothing of the last one's runs here) */
 	if (kona_live() && !kona_take(kona_loan.sensor)) {
 		say("camera: alioth: sensor %u cannot be taken\n", kona_loan.sensor);
-		return false;
+		return kona_refuse(kona_loan.sensor);
 	}
 	lck_mtx_lock(&darwin_lock);
 	darwin_frames_done = darwin_given = darwin_writes_late = 0;
@@ -477,7 +511,7 @@ kona_session(void)
 		return true;
 	}
 	if (!ok && kona_allow_reopen(restored)) return true;
-	return ok && restored && !broken;
+	return (ok && restored && !broken) || kona_refuse(kona_loan.sensor);
 }
 
 /* The module's own PHY, mapped once. They are 0x2000 apart. The board file says where PHY1 is. */
@@ -498,10 +532,9 @@ kona_phy_map(void)
 static bool
 kona_take(unsigned sensor)
 {
-	if (sensor >= sensor_count || sensor > 1) return false;
+	if (sensor >= sensor_count || sensor > 2 || !(kona_there & 1u << sensor)) return false;
 	if (kona_part == &alioth_cam_parts[sensor] && hw_index == sensor && ctab) return true;
-	if (kprog.last || kprog.quarantine || kona_dma.active || kona_dma.quarantine || ring || page_tables ||
-	    kp.active || darwin_sensor_on || broken || leaving) return false;
+	if (!kona_at_rest() || broken || leaving) return false;
 	kona_part = &alioth_cam_parts[sensor];
 	return kona_receiver(kona_part->at.phy, kona_part->at.lanes) && kona_phy_map() && darwin_select(sensor, ~0u);
 }
@@ -550,24 +583,43 @@ kona_describe(unsigned sensor, const struct alioth_cam_part *part)
 	snprintf(to->bus_name, sizeof(to->bus_name), "CCI %u master %u", cell->cci, cell->master);
 }
 
+/* A module beside the main one, held against all it has to be before the node is there to ask for it: its file against its row, and what
+ * its pictures would say of themselves against what the capture service takes (camera_map.h). The service asks with the command that
+ * chooses a sensor, and shows no camera the answer is not good for. Nothing is powered. */
+static bool
+kona_accept(unsigned i)
+{
+	const struct alioth_cam_part *part = &alioth_cam_parts[i];
+	struct hakios_camera_frame f;
+	uint64_t size = 0;
+	const void *file = hakios_wifi_file(part->tab, &size);
+
+	if (file == NULL || !alioth_cam_table_valid(part, file, size)) return false;
+	kona_describe(i, part);
+	kona_there |= 1u << i;
+	sensor_count = i + 1;
+	if (kona_take(i)) {
+		frame_header(&f);
+		if (hakios_camera_loan_shape(&f)) return true;
+		say("camera: %s: %ux%u, %u lines of %u ns are not what the capture service takes\n", part->at.chip, f.width, f.height,
+		    f.frame_lines_min, f.line_ns);
+	}
+	kona_there &= ~(1u << i);
+	return false;
+}
+
 static void
 kona_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	kona_part = &alioth_cam_parts[kr.lens];
 	kona_describe(0, kona_part);
 	sensor_count = 1;
-	if (kr.front && level == 5) {
-		/* (its file is held against its row now, before anybody may ask for it: without one there is no second sensor) */
-		uint64_t size = 0;
-		const void *file = hakios_wifi_file(alioth_cam_parts[1].tab, &size);
-
-		if (file != NULL && alioth_cam_table_valid(&alioth_cam_parts[1], file, size)) {
-			kona_describe(1, &alioth_cam_parts[1]);
-			sensor_count = 2;
-		} else {
-			say("camera: %s table missing or rejected: no front camera in this run\n", alioth_cam_parts[1].at.chip);
-		}
+	kona_there = 1;
+	for (unsigned i = 1; i <= 2 && level == 5; i++) {
+		if (!(i == 1 ? kr.front : kr.wide) || kona_accept(i)) continue;
+		say("camera: %s table missing or rejected: no %s camera in this run\n", alioth_cam_parts[i].at.chip, alioth_cam_parts[i].name);
 	}
+	kona_part = &alioth_cam_parts[kr.lens];         /* (the others were only looked at: kona_prepare() takes the receiver anew) */
 	select_sensor(0);
 	if (level == 5) camdev_make();
 	if (level < 5) wait_ms(20000);

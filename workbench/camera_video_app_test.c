@@ -53,34 +53,43 @@ finish(struct error *error, const char *expected)
 
 #include "../components/camera/src/camera_video.h"
 
-/* vid2 had 14 more inputs in the log after the camera went idle.
- * Give each 900 ms in a deliberately slow model. Keep a bounded tail,
- * preserve the PTS of the last frame and feed no duplicate sample. */
+/* vid2 had 14 more inputs in the log after the camera went idle. They were
+ * the movie's: the coordinator lets nothing else through. Play what the
+ * compressor is given, in order, with the graph stopped 2 s after the end of
+ * the recording while all of it still waits: every picture before the marker
+ * is encoded, and of any behind it only the last 100 ms. */
 static void
 drain_test(void)
 {
-	const uint64_t stop = UINT64_C(400000000000);
+	const uint64_t stop = UINT64_C(400000000000), end = stop - UINT64_C(2000000000);
 	for (unsigned hz = 15; hz <= 30; hz += 15) {
-		unsigned kept = 0;
-		for (int i = 13; i >= 0; --i) {
-			uint64_t pts = stop - i * UINT64_C(1000000000) / hz;
-			bool late = video_backlog(stop, pts, 1920, 1080, 0x34323076, 1);
-			if (!i) CHECK(!late);
-			kept += !late;
-		}
-		CHECK(kept && kept * 900 < 10000);
+		const uint64_t frame = UINT64_C(1000000000) / hz;
+		uint64_t ended = 0;
+		unsigned recorded = 0, after = 0;
+		CHECK(video_marker("Start") < 0);
+		for (int i = 13; i >= 0; --i)
+			recorded += !video_backlog(stop, ended, end - i * frame, 1920, 1080, 0x34323076, 1);
+		CHECK(recorded == 14);
+		if (video_marker("Stop") > 0) ended = end;
+		for (uint64_t pts = end + frame; pts <= stop; pts += frame)
+			after += !video_backlog(stop, ended, pts, 1920, 1080, 0x34323076, 1);
+		CHECK(after && after * 900 < 10000);
 	}
+	CHECK(video_marker("Terminate") > 0 && video_marker("Resume") < 0);
+	CHECK(!video_marker("Flush") && !video_marker("Pause") && !video_marker("Prewarm") && !video_marker("StreamForcedOff") && !video_marker(""));
 	const uint64_t pts = stop - UINT64_C(900000000);
-	CHECK(video_backlog(stop, pts, 1280, 720, 0x34323076, 1));
-	CHECK(!video_backlog(stop, stop - UINT64_C(100000000), 1920, 1080, 0x34323076, 1));
-	CHECK(!video_backlog(stop, stop + 1, 1920, 1080, 0x34323076, 1));
-	CHECK(!video_backlog(0, pts, 1920, 1080, 0x34323076, 1));
-	CHECK(!video_backlog(stop, 0, 1920, 1080, 0x34323076, 1));
-	CHECK(!video_backlog(stop, 100, 1920, 1080, 0x34323076, 1));
-	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323066, 1));
-	CHECK(!video_backlog(stop, pts, 3840, 2160, 0x34323076, 1));
-	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323076, 0));
-	CHECK(!video_backlog(stop, pts, 1920, 1080, 0x34323076, 2));
+	CHECK(video_backlog(stop, end, pts, 1280, 720, 0x34323076, 1));
+	CHECK(!video_backlog(stop, 0, pts, 1280, 720, 0x34323076, 1));
+	CHECK(!video_backlog(stop, pts, pts, 1280, 720, 0x34323076, 1));
+	CHECK(!video_backlog(stop, end, stop - UINT64_C(100000000), 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, end, stop + 1, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(0, end, pts, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, end, 0, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, 1, 100, 1920, 1080, 0x34323076, 1));
+	CHECK(!video_backlog(stop, end, pts, 1920, 1080, 0x34323066, 1));
+	CHECK(!video_backlog(stop, end, pts, 3840, 2160, 0x34323076, 1));
+	CHECK(!video_backlog(stop, end, pts, 1920, 1080, 0x34323076, 0));
+	CHECK(!video_backlog(stop, end, pts, 1920, 1080, 0x34323076, 2));
 }
 
 typedef long (*choice_fn)(id, SEL, long, long, long, bool, bool);

@@ -109,6 +109,7 @@ static uint32_t level;
 static bool kona;
 static struct kona_request kr;
 static const struct alioth_cam_part *kona_part = &alioth_cam_parts[0]; /* the module the stages work on */
+static unsigned kona_there;     /* the modules a reader may ask for, a bit each: those whose own files are in the image */
 static bool kona_send(const uint8_t *, unsigned);
 static bool kona_session(void);
 static bool broken, leaving;
@@ -127,6 +128,27 @@ give_up(const char *why)
 	if (!broken) {
 		broken = true;
 		say("camera: %s: nothing more is written in this run\n", why);
+	}
+}
+
+/* K40, cam=5: a reader may ask for another module than the main one. */
+static bool
+kona_choice(void)
+{
+	return kona && (kr.front || kr.wide);
+}
+
+/*
+ * A sensor that did not take what it was sent: its own wires, or its own file. Where a reader has a choice of modules this ends the
+ * session and no more, for the others are on other wires: kona_session() says what becomes of this one. Else it ends the camera.
+ */
+static void
+sensor_fault(const char *why)
+{
+	if (kona_choice()) {
+		say("camera: %s: %s: its session ends\n", kona_part->at.chip, why);
+	} else {
+		give_up(why);
 	}
 }
 
@@ -2622,7 +2644,7 @@ sensor_table(const char *name)
 		if (e[i].operation != 0 || e[i].address_bytes < 1 || e[i].address_bytes > 2 || e[i].data_bytes < 1 || e[i].data_bytes > 2) {
 			say("camera: \"%s\" %u: an operation not known here (%u, %u/%u bytes)\n", name, i, e[i].operation, e[i].address_bytes,
 			    e[i].data_bytes);
-			give_up("a sensor table not understood");
+			sensor_fault("a sensor table not understood");
 			return false;
 		}
 		if (e[i].address_bytes == 2) {
@@ -2635,7 +2657,7 @@ sensor_table(const char *name)
 		out[n++] = (uint8_t)e[i].data;
 		if (broken || (kona ? !kona_send(out, n) : !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0))) {
 			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
-			give_up("a sensor write nobody acknowledged");
+			sensor_fault("a sensor write nobody acknowledged");
 			return false;
 		}
 		if (e[i].delay_us != 0) {
@@ -3374,7 +3396,7 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 	}
 	}
 	if (!ok) {
-		give_up("a sensor write nobody acknowledged");
+		sensor_fault("a sensor write nobody acknowledged");
 		return false;
 	}
 	return true;
@@ -3907,6 +3929,37 @@ camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused
 	return 0;
 }
 
+/* What a frame's header says of the sensor and mode taken, the same of every frame. */
+static void
+frame_header(struct hakios_camera_frame *f)
+{
+	bzero(f, sizeof(*f));
+	memcpy(f->magic, HAKIOS_CAMERA_MAGIC, 8);
+	f->header_bytes = sizeof(*f);
+	f->width = darwin_mode->width;
+	f->height = darwin_mode->height;
+	f->stride = RAW10_STRIDE(darwin_mode->width);
+	f->format = 1;
+	f->bayer = darwin_source == SOURCE_CSID_TPG ? 0 : darwin_source == SOURCE_SENSOR_PATTERN ? hw->pattern_bayer : hw->bayer;
+	f->black = 64;
+	f->line_ns = darwin_line_ns;
+	f->gain_unity = GAIN_UNITY;
+	f->gain_max = GAIN_MAX;
+	f->frame_lines_min = darwin_mode->frame_length;
+	f->frame_lines_max = FRAME_LINES_MAX;
+	f->margin = EXPOSURE_MARGIN;
+	f->sensor = hw_index;
+	f->focus = kona_live() ? HAKIOS_CAMERA_NO_FOCUS : af_position;
+	strlcpy(f->chip, hw->chip, sizeof(f->chip));
+	/* (the K40's front module sits the other way up than its main one; the ultra-wide as the main one, by Android's tree) */
+	f->upside_down = kona ? hw_index == 1 : hakios_board()->cameras.sensors[hw_index].upside_down;
+	f->darwin_back = hakios_board()->cameras.darwin_sensor;
+	f->darwin_front = !kona ? hakios_board()->cameras.darwin_front : kr.front && (kona_there & 2) ? 1 : 0xff;
+	if (kona_live()) {
+		f->unused = HAKIOS_CAMERA_LOAN;
+	}
+}
+
 static int
 camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -3932,7 +3985,7 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			lck_mtx_unlock(&darwin_lock);
 			return error;
 		}
-		if (broken || (kona_live() && leaving)) {
+		if (kona_live() ? kona_ended() : broken) {
 			lck_mtx_unlock(&darwin_lock);
 			return EIO;
 		}
@@ -3972,35 +4025,13 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	darwin_readers++;
 	at = ring + (uint64_t)b * ring_place_bytes;    /* (taken while the ring cannot change) */
 	frame_bytes = ring_frame_bytes;
-	bzero(&f, sizeof(f));
-	memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8);
-	f.header_bytes = sizeof(f);
-	f.width = darwin_mode->width;
-	f.height = darwin_mode->height;
-	f.stride = RAW10_STRIDE(darwin_mode->width);
-	f.format = 1;
-	f.bayer = darwin_source == SOURCE_CSID_TPG ? 0 : darwin_source == SOURCE_SENSOR_PATTERN ? hw->pattern_bayer : hw->bayer;
-	f.black = 64;
+	frame_header(&f);
 	f.sequence = place[b].sequence;
 	f.time = place[b].time;
 	f.exposure_lines = place[b].exposure_lines;
-	f.line_ns = darwin_line_ns;
 	f.gain = place[b].gain;
-	f.gain_unity = GAIN_UNITY;
-	f.gain_max = GAIN_MAX;
 	f.frame_lines = place[b].frame_lines;
-	f.frame_lines_min = darwin_mode->frame_length;
-	f.frame_lines_max = FRAME_LINES_MAX;
-	f.margin = EXPOSURE_MARGIN;
-	f.sensor = hw_index;
-	f.focus = kona_live() ? HAKIOS_CAMERA_NO_FOCUS : af_position;
-	strlcpy(f.chip, hw->chip, sizeof(f.chip));
-	/* (the K40's front module sits the other way up than its main one) */
-	f.upside_down = kona ? hw_index == 1 : hakios_board()->cameras.sensors[hw_index].upside_down;
-	f.darwin_back = hakios_board()->cameras.darwin_sensor;
-	f.darwin_front = !kona ? hakios_board()->cameras.darwin_front : kr.front && sensor_count > 1 ? 1 : 0xff;
 	if (kona_live()) {
-		f.unused = HAKIOS_CAMERA_LOAN;
 		if (uio_resid(uio) == (user_ssize_t)sizeof(struct hakios_camera_lease)) {
 			error = kona_lend(&f, (unsigned)b, uio);
 			loaned = !error;
@@ -4100,7 +4131,8 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		else if (uio_resid(uio) || c.bytes) error = EINVAL;
 		else if (c.command == HAKIOS_CAMERA_GPU && kr.gpu) error = kona_lease_gpu(&c);
 		else if (c.command == HAKIOS_CAMERA_RELEASE) error = kona_lease_release(&c);
-		else if (c.command == HAKIOS_CAMERA_SENSOR && kr.front) error = c.a < sensor_count ? kona_select_live(&c) : ENXIO;
+		else if (c.command == HAKIOS_CAMERA_SENSOR && (kr.front || kr.wide))
+			error = c.a < sensor_count && (kona_there & 1u << c.a) ? kona_select_live(&c) : ENXIO;
 		else if (c.command != HAKIOS_CAMERA_EXPOSURE) error = EPERM;
 		lck_mtx_unlock(&darwin_lock);
 		if (error || c.command != HAKIOS_CAMERA_EXPOSURE) return error;

@@ -72,16 +72,16 @@ read_factors(id array, double values[3])
 }
 
 static id
-make_factors(const double values[3])
+make_factors(const double *values, unsigned n)
 {
-	id numbers[3];
-	for (unsigned i = 0; i < 3; i++) {
+	id numbers[4];
+	for (unsigned i = 0; i < n; i++) {
 		numbers[i] = ((id (*)(id, SEL, double))objc_msgSend)((id)objc_getClass("NSNumber"),
 		    sel_registerName("numberWithDouble:"), values[i]);
 		if (!numbers[i]) return nil;
 	}
 	return ((id (*)(id, SEL, id *, unsigned long))objc_msgSend)((id)objc_getClass("NSArray"),
-	    sel_registerName("arrayWithObjects:count:"), numbers, 3);
+	    sel_registerName("arrayWithObjects:count:"), numbers, n);
 }
 
 static BOOL
@@ -91,14 +91,16 @@ zoom_lists(id cls, SEL cmd, long mode, long device, long video, long stabilizati
 	static unsigned lines;
 	BOOL use = native_lists(cls, cmd, mode, device, video, stabilization, simultaneous, raw, display);
 	struct camera_zoom_points in = { 0 }, out = { 0 };
-	unsigned n = 0;
-	bool changed = false;
+	unsigned n = 0, points = 0;
+	bool changed = false, two = wide_published();
 
 	if (use && raw && display && raw != display) {
 		n = read_factors(*raw, in.raw);
 		if (read_factors(*display, in.display) != n) n = 0;
-		if (camera_zoom_plan(zoom_mode, mode, device, simultaneous, n, &in, &out)) {
-			id a = make_factors(out.raw), b = make_factors(out.display);
+		if (two) points = camera_two_plan(zoom_mode, mode, device, simultaneous, n, &in, &out);
+		else if (camera_zoom_plan(zoom_mode, mode, device, simultaneous, n, &in, &out)) points = 3;
+		if (points) {
+			id a = make_factors(out.raw, points), b = make_factors(out.display, points);
 			if (a && b) {
 				*raw = a;
 				*display = b;
@@ -109,7 +111,10 @@ zoom_lists(id cls, SEL cmd, long mode, long device, long video, long stabilizati
 	if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 16) {
 		say("hakios: Camera: IMX582 zoom mode=%ld device=%ld continuous=%d n=%u raw=%.3g,%.3g,%.3g labels=%.3g,%.3g,%.3g changed=%d simultaneous=%d\n",
 		    mode, device, !!use, n, in.raw[0], in.raw[1], in.raw[2], in.display[0], in.display[1], in.display[2], changed, !!simultaneous);
-		if (changed)
+		if (changed && two)
+			say("hakios: Camera: rear zoom applied device=%ld raw=%.3g,%.3g,%.3g,%.3g labels=%.3g,%.3g,%.3g,%.3g\n", device,
+			    out.raw[0], out.raw[1], out.raw[2], out.raw[3], out.display[0], out.display[1], out.display[2], out.display[3]);
+		else if (changed)
 			say("hakios: Camera: IMX582 zoom applied device=%ld raw=%.3g,%.3g,%.3g labels=%.3g,%.3g,%.3g\n",
 			    device, out.raw[0], out.raw[1], out.raw[2], out.display[0], out.display[1], out.display[2]);
 	}

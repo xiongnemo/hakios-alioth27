@@ -246,7 +246,7 @@ isp_ae_refused(struct isp *isp)
 	isp->asked = false;
 }
 
-/* IMX582 or S5K3T2. The requested total is in exposure lines at unity
+/* IMX582, S5K3T2 or IMX355. The requested total is in exposure lines at unity
  * gain. Use the first 30 Hz frame's integration time, then analog gain,
  * then digital gain. Only lengthen the period if 3.2x is insufficient.
  * The input to the slew limiter is the frame we got, not the last ask. */
@@ -317,7 +317,11 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	const bool front = f->sensor == 1 && f->darwin_front == 1 && !memcmp(f->chip, "S5K3T2", sizeof("S5K3T2")) &&
 	    f->format == 1 && f->width == 2592 && f->height == 1940 && f->stride == 3248 && f->bayer == 2 &&
 	    f->frame_lines_min == 2064 && f->line_ns == 16080 && f->margin == 40 && f->gain_unity == 32 && f->gain_max == 512;
-	const bool continuous = (imx582 || front) && isp->ae30 == 3 && f->frame_lines >= f->frame_lines_min &&
+	/* The IMX355's one mode, 30.020 Hz. A Sony's gain, like the IMX582's. */
+	const bool wide = f->sensor == 2 && !memcmp(f->chip, "IMX355", sizeof("IMX355")) &&
+	    f->format == 1 && f->width == 3280 && f->height == 2464 && f->stride == 4112 && f->bayer == 0 &&
+	    f->frame_lines_min == 2506 && f->line_ns == 13292 && f->margin == 40 && f->gain_unity == 256 && f->gain_max == 4096;
+	const bool continuous = (imx582 || front || wide) && isp->ae30 == 3 && f->frame_lines >= f->frame_lines_min &&
 	    f->frame_lines <= longest && longest <= 2 * f->frame_lines_min && longest <= f->frame_lines_max;
 	const bool trial = continuous || (imx582 && (isp->ae30 == 1 || isp->ae30 == 2));
 	/* At constant brightness there may still be a shorter exposure with
