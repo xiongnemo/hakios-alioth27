@@ -84,6 +84,10 @@ def publish(staging, target, args, rev, engine, generation):
     # from each recovered request and compare the WHOLE new file with its original device bytes.
     recipe = json.loads(args.recipe.read_text())
     old = recipe['generation']
+    layouts = getattr(args, 'layouts', None)
+    if layouts is None:
+        size = R['worker_layout'](R['run'](args.host, 'info').split())
+        layouts = (size,size)
     out = staging/CACHE
     facts = entries(out,generation)
     checked, left = set(), 0
@@ -95,7 +99,8 @@ def publish(staging, target, args, rev, engine, generation):
             left += 1   # (compiled otherwise than the capture has it: not in the seed, the phone compiles it)
             continue
         require(name in facts['files'] and name not in checked, 'missing or duplicate destination')
-        require(R['without']((out/name).read_bytes(), key, args.inserted) == (args.reference/key).read_bytes(), 'unverified entry')
+        require(R['compare']((args.reference/key).read_bytes(), (out/name).read_bytes(), key,
+                             getattr(args, 'inserted', None), layouts) == 'identical', 'unverified entry')
         checked.add(name)
     require(checked == facts['files'].keys(), 'unexpected entry')
     manifest = dict(format=1, revision=rev, engine_sha256=digest(engine),
@@ -112,13 +117,17 @@ def publish(staging, target, args, rev, engine, generation):
 def make(a, tmp, target, rev, engine):
     os.environ['TMPDIR'] = str(tmp)
     host = build(tmp,rev,engine)
-    own = R['run']([host],'info').split()[0]
+    profile = [host] + (['--isam-ssbo','1'] if a.isam_ssbo else [])
+    info = R['run'](profile,'info').split()
+    own = info[0]
     require(own == a.generation, 'wrong target generation: this engine has '+own)
     original = host
     if a.from_engine:
         source, binary = resolve(a.from_engine,a.builds)
         if source != rev:
             original = build(tmp,source,binary)
+    layouts = (R['worker_layout'](R['run']([original],'info').split()), R['worker_layout'](info))
+    print('layout Stage/Kernel %d/%d -> %d/%d' % (*layouts[0],*layouts[1]), flush=True)
     ref = tmp/'reference'
     capture = [sys.executable,'-IB',HERE/'seed-capture.py',a.private/'raw.bin',
                a.private/a.log,ref,'--host',original,'--private-air']
@@ -135,9 +144,10 @@ def make(a, tmp, target, rev, engine):
     print('references=%d recovered=%d missing_source=%d' %
           (stats['reference'],stats['captured'],stats.get('missing_source',0)),flush=True)
     staging = tmp/'seed'
-    args = argparse.Namespace(host=[host],root=a.root,recipe=request,reference=ref,
+    args = argparse.Namespace(host=profile,layouts=layouts,root=a.root,recipe=request,reference=ref,
                               private_air=True,out=staging/CACHE,report=None,candidates=False,inserted=a.inserted,leave=a.leave)
-    require(not R['replay'](args,a.generation), 'target recompile diverged')
+    require(not R['replay'](args,a.generation),
+            'unmatched entries exceed --leave=%d (see replay counts)' % a.leave)
     return publish(staging,target,args,rev,engine,a.generation)
 
 
@@ -151,6 +161,7 @@ def main():
     parser.add_argument('--root',type=Path,help='extracted system root')
     parser.add_argument('--libraries',type=Path,help='local library catalogue')
     parser.add_argument('--from-engine',help='explicit source SHA for full recompilation across builds')
+    parser.add_argument('--isam-ssbo', action='store_true',help='target metal_isam_ssbo=1, separate -isam directory')
     parser.add_argument('--inserted',type=R['span'],metavar='AT:SIZE',
                         help='bytes a graphics entry has now and the capture had not; every other byte must still agree')
     parser.add_argument('--leave',type=int,default=0,metavar='N',
@@ -163,7 +174,7 @@ def main():
     a.private = a.private.resolve()
     require(not any((p/'.git').exists() for p in (a.private,*a.private.parents)), 'outside Git only')
     rev,engine = resolve(a.revision,a.builds.resolve())
-    target = a.private/('image-'+a.revision)
+    target = a.private/('image-'+a.revision+('-isam' if a.isam_ssbo else ''))
     if a.check:
         data = verify(target,rev,engine,a.generation)
     else:
@@ -180,7 +191,12 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Refusal as e:
+    except (Refusal, R['ReplayRefusal']) as e:
         sys.exit('seed image refused: '+str(e))
     except (ValueError, OSError, KeyError, TypeError, IndexError, StopIteration, subprocess.SubprocessError) as e:
-        sys.exit('seed image refused: '+type(e).__name__)
+        # Avoid logging private paths, compiler input, or subprocess commands.
+        import traceback
+        at = traceback.extract_tb(e.__traceback__)
+        where = next(f for f in reversed(at) if Path(f.filename).parent == HERE)
+        sys.exit('seed image refused: %s at %s:%d (%s)' %
+                 (type(e).__name__, Path(where.filename).name, where.lineno, where.name))

@@ -228,6 +228,12 @@ int command(int argc, char** argv) {
 #endif
 int main(int argc,char** argv) {
     bool apple3 = SEED_APPLE3, icb = SEED_GPU_ICB, seenA = false, seenI = false;
+#if SEED_HAS_ISAM
+    bool isam = false, seenS = false;
+    static_assert(offsetof(arcturus::engine::Kernel, isamBuffer) == 1056 &&
+                  sizeof(arcturus::engine::Kernel::isamBuffer) == 32 &&
+                  offsetof(arcturus::engine::Stage, k) == 0, "check the replay descriptor span");
+#endif
     while (argc > 1 && !strncmp(argv[1], "--", 2)) {
         if (argc < 3 || (strcmp(argv[2], "1") && strcmp(argv[2], "0"))) return 2;
         if (!strcmp(argv[1], "--apple3") && !seenA) {
@@ -236,12 +242,20 @@ int main(int argc,char** argv) {
         } else if (!strcmp(argv[1], "--icb-gpu") && !seenI) {
             icb = argv[2][0] == '1';
             seenI = true;
+#if SEED_HAS_ISAM
+        } else if (!strcmp(argv[1], "--isam-ssbo") && !seenS) {
+            isam = argv[2][0] == '1';
+            seenS = true;
+#endif
         } else return 2;
         argc -= 2;
         argv += 2;
     }
     arcturus::engine::compilerSetApple3(apple3);
     arcturus::engine::compilerSetGpuIcb(icb);
+#if SEED_HAS_ISAM
+    arcturus::engine::compilerSetIsamSsbo(isam);
+#endif
     setenv("ARCTURUS_ENGINE_SPLIT_LOCALS","1",1);
     setenv("ARCTURUS_ENGINE_LISTING","0",1);
     setenv("ARCTURUS_ENGINE_CACHE","/dev/null",1);

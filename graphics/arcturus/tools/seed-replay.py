@@ -15,9 +15,13 @@ import tempfile
 NAME = re.compile(r'[a-f0-9]{8}-(?:[a-f0-9]{32}\.(?:stage|kernel)|fold-[a-f0-9]{16}\.stage)')
 
 
+class ReplayRefusal(ValueError):
+    """A fixed check name only, never a path or input data."""
+
+
 def require(ok, why):
     if not ok:
-        raise ValueError(why)
+        raise ReplayRefusal(why)
 
 
 def add_profile(parser):
@@ -295,12 +299,50 @@ def recover(args, generation):
     return len(manifest['entries']) != len(files)
 
 
-def without(data, key, inserted):
-    """DATA less the bytes a later engine's Stage has and the reference's had not (AT, SIZE): a graphics entry's alone."""
-    if not inserted or '-fold-' in key or key.endswith('.kernel'):
-        return data
-    at, size = inserted
-    return data[:at] + data[at+size:]
+def worker_layout(info):
+    require(len(info) == 6 and info[2].isdigit() and info[3].isdigit(), 'worker layout')
+    stage, kernel = int(info[2]), int(info[3])
+    require(0 < kernel <= stage <= 65536, 'worker layout bounds')
+    return stage, kernel
+
+
+def descriptor(data, key, sizes):
+    kind = data[:4]
+    if key.endswith('.kernel'):
+        require(kind == b'HMCK', 'kernel magic')
+        return 8 + sizes[1], 8
+    require(kind in (b'HMCS', b'HFB1'), 'stage magic')
+    prefix = 16 if kind == b'HFB1' else 8
+    return prefix + sizes[0], prefix
+
+
+def pieces(data, key, sizes):
+    header, prefix = descriptor(data, key, sizes)
+    require(len(data) >= header+4, 'short serialization')
+    end = header + 4 + 4*int.from_bytes(data[header:header+4], 'little')
+    require(end <= len(data), 'word extent')
+    return data[:header], data[header+4:end], data[end:], prefix
+
+
+def normalized(header, prefix, key, inserted, layouts):
+    # 4ce7a291 appended 32 bytes to Kernel. Stage starts with Kernel.
+    # A nonempty mapping changes semantics: it cannot be stripped even
+    # when the instructions happen to be identical. Keep the full new
+    # record on disk. This normalization is for comparison only.
+    (old_stage, old_kernel), (new_stage, new_kernel) = layouts
+    if old_kernel != new_kernel:
+        require((old_kernel, new_kernel) == (1056, 1088), 'unknown Kernel layout transition')
+        at = prefix + old_kernel
+        if any(header[at:at+32]):
+            return header
+        header = header[:at] + header[at+32:]
+    if not key.endswith('.kernel') and inserted:
+        at, size = inserted
+        require(new_stage - old_stage == new_kernel - old_kernel + size and
+                old_kernel + 8 <= at <= old_stage + 8, 'inserted Stage layout')
+        at += prefix - 8
+        header = header[:at] + header[at+size:]
+    return header
 
 
 def span(text):
@@ -309,25 +351,23 @@ def span(text):
     return at, size
 
 
-def compare(old, new, key, inserted=None):
-    if old == without(new, key, inserted):
-        return 'identical'
+def compare(old, new, key, inserted=None, layouts=None):
     if '-fold-' in key:
-        return 'fold_diff'
-    if os.environ.get('SEED_DIFF'):   # (sizes and places alone: nothing of a shader is printed)
-        p = next((i for i,(x,y) in enumerate(zip(old,new)) if x != y), min(len(old),len(new)))
-        q = next((i for i,(x,y) in enumerate(zip(old[::-1],new[::-1])) if x != y), min(len(old),len(new)))
-        spots = [i for i in range(min(len(old),len(new)) & ~3) if old[i] != new[i]][:12]
-        print('differs: %s old=%d new=%d same_front=%d same_back=%d first_spots=%s' % (key.rsplit('.',1)[-1],len(old),len(new),p,q,spots), file=sys.stderr)
-    header = 1064 if key.endswith('.kernel') else 1664
-
-    def pieces(data):
-        require(len(data) >= header+4, 'short serialization')
-        end = header + 4 + 4*int.from_bytes(data[header:header+4], 'little')
-        require(end <= len(data), 'word extent')
-        return data[:header], data[header+4:end], data[end:]
-
-    return '+'.join(n for n,a,b in zip(('descriptor','words','trailer'),pieces(old),pieces(new)) if a != b)
+        return 'identical' if old == new else 'fold_diff'
+    if layouts is None:
+        # Standalone replay uses the same worker as the reference.
+        require(old == new, 'different records require worker layouts')
+        return 'identical'
+    a, code, trailer, _ = pieces(old, key, layouts[0])
+    b, new_code, new_trailer, prefix = pieces(new, key, layouts[1])
+    b = normalized(b, prefix, key, inserted, layouts)
+    changes = [name for name,x,y in zip(('descriptor','words','trailer'),
+               (a,code,trailer),(b,new_code,new_trailer)) if x != y]
+    if changes and os.environ.get('SEED_DIFF'):
+        print('differs: %s descriptor=%d/%d words=%d/%d trailer=%d/%d' %
+              (key.rsplit('.',1)[-1],len(a),len(b),len(code)//4,len(new_code)//4,
+               len(trailer),len(new_trailer)), file=sys.stderr)
+    return '+'.join(changes) or 'identical'
 
 
 def replay(args, generation):
@@ -336,6 +376,10 @@ def replay(args, generation):
     oldgen = recipe['generation']
     require(re.fullmatch('[0-9a-f]{8}', oldgen), 'generation')
     require(args.out and not args.out.exists(), 'fresh output required')
+    layouts = getattr(args, 'layouts', None)
+    if args.reference and layouts is None:
+        sizes = worker_layout(run(args.host, 'info').split())
+        layouts = (sizes, sizes)
     libraries = {}
     for lib, expected in recipe['libraries'].items():
         p = source(args, lib)
@@ -371,7 +415,7 @@ def replay(args, generation):
                 category = 'unverified'
                 if args.reference:
                     old = local(args.reference.resolve(), key)
-                    category = compare(old.read_bytes(), new.read_bytes(), key, getattr(args, 'inserted', None))
+                    category = compare(old.read_bytes(), new.read_bytes(), key, getattr(args, 'inserted', None), layouts)
                 stats[category] += 1
                 results[key] = category
                 if category == 'identical' or (not args.reference and args.candidates):
@@ -423,5 +467,7 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except ReplayRefusal as e:
+        sys.exit('seed replay refused: '+str(e))
     except (ValueError, OSError, KeyError, TypeError, IndexError, StopIteration, subprocess.SubprocessError) as e:
         sys.exit('seed replay refused: ' + type(e).__name__)

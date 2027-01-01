@@ -31,7 +31,38 @@ def library(name, stage, raw):
     return header + struct.pack('<II',1,len(tags)+4) + tags + raw
 
 
+def test_layouts():
+    replay = runpy.run_path(str(TOOL))
+    compare = replay['compare']
+    for magic in (b'HMCK', b'HMCS', b'HFB1'):
+        fetch = 8 if magic == b'HFB1' else 0
+        compute = magic == b'HMCK'
+        at = 1064 + fetch
+        size = (1064 if compute else 1664) + fetch
+        key = 'test.kernel' if compute else 'test.stage'
+        old = magic + bytes(size - 4) + struct.pack('<4I', 3, 4, 5, 6)
+        old = old[:at-1] + b'X' + old[at:]
+        new = old[:at] + bytes(32) + old[at:]
+        if not compute:
+            insert = 1656 + fetch + 32
+            new = new[:insert] + bytes(8) + new[insert:]
+        layout = ((1656, 1056), (1696, 1088))
+        def verdict(blob):
+            return compare(old, blob, key, (1656, 8), layout)
+        assert verdict(new) == 'identical'
+        for bad in (at-1, at, at+31, len(new)-1):
+            assert verdict(new[:bad]+b'Z'+new[bad+1:]) != 'identical'
+        try:
+            verdict(new[:-1])
+        except ValueError as e:
+            assert 'word extent' in str(e)
+        else:
+            raise AssertionError('truncated words passed')
+    assert compare(b'x', b'y', 'x-fold-1.stage', (1656, 8), layout) == 'fold_diff'
+
+
 def main():
+    test_layouts()
     host, fixtures = map(Path, sys.argv[1:])
     profiles = {}
     for a in ('0', '1'):
@@ -43,6 +74,12 @@ def main():
     call(host, '--icb-gpu', '0', '--icb-gpu', '1', 'info', code=2)
     call(host, '--apple3', '1', '--apple3', '0', 'info', code=2)
     default = call(host, 'info').split()[0]
+    if (TOOL.parents[1]/'src/compiler.cpp').read_text().find('compilerSetIsamSsbo') != -1:
+        assert call(host, '--isam-ssbo', '0', 'info').split()[0] == default
+        fast = call(host, '--isam-ssbo', '1', 'info').split()[0]
+        assert int(default, 16) ^ int(fast, 16) == 0x80000000
+        call(host, '--isam-ssbo', '2', 'info', code=2)
+        call(host, '--isam-ssbo', '0', '--isam-ssbo', '1', 'info', code=2)
     profile = next((a,i) for (a,i), g in profiles.items() if g != default)
     switches = ['--apple3', profile[0], '--icb-gpu', profile[1]]
     with tempfile.TemporaryDirectory() as tmp:
