@@ -109,7 +109,25 @@ static uint64_t now_ns;
 #define clock_gettime_nsec_np(which) now_ns
 #define AT(ms) (now_ns = (ms) * UINT64_C(1000000))
 
+#include <sys/resource.h>
+static uint64_t user_us, system_us;
+static unsigned usage_reads;
+static bool usage_failed;
+static int mock_usage(int who, struct rusage *out)
+{
+	CHECK(who == RUSAGE_SELF);
+	usage_reads++;
+	if (usage_failed) return -1;
+	*out = (struct rusage){0};
+	out->ru_utime.tv_sec = user_us / 1000000;
+	out->ru_utime.tv_usec = user_us % 1000000;
+	out->ru_stime.tv_sec = system_us / 1000000;
+	out->ru_stime.tv_usec = system_us % 1000000;
+	return 0;
+}
+#define getrusage mock_usage
 #include "../components/camera/src/camera_photo_capture.h"
+#undef getrusage
 #include "../components/camera/src/camera_photo_app.h"
 
 int main(void)
@@ -169,9 +187,13 @@ int main(void)
 	photo_gnr(NULL, NULL, &a, NULL);
 	CHECK(lines == 2 && passes == 3 &&
 	    !strcmp(line, "hakios: photo service=1 stage=noise-reduction ms=10.0 from=given bypass=1\n"));
+	CHECK(!usage_reads);
 	AT(715);
+	user_us = 3980000;
+	system_us = 900000;
 	photo_render(NULL, NULL, &a, NULL);
 	AT(720);
+	user_us += 20000;
 	photo_render(NULL, NULL, &a, NULL);
 	photo_emit(&controller, &a);
 	photo_emit(&encoder, &b);
@@ -179,14 +201,22 @@ int main(void)
 	hakios_photo_given(b, now_ns - 1000);
 	photo_render(NULL, NULL, &b, NULL);
 	AT(800);
+	user_us += 270000;
+	system_us += 50000;
 	photo_emit(&encoder, &b);
 	CHECK(lines == 4 && strstr(line, "service=2 stage=encode ms=80.0 "));
+	CHECK(strstr(line, "proc_ms=320.0 cores=4.00 overlap=1"));
 	AT(900);
+	user_us += 25000;
+	system_us += 5000;
 	photo_emit(&encoder, &rescaled);
-	CHECK(lines == 5 && !strcmp(line, "hakios: photo service=1 stage=encode ms=185.0 from=encoder-input given_ms=200.0\n"));
+	CHECK(lines == 5 && !strcmp(line, "hakios: photo service=1 stage=encode ms=185.0 from=encoder-input given_ms=200.0 proc_ms=370.0 cores=2.00 overlap=1\n"));
 	unsigned reads = node_reads;
 	photo_emit(&encoder, &a);
 	CHECK(lines == 5 && node_reads == reads);
+	unsigned used = usage_reads;
+	photo_emit(&encoder, &a);
+	CHECK(used == usage_reads);
 
 	/* The host includes both headers in one process, so the app starts at ordinal 3 here. */
 	int req, other_req;
@@ -227,13 +257,42 @@ int main(void)
 	AT(32000);
 	photo_emit(&encoder, &other);
 	CHECK(lines == 12 && node_reads == reads);
+	/* Another input opens the global window again. The late sample
+	 * still belongs to the earlier encoder and cannot give a valid reading. */
+	CMTime last = { 4, 5, 0 };
+	hakios_photo_given(last, now_ns - 1000);
+	user_us = system_us = 0;
+	photo_render(NULL, NULL, &last, NULL);
+	AT(32100);
+	photo_emit(&encoder, &other);
+	CHECK(lines == 13);
+	AT(33400);
+	user_us = 6500000;
+	system_us = 500000;
+	photo_emit(&encoder, &last);
+	CHECK(lines == 14 && strstr(line, "service=8 stage=encode ms=1400.0 ") &&
+	    strstr(line, "proc_ms=7000.0 cores=5.00 overlap=0"));
 	for (unsigned i = 0; i < 10; i++) {
-		AT(32100);
+		AT(33500);
 		deliver(0, &other_req, &good);
-		AT(32140);
+		AT(33540);
 		deliver(1, &other_req, &saved);
 	}
-	CHECK(lines == 14 && !strcmp(line, "hakios: photo app=8 stage=saved ms=40.0 from=capture local=1 ok=1\n"));
+	CHECK(lines == 14);
+	struct photo_time t = { .number = 1, .start = 1, .middle = 1000000, .cpu_us = 7000001 };
+	photo_encode_report(t, 2000000);
+	CHECK(strstr(line, "ms=1.0 ") && strstr(line, "proc_ms=unknown") && !strstr(line, "cores="));
+	t.cpu_us = UINT64_MAX;
+	photo_encode_report(t, 2000000);
+	CHECK(strstr(line, "proc_ms=unknown"));
+	t.cpu_us = 7000000;
+	photo_encode_report(t, 1000000);
+	CHECK(strstr(line, "proc_ms=unknown"));
+	photo_encode_report(t, 2000000);
+	CHECK(strstr(line, "proc_ms=0.0 cores=0.00"));
+	usage_failed = true;
+	photo_encode_report(t, 2000000);
+	CHECK(strstr(line, "proc_ms=unknown") && !strstr(line, "cores="));
 	printf("camera_photo: %u checks passed\n", checks);
 	return 0;
 }

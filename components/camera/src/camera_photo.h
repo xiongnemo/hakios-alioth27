@@ -45,16 +45,17 @@ photo_trace_enabled(void)
  * Never hold this lock across a log, getter or another graph callback. */
 enum photo_event { PHOTO_BEGIN, PHOTO_GNR, PHOTO_ENCODE, PHOTO_ENCODED, PHOTO_CAPTURED, PHOTO_LOCAL, PHOTO_CANCEL };
 struct photo_time {
-	uint64_t key, start, middle;
+	uint64_t key, start, middle, cpu_us;
 	uintptr_t capture;
 	unsigned number;
-	bool gnr;
+	bool gnr, overlap;
 };
 
 static uint64_t photo_until;
+#define PHOTO_WINDOW_NS UINT64_C(30000000000)
 
 static struct photo_time
-photo_record(enum photo_event event, uint64_t key, uint64_t now, uintptr_t capture)
+photo_record_at(enum photo_event event, uint64_t key, uint64_t now, uintptr_t capture, uint64_t cpu_us)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	static struct photo_time shots[8];
@@ -84,10 +85,22 @@ photo_record(enum photo_event event, uint64_t key, uint64_t now, uintptr_t captu
 			} else if ((event == PHOTO_ENCODE || event == PHOTO_CAPTURED) && !s->middle) {
 				s->middle = now;
 				s->capture = capture;
+				if (event == PHOTO_ENCODE) {
+					s->cpu_us = cpu_us;
+					for (unsigned j = 0; j < count; ++j) {
+						struct photo_time *other = &shots[j];
+						if (other != s && other->key && other->middle &&
+						    now <= other->middle + PHOTO_WINDOW_NS)
+							s->overlap = other->overlap = true;
+					}
+				}
 				result = *s;
 			} else if ((event == PHOTO_ENCODED && s->middle) ||
 			    (event == PHOTO_LOCAL && capture && capture == s->capture)) {
-				result = *s;
+				/* Another input can extend the global lookup window.
+				 * Never revive this shot's expired encoder interval. */
+				if (event != PHOTO_ENCODED || now - s->middle <= PHOTO_WINDOW_NS)
+					result = *s;
 				s->key = s->capture = 0;
 			}
 		}
@@ -96,10 +109,16 @@ photo_record(enum photo_event event, uint64_t key, uint64_t now, uintptr_t captu
 		uint64_t latest = 0;
 		for (i = 0; i < count; ++i)
 			if (shots[i].key && shots[i].middle > latest) latest = shots[i].middle;
-		__atomic_store_n(&photo_until, latest ? latest + 30000000000ULL : 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&photo_until, latest ? latest + PHOTO_WINDOW_NS : 0, __ATOMIC_RELEASE);
 	}
 	pthread_mutex_unlock(&lock);
 	return result;
+}
+
+static inline struct photo_time
+photo_record(enum photo_event event, uint64_t key, uint64_t now, uintptr_t capture)
+{
+	return photo_record_at(event, key, now, capture, UINT64_MAX);
 }
 
 static inline struct photo_time
