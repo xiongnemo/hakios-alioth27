@@ -86,21 +86,22 @@ changes on reboot. The table also covers separate development tests, including p
 | Brightness | Works | Owner · Adjusted in Control Center and automatically. |
 | Touch | Works | Owner and logs · Taps, scrolling and switching apps on the touchscreen. |
 | Side and volume buttons | Works | Owner · Screen off and on, volume up and down. |
-| Adreno 650 / Metal | Works | Logs · Arcturus draws the home screen and apps. [System Check](https://github.com/xiongnemo/ios-system-check) ran 194 graphics tests on 1 January 2027. **189 passed, 0 failed, 5 skipped**, no crashes. A hung GPU is restarted after about five seconds and the system carries on: three of three in tests. |
+| Adreno 650 / Metal | Works | Logs · Arcturus draws the home screen and apps. [System Check](https://github.com/xiongnemo/ios-system-check) ran 210 graphics tests on 1 January 2027. **204 passed, 0 failed, 6 skipped**, no crashes. In that run an app heard within 0.25 ms that its work was done. A hung GPU is restarted after about five seconds and the system carries on: three of three in tests. |
 | CPU and thermal control | Works | Logs · CPU clusters reached 2,419 and 2,841 MHz. The phone reduces clocks as it warms up. |
 | Wi-Fi | Works | Owner and logs · Joined a network, transferred data on both bands and browsed in Safari. |
 | Bluetooth | Partly | Owner · Paired and connected with another phone. Headphones and other accessories are untested. |
 | Audio output | Partly | Owner and logs · Both speakers play system sounds. The amplifiers stop at −12 dB relative to full scale, or at −30 dB without the phone's own calibration files. Room sound levels were not measured. |
 | Microphone input | Not tested | Logs · The codec delivered digital test zeros. No recording from a real microphone was verified. |
-| Rear camera | Partly | Logs · The main IMX582 gives a live preview. Photos taken at 1× and at a 2× crop reached Photos. Camera is off in the kit. In camera tests, stills default to 4:3 and show the same view as the viewfinder. Colour and focus have not been judged by a person. |
+| Rear camera | Partly | Owner and logs · The main IMX582 gives a live preview, and photos taken at 1× and at a 2× crop reach Photos. Indoors the preview runs at about 14 frames a second, and black blocks can flicker in it. Camera is off in the kit. Stills are 4:3 and show the same view as the viewfinder. |
 | Other cameras and video | Not tested | Logs · Only the main rear camera is driven. No video recording result yet. |
 | Flashlight | Works | Owner and logs · On, off and brightness changes from Control Center. |
 | NFC | Partly | Owner and logs · The test reader repeatedly read a contactless card. Core NFC and payments are unverified. |
-| GPS | Partly | Logs · The receiver obtained a standalone fix. The iOS location test received no positions. |
+| Location and GPS | Partly | Logs · An app in front gets its position: from Wi-Fi at once, to about 18 m, and from satellites after about four minutes, 12 m at best, indoors. The GPS receiver is off by default (`mdm=7`). |
 | Cellular service | No | Logs · Only low-power modem diagnostics with no SIM. No calls, texts or mobile data. |
 | Battery gauge | Works | Logs · iOS reads the phone's fuel gauge. The percentage can differ from Android. |
 | Charging | Partly | Logs · The phone detected a PC USB port with a 500 mA input limit. Under load the battery may still discharge. Wall and fast charging are untested. |
 | Accelerometer and gyroscope | Works | Logs · Both supplied readings. |
+| Compass heading and device motion | Partly | Logs · With made-up sensor samples of a turning phone, the heading iOS gives apps followed: 282 to 290 degrees in ten seconds, where 286 were fed in. The Compass app has not been checked by a person since. |
 | Light sensor | Works | Owner and logs · iOS received readings and adjusted brightness. |
 | Vibration | Partly | Owner · Felt after the first few minutes of a run. |
 | Infrared | Partly | Logs · The controller sent a test frame. No receiver was used. |
