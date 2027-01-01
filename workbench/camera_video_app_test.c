@@ -92,55 +92,6 @@ drain_test(void)
 	CHECK(!video_backlog(stop, end, pts, 1920, 1080, 0x34323076, 2));
 }
 
-typedef long (*choice_fn)(id, SEL, long, long, long, bool, bool);
-static long choice = 1;
-static unsigned asked;
-
-static long
-native_choice(id self, SEL cmd, long config, long mode, long pro, bool external, bool pair)
-{
-	CHECK(self == &controller && cmd == controller.methods[0].sel);
-	(void)config; (void)mode; (void)pro; (void)external; (void)pair;
-	++asked;
-	return choice;
-}
-
-static void
-avc_test(void)
-{
-	controller = (struct owner){ "CAMUserPreferences", 2, {
-		{ "videoEncodingBehaviorForConfiguration:mode:desiredProResVideoMode:outputToExternalStorage:frontRearSimultaneousVideoEnabled:",
-		    "q48@0:8q16q24q32B40i44", (IMP)native_choice },
-		{ "photoEncodingBehavior", "q16@0:8", (IMP)begin }
-	} };
-	Method m = controller.methods;
-	video_avc_install();
-	CHECK(m->fn == (IMP)native_choice);
-	m->abi = "q48@0:8q16q24q32B40B44";
-	inherited = true;
-	video_avc_install();
-	CHECK(m->fn == (IMP)native_choice);
-	inherited = false;
-	video_avc_install();
-	video_avc_install();
-	choice_fn choose = (choice_fn)m->fn;
-	CHECK(choose(&controller, m->sel, 7, 1, 0, false, false) == 0);
-	CHECK(choose(&controller, m->sel, 6, 1, 0, false, false) == 0);
-	CHECK(asked == 2 && m[1].fn == (IMP)begin);
-	for (int cfg = -1; cfg < 16; ++cfg) {
-		for (int mode = 0; mode < 14; ++mode) {
-			if (mode == 1 && (cfg == 6 || cfg == 7)) continue;
-			CHECK(choose(&controller, m->sel, cfg, mode, 0, false, false) == 1);
-		}
-	}
-	CHECK(choose(&controller, m->sel, 7, 1, 1, false, false) == 1);
-	CHECK(choose(&controller, m->sel, 7, 1, 0, true, false) == 1);
-	CHECK(choose(&controller, m->sel, 7, 1, 0, false, true) == 1);
-	for (choice = -1; choice <= 3; ++choice) {
-		if (choice != 1) CHECK(choose(&controller, m->sel, 7, 1, 0, false, false) == choice);
-	}
-}
-
 static unsigned picked;
 static id
 native_pick(id self, SEL cmd, id list, long behavior)
@@ -150,32 +101,41 @@ native_pick(id self, SEL cmd, id list, long behavior)
 	return list ? (id)((CFArrayRef)list)->v[behavior] : NULL;
 }
 
-/* The codec's choice is said and not changed: every argument and the answer go through. */
+/* The codec's choice is said, and changed only when asked. */
 static void
 pick_test(void)
 {
-	static const struct list both = { 2, { "avc1", "hvc1" } }, many = { 6, { "a", "b", "c", "d", "e", "f" } }, none = { 0, { NULL } };
+	static const struct list both = { 2, { "avc1", "hvc1" } }, many = { 6, { "a", "b", "c", "d", "e", "f" } }, none = { 0, { NULL } },
+	    large = { 2, { "jpeg", "hvc1" } };
 	controller = (struct owner){ "CAMCaptureEncodingUtilities", 1, {
 		{ "selectVideoCodecFromAvailableCodecs:withBehavior:", "@32@0:8@16i24", (IMP)native_pick }
 	} };
 	Method m = controller.methods;
-	video_pick_install();
+	video_pick_install(false);
 	CHECK(m->fn == (IMP)native_pick);
 	m->abi = "@32@0:8@16q24";
-	video_pick_install();
-	video_pick_install();
-	CHECK(m->fn == (IMP)video_pick);
+	video_pick_install(false);
+	video_pick_install(true);
+	CHECK(m->fn == (IMP)video_pick && !video_avc);
+	CHECK(!strcmp(line, "hakios: video app codec armed=1 avc=0\n"));
 	CHECK(video_pick(&controller, m->sel, (id)&both, 1) == (id)both.v[1] && picked == 1);
-	CHECK(!strcmp(line, "hakios: video app codec wanted=1 list=avc1,hvc1 of 2 chosen=hvc1\n"));
+	CHECK(!strcmp(line, "hakios: video app codec wanted=1->1 list=avc1,hvc1 of 2 chosen=hvc1\n"));
 	CHECK(video_pick(&controller, m->sel, (id)&many, 5) == (id)many.v[5]);
-	CHECK(!strcmp(line, "hakios: video app codec wanted=5 list=a,b,c,d of 6 chosen=f\n"));
+	CHECK(!strcmp(line, "hakios: video app codec wanted=5->5 list=a,b,c,d of 6 chosen=f\n"));
 	CHECK(video_pick(&controller, m->sel, (id)&none, 0) == NULL && video_pick(&controller, m->sel, NULL, 0) == NULL);
-	CHECK(!strcmp(line, "hakios: video app codec wanted=0 list=- of 0 chosen=-\n"));
+	CHECK(!strcmp(line, "hakios: video app codec wanted=0->0 list=- of 0 chosen=-\n"));
+	/* H.264 in HEVC's place, and only where the list has it: a large movie's has not. ProRes stays what was asked for. */
+	video_avc = true;
+	CHECK(video_pick(&controller, m->sel, (id)&both, 1) == (id)both.v[0]);
+	CHECK(!strcmp(line, "hakios: video app codec wanted=1->0 list=avc1,hvc1 of 2 chosen=avc1\n"));
+	CHECK(video_pick(&controller, m->sel, (id)&both, 0) == (id)both.v[0]);
+	CHECK(video_pick(&controller, m->sel, (id)&large, 1) == (id)large.v[1]);
+	CHECK(!strcmp(line, "hakios: video app codec wanted=1->1 list=jpeg,hvc1 of 2 chosen=hvc1\n"));
+	CHECK(video_pick(&controller, m->sel, (id)&many, 2) == (id)many.v[2] && video_pick(&controller, m->sel, NULL, 1) == NULL);
 }
 
 int main(void)
 {
-	avc_test();
 	pick_test();
 	drain_test();
 	CHECK(video_trace_option("cam_photo_trace=0 cam_video_trace=1"));

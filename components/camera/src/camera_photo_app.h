@@ -142,47 +142,16 @@ photo_jpeg_install(void)
 }
 
 #ifdef HAKIOS_IOS27
-/* 24B119 CameraUI. For ordinary 720p30 and 1080p30 movies only,
- * ask the native codec chooser for the same preference as Most
- * Compatible. It still checks the available codecs before choosing.
- * Leave the user's saved preferences and photo encoding alone. */
-typedef long (*video_choice_fn)(id, SEL, long, long, long, bool, bool);
-static video_choice_fn video_original_choice;
-
-static long
-video_choose(id self, SEL cmd, long config, long mode, long pro, bool external, bool pair)
-{
-	static unsigned logged;
-	long behavior = video_original_choice(self, cmd, config, mode, pro, external, pair);
-	if (mode != 1 || (config != 6 && config != 7) || pro || external || pair) return behavior;
-	long preference = behavior == 1 ? 0 : behavior;
-	unsigned bit = 1u << config;
-	if (!(__atomic_fetch_or(&logged, bit, __ATOMIC_RELAXED) & bit))
-		say("hakios: video app avc mode=%ld config=%ld behavior=%ld->%ld\n",
-		    mode, config, behavior, preference);
-	return preference;
-}
-
-static void
-video_avc_install(void)
-{
-	if (video_original_choice) return;
-	Method m = photo_method(objc_getClass("CAMUserPreferences"), sel_registerName(
-	    "videoEncodingBehaviorForConfiguration:mode:desiredProResVideoMode:outputToExternalStorage:"
-	    "frontRearSimultaneousVideoEnabled:"), "q48@0:8q16q24q32B40B44");
-	if (!m || !(video_original_choice = (video_choice_fn)method_getImplementation(m))) {
-		say("hakios: video app avc preference unavailable\n");
-		return;
-	}
-	method_setImplementation(m, (IMP)video_choose);
-	say("hakios: video app avc armed=1\n");
-}
-
-/* 24B119 CameraUI: the start of a recording asks this class method for the
- * codec: the wanted one if the movie output's list has it, else the list's
- * first. Say what it was given and what it chose; change nothing. */
+/* 24B119 CameraUI: the start of a recording (CAMStartVideoRecordingCommand)
+ * asks this class method for the codec: 0 is H.264, 1 HEVC, 2 ProRes, and one
+ * the movie output's list does not have becomes the list's first. With
+ * cam_video_avc=1 H.264 is asked for in HEVC's place, as Most Compatible in
+ * Settings does, where the list has it. The preference itself is no use here:
+ * the recording takes the graph's answer, made before (vid4: wanted=1 although
+ * videoEncodingBehaviorForConfiguration: had given 0). */
 typedef id (*video_pick_fn)(id, SEL, id, long);
 static video_pick_fn video_original_pick;
+static bool video_avc;
 
 static const char *
 video_codec_name(id codec, char out[24])
@@ -193,23 +162,27 @@ video_codec_name(id codec, char out[24])
 static id
 video_pick(id self, SEL cmd, id available, long behavior)
 {
-	id chosen = video_original_pick(self, cmd, available, behavior);
 	char list[96] = "", name[24];
-	long count = available ? CFArrayGetCount((CFArrayRef)available) : 0;
+	long count = available ? CFArrayGetCount((CFArrayRef)available) : 0, wanted = behavior;
+	for (long i = 0; video_avc && behavior == 1 && i < count; ++i) {
+		if (!strcmp(video_codec_name((id)CFArrayGetValueAtIndex((CFArrayRef)available, i), name), "avc1")) wanted = 0;
+	}
+	id chosen = video_original_pick(self, cmd, available, wanted);
 	for (long i = 0; i < count && i < 4; ++i) {
 		size_t used = strlen(list);
 		snprintf(list + used, sizeof(list) - used, "%s%s", i ? "," : "",
 		    video_codec_name((id)CFArrayGetValueAtIndex((CFArrayRef)available, i), name));
 	}
-	say("hakios: video app codec wanted=%ld list=%s of %ld chosen=%s\n", behavior, *list ? list : "-", count,
+	say("hakios: video app codec wanted=%ld->%ld list=%s of %ld chosen=%s\n", behavior, wanted, *list ? list : "-", count,
 	    video_codec_name(chosen, name));
 	return chosen;
 }
 
 static void
-video_pick_install(void)
+video_pick_install(bool avc)
 {
 	if (video_original_pick) return;
+	video_avc = avc;
 	Method m = class_getClassMethod(objc_getClass("CAMCaptureEncodingUtilities"),
 	    sel_registerName("selectVideoCodecFromAvailableCodecs:withBehavior:"));
 	const char *abi = m ? method_getTypeEncoding(m) : NULL;
@@ -218,6 +191,7 @@ video_pick_install(void)
 		return;
 	}
 	method_setImplementation(m, (IMP)video_pick);
+	say("hakios: video app codec armed=1 avc=%d\n", avc);
 }
 
 /* 24B119: CAMCaptureMovieFileOutput forwards this final notification
