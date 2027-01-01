@@ -341,6 +341,10 @@ static TUNABLE(uint32_t, gVsyncLock, "fb_vsync_lock", 0);
 /* Boot-arg fb_health=1 (K40, off by default) reports TOP0 status OR, underruns, passive MISR comparisons, DSI0
  * errors and MDP busy/write pointer times every 5 s, clearing only TOP0 bit 26. */
 static TUNABLE(uint32_t, gFbHealth, "fb_health", 0);
+/* Boot-arg fb_60_after=N (K40 test only, off by default) tries panel 60 Hz once N seconds
+ * (10 to 3600) after display service startup at verified 120 Hz, keeping 400 MHz MDP,
+ * the published mode and GPU policy unchanged, without HWC or phase lock. */
+static TUNABLE(uint32_t, gCompare60, "fb_60_after", 0);
 static uint32_t gTimeInfo;
 /* Boot-arg fb_color_trace=1 on alioth logs backboardd colour request shapes and changes without programming the display. */
 static TUNABLE(uint32_t, gFBColorTrace, "fb_color_trace", 0);
@@ -419,6 +423,7 @@ extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_alioth_flip_ready(void);
 extern "C" bool hakios_alioth_fast_requested(void);
 extern "C" bool hakios_alioth_fast_start(void);
+extern "C" uint32_t hakios_alioth_compare60(uint32_t *, uint64_t *);
 extern "C" uint32_t hakios_alioth_period_us(void);
 extern "C" void hakios_alioth_panel_quiesce(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
@@ -713,6 +718,10 @@ public:
 	thread_call_t fHealthCall;
 	uint64_t fHealthNext;
 	bool fHealthStop;
+	uint64_t fCompareAt;
+	uint32_t fComparePeriod;
+	bool fCompareStop;
+	void compare60(void);
 	void healthStart(void);
 	void healthTick(void);
 	static void healthFired(thread_call_param_t self, thread_call_param_t unused);
@@ -1274,6 +1283,17 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gHwc && fFlush.alioth && !gUbwc) hwcStart();
 	setName("disp0");
 	startReporting();
+	if (gCompare60) {
+		if (gCompare60 >= 10 && gCompare60 <= 3600 && fFlush.alioth && gAliothFast &&
+		    fFlipCount == 2 && fFlipLock && fScanoutOK && fWaitSlots == 4 && !gHwc && !fPhaseActive &&
+		    !fRecBase && !fDiff && gAliothNative == 1 && fGuard == 2) {
+			fCompareAt = micros(mach_absolute_time()) + gCompare60 * 1000000ull;
+			IOLog("alioth-panel: compare60 armed after=%u s, panel only, MDP400 published=120\n", gCompare60);
+		} else {
+			IOLog("alioth-panel: compare60 refused after=%u fast=%u phase=%u hwc=%u\n",
+			    gCompare60, (unsigned)gAliothFast, (unsigned)fPhaseActive, gHwc);
+		}
+	}
 	healthStart();
 	registerService();
 	return true;
@@ -1708,9 +1728,18 @@ IOMobileFramebuffer::healthTick(void)
 	} else if (IOLockTryLock(fFlipLock)) {
 		if (!fFlipQuiescing && fFlipCount && !__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE) &&
 		    hakios_display_scan(&frame, &line)) {
+			if (fComparePeriod && fComparePeriod != fHealthPeriod) {
+				/* The switch held fFlipLock. Never join two rates into
+				 * one pulse, one error window or one MISR comparison. */
+				fHealthPeriod = fComparePeriod;
+				fLink.valid = h.active = false;
+				h.top_or = h.enable_or = 0;
+				bzero(&w, sizeof(w));
+				fHealthNext = now + 5000000;
+			}
+			const bool fresh = !h.active || h.frame != frame;
 			/* Same live-clock predicate as k11a_live after the board's
 			 * scan check. Bound sampling skew under preemption. */
-			const bool fresh = !h.active || h.frame != frame;
 			if (fHealthDsi && fHealthCc && fHealthCc[0x3000/4] != ~0u &&
 			    (fHealthCc[0x200c/4] & 0x80000001u) == 1 &&
 			    fHealthDsi[0] == 0x20040000 && fHealthDsi[1] == 0x1f5) {
@@ -2107,6 +2136,34 @@ IOMobileFramebuffer::flipSettle(void)
 		}
 	}
 	fFlipChecks++;
+}
+
+/* The presenter is the only issuer. Run once between a confirmed
+ * latch and the next shadow write. Neither retire the held surface
+ * nor change the scanout layout. On an uncertain transition keep
+ * the front held and drop subsequent swaps until normal teardown. */
+void
+IOMobileFramebuffer::compare60(void)
+{
+	fCompareAt = 0;
+	IOLockLock(fFlipLock);
+	hakios_dsi_fifo_take();
+	const bool ready = !__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE) && !fFlipQuiescing &&
+	    fFlipCount == 2 && fScanoutOK && fAliothLatched && !fPendingSurface &&
+	    fPending == FLIP_NONE && !fPendingUpper && !fFrontUpper && !fUbwcStop &&
+	    !hakios_alioth_dark();
+	uint32_t sent = 0;
+	uint64_t elapsed = 0;
+	uint32_t period = ready ? hakios_alioth_compare60(&sent, &elapsed) : 0;
+	if (period == ~0u) {
+		fCompareStop = true;
+		__atomic_store_n(&fHealthStop, true, __ATOMIC_RELEASE);
+	} else fComparePeriod = period;
+	hakios_dsi_fifo_give();
+	IOLockUnlock(fFlipLock);
+	IOLog("alioth-panel: compare60 %s idle_lit=%u transfers=%u elapsed_us=%llu ref_us=%u\n",
+	    period == ~0u ? "STOP" : period ? "verified" : "refused",
+	    (unsigned)ready, sent, elapsed, fComparePeriod);
 }
 
 /* The buffer the next frame is drawn into: not the one on the panel (flipSettle first). With the lock held. */
@@ -3596,7 +3653,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	const uint32_t firstFence = trace ? __atomic_load_n(&surfaces[0]->drawn, __ATOMIC_ACQUIRE) : 0;
 	uint32_t seeds[SWAP_LAYERS] = {};
 	uint32_t priorPair[2] = {};
-	if (fUbwcStop || fHwc.quarantine) {
+	if (fCompareStop || fUbwcStop || fHwc.quarantine) {
 		discardSwap(began);
 		return false;
 	}
@@ -3854,7 +3911,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fb_try_direct(fGraphics, fFlipCount, fUbwc.saved, fAliothLatched,
 	    surfaces[0] && surfaces[0]->ubwcOwner, stamps[0].fence, fFlipQuiescing)) {
 		flipSettle();
-		if (fUbwcStop || fHwc.quarantine) {
+		if (fCompareAt && micros(mach_absolute_time()) >= fCompareAt) compare60();
+		if (fCompareStop || fUbwcStop || fHwc.quarantine) {
 			return discardLocked();
 		}
 		if (fFlipCount != 0) {

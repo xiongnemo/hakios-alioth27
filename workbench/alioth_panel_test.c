@@ -904,12 +904,59 @@ audit_strobe(void)
 	return 0;
 }
 
+/* Only a live, already verified K11A route may change. Current scanout
+ * can be compressed. Never reprogram its pipe, drop its lease or change
+ * the MDP clock while showing the second arm of the comparison. */
+static void
+live_compare(void)
+{
+	reset();
+	assert(!alioth_panel_compare60(&p) && !writes);
+	assert(start());
+	unsigned before = writes;
+	ctl[0x18 / 4] = 1;
+	assert(!alioth_panel_compare60(&p) && writes == before && p.active);
+	ctl[0x18 / 4] = 0;
+	*reg(DSI + 8) = 2;
+	assert(!alioth_panel_compare60(&p) && writes == before && p.active);
+	*reg(DSI + 8) = 0;
+	*reg(DSI + K11A_INT) |= 1u << 24;
+	assert(!alioth_panel_compare60(&p) && writes == before && p.active);
+	*reg(DSI + K11A_INT) &= ~(1u << 24);
+	vig[5] = 0xa0000000;
+	vig[12] = 42;
+	assert(alioth_panel_compare60(&p) == p.before.period_us);
+	assert(!p.active && p.pending && p.voted && !p.panel_changed && !p.fifo_dirty);
+	assert(latched_mdp == K11A_MDP400 && measurements == 4 && votes == 1);
+	assert(vig[5] == 0xa0000000 && vig[12] == 42 && packets == 14 && sent[7] == 0x60);
+	assert(*reg(INTF+0x288) == K11A_SYNC60 && p.restored.sent == 4);
+	before = writes;
+	assert(!alioth_panel_compare60(&p) && before == writes);
+	assert(try_exit() && packets == 14 && latched_mdp == K11A_MDP300);
+	for (unsigned i=0; i<9; ++i) {
+		reset();
+		assert(start());
+		if (i==7) ignored = INTF+0x288;
+		else if (i==8) no_frames = true;
+		else fail_at = 8+i;
+		assert(alioth_panel_compare60(&p) == ~0u && !p.active);
+		assert(p.pending && p.panel_changed && latched_mdp == K11A_MDP400);
+		before = writes;
+		assert(!alioth_panel_compare60(&p) && before == writes);
+		ignored = fail_at = 0;
+		no_frames = false;
+		assert(try_exit() && latched_mdp == K11A_MDP300);
+	}
+	puts("alioth_panel_test: live 120 to 60, seven command faults, no progress and exit");
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "--audit-strobe")) return audit_strobe();
 	if (argc != 1) return 2;
 	guards();
+	live_compare();
 	bw_checks();
 	normal(false);
 	normal(true);
