@@ -4789,6 +4789,16 @@ static uint32_t gpu_timed;              /* ... of the last whose times have been
 static uint64_t dvfs_ticks;             /* command processor ticks, never reset by a statistics reader */
 static uint32_t dvfs_last_hz;
 static bool dvfs_armed, dvfs_blocked;
+/* Last confirmed frequency only. Do not start a debug mux measurement
+ * from a display timer before the governor is armed. */
+uint32_t hakios_health_gpu(void);
+uint32_t
+hakios_health_gpu(void)
+{
+	return __atomic_load_n(&dvfs_armed, __ATOMIC_ACQUIRE) ?
+	    (__atomic_load_n(&dvfs_last_hz, __ATOMIC_ACQUIRE) + 500000) / 1000000 : 0;
+}
+
 static void alioth_runtime_fault(void);
 static bool alioth_frame_enabled, alioth_frame_log, alioth_panel_fast;
 static void alioth_frame_done(uint32_t fence, uint64_t ticks);

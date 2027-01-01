@@ -1139,9 +1139,83 @@ test_flip_timeout(void)
 	assert(fb_flip_check(false, true, 0) == FB_FLIP_IDLE);
 }
 
+#include "../drivers/iokit/MiniIOHealth.h"
+static unsigned
+test_sample(struct fb_health *h, uint32_t *top, uint32_t *intf, uint32_t *lm, uint32_t f,
+    struct fb_health_key k, bool quiet)
+{
+	intf[0xac/4] = f;
+	return fb_health_sample(h,top,intf,lm,f,k,quiet);
+}
+/* DPU 6, INTF1. An unrelated pending bit must never be acknowledged. */
+static void
+test_health(void)
+{
+	uint32_t top[1024] = {0}, intf[512] = {0}, lm[1024] = {0};
+	const uint32_t ur = 1u << 26, vs = 1u << 27;
+	const uint32_t enabled = 0x80000301u;
+	const uint32_t ih = enabled | (1u<<24);
+	top[0x14/4] = vs | ur;
+	struct fb_health h = {0};
+	struct fb_health_key k = {1, 7, 5, 4, 9};
+	assert(!test_sample(&h, top, intf, lm, 1, k, true));
+	assert(top[0x18/4] == ur && h.previous == 1 && h.under == 0 && h.unavailable == 1);
+	top[6] = 0;
+	assert(!test_sample(&h, top, intf, lm, 1, k, true) && !top[6]);
+	assert(test_sample(&h, top, intf, lm, 2, k, true) == FB_HEALTH_UNDER);
+	assert(top[6] == ur && h.under == 1);
+	top[6] = 0;
+	top[5] = vs;
+	intf[0x180/4] = ih;
+	lm[0x310/4] = enabled;
+	intf[0x184/4] = 0;
+	for (unsigned i = 3; i < 6; i++) {
+		lm[0x314/4] = i;
+		assert(!test_sample(&h, top, intf, lm, i, k, true));
+	}
+	assert(h.source == 1 && h.compared == 1 && h.changed == 0 && top[6] == 0);
+	intf[0x184/4] = 7;
+	assert(test_sample(&h, top, intf, lm, 6, k, true) == FB_HEALTH_CHANGE);
+	assert(h.compared == 2 && h.changed == 1);
+	for (unsigned i = 7; i <= 13; i++) {
+		if (i == 7) k.latch++;
+		if (i == 8) k.writer++;
+		if (i == 9) k.seed++;
+		if (i == 10) k.sid++;
+		if (i == 11) k.swap++;
+		intf[0x184/4]++;
+		assert(!test_sample(&h, top, intf, lm, i, k, i < 12));
+		assert(h.consecutive == (i < 12 ? 1u : 0u));
+	}
+	assert(h.compared == 2 && !top[6]);
+	intf[0x180/4] = ih & ~(1u<<9);
+	for (unsigned i = 14; i <= 16; i++)
+		assert(!test_sample(&h, top, intf, lm, i, k, true));
+	assert(h.source == 2 && h.compared == 3);
+	lm[0x314/4]++;
+	assert(test_sample(&h, top, intf, lm, 17, k, true) == FB_HEALTH_CHANGE);
+	lm[0x310/4] = enabled + 1; /* two-frame CRC */
+	assert(!test_sample(&h, top, intf, lm, 20, k, true));
+	assert(h.missed == 2 && h.source == 0 && h.changed == 2 && h.unavailable == 3);
+	assert(!fb_health_misr(ih & ~(1u<<31),true) && !fb_health_misr(enabled,true));
+	assert(!fb_health_misr(ih & ~(1u<<8),true) && !fb_health_misr(ih | 1024,true));
+	assert(!fb_health_misr(0xffffffff,true));
+	assert(top[5] == vs && !top[6] && intf[0x180/4] == (ih & ~(1u<<9)) && lm[0x310/4] == enabled+1);
+	intf[0xac/4] = 22;
+	assert(!fb_health_sample(&h,top,intf,lm,21,k,true) && h.raced == 1);
+	h.frame = ~0u;
+	assert(!test_sample(&h,top,intf,lm,0,k,true) && h.missed == 2);
+	top[5] = ~0u;
+	assert(!test_sample(&h,top,intf,lm,1,k,true) && !top[6] && h.invalid == 1);
+	h.active = false; /* after dark: do not date a pending error */
+	top[5] = ur;
+	assert(!test_sample(&h,top,intf,lm,455,k,true) && h.previous == 2 && h.under == 1);
+}
+
 int
 main(void)
 {
+	test_health();
 	test_flip_timeout();
 	test_ubwc_first_frame();
 	test_ubwc_auto();

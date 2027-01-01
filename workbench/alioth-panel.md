@@ -5,6 +5,30 @@ on the host. The clock, command database, RPMh, DSI, counters and elapsed time c
 No device is connected. A successful run checks driver decisions under these inputs. It cannot
 verify a physical clock rate, panel identity, visible image, power or thermal behaviour.
 
+## Optional multimedia bandwidth trial
+
+On alioth with `fb_bw=1`, the 120 Hz path asks for MM0 and MM1 after
+verifying the 60 Hz and 300 MHz baseline, before the MMCX request.
+The default is off. No survey or standalone meter run sends the request.
+The SM8250 bus topology places MDP0/1 on MM1 and the shared high-frequency
+outlet on MM0. This experiment leaves the existing DDR votes alone.
+
+The driver logs each BCM address, unit, width and VCD. Both 14-bit fields
+are 16383. ACTIVE1 sends one request in VCD order, committing only
+the last command of each domain. An acknowledged vote remains through
+panel rollback and loader exit until reset. The previous APPS vote is
+unknown. Elevated power and temperature can persist after returning to
+60 Hz. The model verifies the commands and their lifetime only.
+
+If a resource is absent, aliased or lacks bandwidth data, the driver
+sends nothing and stays at 60 Hz. A timeout leaves the vote unknown,
+with ACTIVE1 isolated and no mode change or retry. Both commands must
+complete before freeing the slot for MMCX. ACTIVE0 remains with DDR.
+The tests drop each of the 18 writes, inject a late reply, invalid IRQ,
+stale completion and partial response. The log distinguishes a timeout
+case from acknowledgment. The tests also check the disabled option,
+shared and separate VCDs, repeated calls and failure after acknowledgment.
+
 ## Running the tests
 
 The regression checks run in `workbench/run.sh`. To run this test alone, from the repository root

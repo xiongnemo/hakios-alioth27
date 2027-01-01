@@ -142,6 +142,16 @@ ddr_slots(void)
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static bool ddr_voted;
+/* Last acknowledged matched MC0/SH0 request. Zero also denotes unknown.
+ * Never ask RPMh from the display observer. */
+static uint32_t health_vote;
+uint32_t hakios_health_ddr(void);
+uint32_t
+hakios_health_ddr(void)
+{
+	return __atomic_load_n(&health_vote, __ATOMIC_ACQUIRE);
+}
+
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void hakios_rpmh_lock(void);
@@ -161,7 +171,10 @@ cmd_db_address(const char *name)
 static const char *
 ddr_rpmh_send(const uint32_t *address, const uint32_t *data, unsigned count)
 {
+	__atomic_store_n(&health_vote, 0, __ATOMIC_RELEASE);
 	const char *problem = hakios_rpmh_send_rsc(ddr_rsc, hakios_board()->rpmh.tcs_offset, address, data, count);
+	if (!problem && count >= 2 && address[0] == ddr_mc0 && address[1] == ddr_sh0 && data[0] == data[1])
+		__atomic_store_n(&health_vote, data[0] & 0x3fff, __ATOMIC_RELEASE);
 
 	if (problem != NULL) {
 		tell("ddr: RPMh: %s\n", problem);

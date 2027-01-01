@@ -359,6 +359,21 @@ SYSCTL_UINT(_hw_thermal, OID_AUTO, most, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATI
 /* Publish only fully initialized mappings. As with the thermal log, no
  * vote, governor lock or TSENS transaction is needed for these reads. */
 static bool mhz_ready;
+/* The caller supplies zeroes. EPSS requests and caps, never switch a
+ * debug clock or wait for the governor on a display event. */
+void hakios_health_cpu(struct hakios_cpu_mhz_v1 *);
+void
+hakios_health_cpu(struct hakios_cpu_mhz_v1 *out)
+{
+	if (!__atomic_load_n(&mhz_ready, __ATOMIC_ACQUIRE) || groups > HAKIOS_MHZ_GROUPS) return;
+	out->groups = groups;
+	for (unsigned d = 0; d < groups; ++d) {
+		uint32_t row = rd(epss[d] + layout->perf_state);
+		out->asked[d] = row < CPUFREQ_HW_ROWS ? row_mhz(d, row) : 0;
+		out->limit[d] = limit_mhz(d);
+	}
+}
+
 static int
 sysctl_cpu_mhz_v1 SYSCTL_HANDLER_ARGS
 {

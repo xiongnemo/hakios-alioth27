@@ -66,6 +66,10 @@ enum packet_fault { MISSING_COMPLETION, CLOCK_LOST, DMA_BUSY, FOREIGN_IRQ };
 static enum packet_fault fault;
 static bool exiting, latch_irq, slot_contended, frame_changed, fail_fast_period, fail_fast_te;
 static unsigned tcs_writes, drop_tcs_write;
+extern char log_text[];
+static unsigned bw_votes;
+static bool bw_timeout, bw_partial, bw_irq_invalid;
+static uint32_t bw_addr[2], bw_data[2];
 static uint32_t latched_mdp;     /* separate the applied clock from the configuration register */
 
 static vm_offset_t
@@ -164,6 +168,10 @@ hakios_test_rd(vm_offset_t a)
 	if (a == SLOT + TCS_STATUS && rpmh_seen && !timeout_vote && !--rpmh_seen) {
 		*reg(a) = 1;
 		*reg(SLOT + K11A_CMD_STATUS) = 0x10101;
+		if (*reg(SLOT + TCS_CMD_ENABLE) == 3) {
+			*reg(SLOT + K11A_CMD_STATUS + 20) = bw_partial ? 0x100 : 0x10101;
+			if (bw_irq_invalid) *reg(TCS + TCS_IRQ_STATUS) = ~0u;
+		}
 		if (latch_irq) *reg(TCS + TCS_IRQ_STATUS) |= 2;
 	}
 	return *reg(a);
@@ -218,7 +226,8 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 	}
 	if (a == ignored || meter_write(a, v)) return;
 	if (a >= RSC) {
-		assert(!exiting && locked && (a == TCS || a == TCS + 8 || (a >= SLOT && a < SLOT + 0x40)));
+		/* Nothing in ACTIVE0, even if ACTIVE1 times out. Shared IRQ bit 1 only. */
+		assert(!exiting && locked && (a == TCS || a == TCS + 8 || (a >= SLOT && a < SLOT + 0x50)));
 		if (++tcs_writes == drop_tcs_write) return;
 		if (slot_contended && tcs_writes == 1) *reg(TCS + TCS_IRQ_STATUS) |= 1;
 		if (a == TCS + 8) {
@@ -226,7 +235,19 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 			*reg(TCS + 4) &= ~v;
 			return;
 		}
-		if (a == SLOT + TCS_CONTROL && (v & TCS_CONTROL_TRIGGER)) {
+		if (a == SLOT + TCS_CONTROL && (v & TCS_CONTROL_TRIGGER) && *reg(SLOT + TCS_CMD_ENABLE) == 3) {
+			assert(!bw_votes++ && !votes && !packets && measurements == 2 && !(*reg(TCS) & 2));
+			assert(*reg(SLOT + TCS_WAIT_FOR_COMPLETION) == 3);
+			for (unsigned i = 0; i < 2; ++i) {
+				assert(*reg(SLOT + TCS_CMD_MSGID(i)) == 0x10108);
+				bw_addr[i] = *reg(SLOT + TCS_CMD_ADDR(i));
+				bw_data[i] = *reg(SLOT + TCS_CMD_DATA(i));
+			}
+			if (!stale_vote) {
+				*reg(SLOT + TCS_STATUS) = 0;
+				rpmh_seen = bw_timeout ? 0 : 2;
+			}
+		} else if (a == SLOT + TCS_CONTROL && (v & TCS_CONTROL_TRIGGER)) {
 			assert(!votes++ && *reg(SLOT + TCS_CMD_MSGID(0)) == 0x10108);
 			first_addr = *reg(SLOT + TCS_CMD_ADDR(0));
 			first_data = *reg(SLOT + TCS_CMD_DATA(0));
@@ -299,7 +320,8 @@ reset(void)
 	p = (struct alioth_panel){0};
 	fault = MISSING_COMPLETION;
 	exiting = latch_irq = slot_contended = frame_changed = fail_fast_period = fail_fast_te = false;
-	tcs_writes = drop_tcs_write = 0;
+	tcs_writes = drop_tcs_write = bw_votes = 0;
+	bw_timeout = bw_partial = bw_irq_invalid = false;
 	latched_mdp = K11A_MDP300;
 	meter_writes = drop_meter = measurements = fail_meter = fake_rate = 0;
 	stale_done = fixed_count = wrong_route = false;
@@ -356,6 +378,112 @@ reset(void)
 }
 
 static bool start(void) { return alioth_panel_start(&p, &sample_board, &display, 120, true); }
+
+/* Synthetic BCM addresses and auxiliary data. Place the second VCD first
+ * to catch sorting and then repeat with a shared VCD to check commit. */
+static struct cmd_db_entry *
+bw_setup(void)
+{
+	reset();
+	boot_args = "fb_bw=1";
+	*reg(TCS + TCS_CONTROL) = TCS_CONTROL_ENABLE;
+	*reg(SLOT + K11A_CMD_STATUS + 20) = 0x10101;
+	struct cmd_db_header *hdr = (struct cmd_db_header *)db;
+	hdr->slave[1] = (struct cmd_db_slave){ .id = CMD_DB_BCM, .count = 2, .header_offset = 64, .data_offset = 112 };
+	struct cmd_db_entry *e = (struct cmd_db_entry *)(hdr->data + 64);
+	e[0] = (struct cmd_db_entry){ .id = "MM0", .address = 0x50040, .length = 8 };
+	e[1] = (struct cmd_db_entry){ .id = "MM1", .address = 0x50044, .length = 8, .offset = 8 };
+	const uint8_t aux[16] = { 0x40, 0x42, 0x0f, 0, 32, 0, 4, 0, 0x40, 0x42, 0x0f, 0, 16, 0, 3, 0 };
+	memcpy(hdr->data + 112, aux, sizeof(aux));
+	return e;
+}
+
+static void
+bw_checks(void)
+{
+	bw_setup();
+	assert(start() && bw_votes == 1 && votes == 1 && !locked);
+	assert(strstr(log_text, "MM0 address=0x50040 unit=1000000 width=32 vcd=4"));
+	assert(strstr(log_text, "MM1 address=0x50044 unit=1000000 width=16 vcd=3"));
+	assert(strstr(log_text, "MM0 MM1 X=Y=16383 acknowledged, held until reset"));
+	assert(bw_addr[0] == 0x50044 && bw_addr[1] == 0x50040);
+	assert(*reg(TCS + TCS_CONTROL) == TCS_CONTROL_ENABLE && !*reg(TCS + TCS_CMD_ENABLE));
+	assert(bw_data[0] == 0x6fffffff && bw_data[1] == 0x6fffffff && *reg(TCS) == 7);
+	assert(!start() && alioth_panel_restore(&p) && bw_votes == 1);
+	assert(!start() && bw_votes == 1);
+
+	bw_setup();
+	struct cmd_db_header *hdr = (struct cmd_db_header *)db;
+	hdr->data[112 + 6] = 3;
+	assert(start() && bw_votes == 1 && bw_addr[0] == 0x50040 && bw_addr[1] == 0x50044);
+	assert(bw_data[0] == 0x2fffffff && bw_data[1] == 0x6fffffff);
+	assert(alioth_panel_restore(&p) && bw_votes == 1);
+
+	bw_setup(); boot_args = "fb_bw=0"; assert(start() && !bw_votes);
+	bw_setup(); boot_args = "fb_bw=2"; assert(start() && !bw_votes);
+	bw_setup(); assert(!alioth_panel_start(&p, &sample_board, &display, 1, false) && !bw_votes && !writes);
+	bw_setup(); fail_meter = 1; assert(!start() && !bw_votes && !votes);
+	bw_setup(); struct hakios_board other = sample_board;
+	other.name = "other";
+	assert(!alioth_panel_start(&p, &other, &display, 120, true) && !bw_votes && !writes);
+	for (unsigned fault = 0; fault < 14; ++fault) {
+		struct cmd_db_entry *e = bw_setup();
+		switch (fault) {
+		case 0: e[0].id[0] = 'X'; break;
+		case 1: e[1].id[0] = 'X'; break;
+		case 2: hdr->slave[1].id = CMD_DB_VRM; break;
+		case 3: e[0].length = 6; break;
+		case 4: memset(hdr->data + 112, 0, 4); break;
+		case 5: hdr->data[120 + 4] = 0; break;
+		case 6: e[0].address = e[1].address; break;
+		case 7: e[0].address = 0; break;
+		case 8: hdr->data[120 + 4] = 1; break;
+		case 9: memset(hdr->data + 112, 0, 4); hdr->data[112] = 1; break;
+		case 10: e[0].address = 0x30080; break;
+		case 11: e[0].address |= 1; break;
+		case 12: case 13:
+			hdr->slave[2] = (struct cmd_db_slave){ .id = fault == 13 ? CMD_DB_VRM : CMD_DB_BCM, .count = 1, .header_offset = 128 };
+			memcpy(hdr->data + 128, e, sizeof(*e));
+			break;
+		}
+		assert(!start() && !bw_votes && !votes && !tcs_writes && !packets && !locked && !p.pending);
+		assert(!start() && !bw_votes);
+	}
+	/* Keep a stalled or ambiguous pair entirely isolated. A late reply
+	 * cannot release it, send MMCX or start panel timing changes. */
+	for (unsigned fault = 0; fault < 4; ++fault) {
+		bw_setup();
+		bw_timeout = fault == 0;
+		stale_vote = fault == 1;
+		bw_irq_invalid = fault == 2;
+		bw_partial = latch_irq = fault == 3;
+		assert(!start() && p.quarantined && bw_votes == 1 && !votes && !locked && !packets);
+		assert(strstr(log_text, "fb_bw timeout, vote unknown") && strstr(log_text, "no retry"));
+		assert(strstr(p.error, "unknown") && !p.pending && latched_mdp == K11A_MDP300);
+		assert(*reg(TCS) == 5 && !*reg(TCS + TCS_CMD_ENABLE) && *reg(TCS + TCS_CONTROL) == TCS_CONTROL_ENABLE);
+		assert(*reg(SLOT + TCS_CMD_ENABLE) == 3 && *reg(SLOT + TCS_WAIT_FOR_COMPLETION) == 3);
+		unsigned previous = writes;
+		*reg(SLOT + TCS_STATUS) = 1;
+		*reg(TCS + TCS_IRQ_STATUS) |= 2;
+		assert(!start() && alioth_panel_restore(&p) && bw_votes == 1 && !votes && writes == previous);
+	}
+	for (unsigned n = 1; n <= 18; ++n) {
+		bw_setup();
+		latch_irq = true;
+		*reg(TCS + TCS_IRQ_STATUS) = 4;
+		if (n == 14) *reg(SLOT + TCS_CONTROL) = 0;
+		drop_tcs_write = n;
+		assert(!start() && !locked && !votes && !packets && !p.pending && p.quarantined);
+		assert(tcs_writes == n && bw_votes == (n > 12) && !p.voted);
+		assert((*reg(TCS + TCS_IRQ_STATUS) & 4) && *reg(TCS + TCS_CONTROL) == TCS_CONTROL_ENABLE);
+		unsigned previous = writes;
+		assert(!start() && alioth_panel_restore(&p) && writes == previous);
+	}
+	bw_setup(); no_fast = true;
+	assert(!start() && bw_votes == 1 && votes == 1 && !p.pending && !p.active);
+	assert(!start() && bw_votes == 1);
+	puts("alioth_panel_test: MM0/MM1 checked, including commit grouping, invalid resources, timeout and no release");
+}
 
 static void
 normal(bool counter)
@@ -782,6 +910,7 @@ main(int argc, char **argv)
 	if (argc == 2 && !strcmp(argv[1], "--audit-strobe")) return audit_strobe();
 	if (argc != 1) return 2;
 	guards();
+	bw_checks();
 	normal(false);
 	normal(true);
 	failures();
