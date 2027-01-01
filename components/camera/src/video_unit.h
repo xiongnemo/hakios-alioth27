@@ -17,7 +17,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#include "video.h"
+#include "../../../include/board/video.h"
 
 /* ---- what it writes ---- */
 

@@ -594,6 +594,10 @@ register_hevc_encoder(void)
 	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
 }
 
+#ifdef HAKIOS_IOS27
+void hakios_video_unit_register(void);
+#endif
+
 static bool
 replace_class_method(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
 {
@@ -671,6 +675,9 @@ camera_init(void)
 	    (IMP)no_prewarm, NULL);
 	preview_path();
 	register_hevc_encoder();
+#ifdef HAKIOS_IOS27
+	hakios_video_unit_register();   /* (after the software one, and preferred to it: components/camera/src/video_encoder.c) */
+#endif
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 
