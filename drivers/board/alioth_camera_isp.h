@@ -121,6 +121,44 @@ static const uint16_t kona_branches[] = {
 	0xc0f4, 0xc040, 0xc018, 0xc034, 0xc03c, 0x603c, 0x6038, 0xc11c, 0xc114, 0xc044, 0xb02c, 0xb030
 };
 
+/* The CSI PHY the sensor is wired to and its data lanes. The tables above have the
+ * main module's, PHY1. PHYn's timer root and two branches are at 0x20 n from PHY0's
+ * (camcc-sm8250.c), as 16.5's clocks_up() has them. */
+static unsigned kona_phy = 1, kona_lanes = 4;
+
+static inline uint32_t
+kona_root_at(unsigned i)
+{
+	return i == 3 ? 0x6000 + 0x20 * kona_phy : kona_rcgs[i].cmd;
+}
+
+static inline uint32_t
+kona_branch_at(unsigned i)
+{
+	return i == 5 ? 0x601c + 0x20 * kona_phy : i == 6 ? 0x6018 + 0x20 * kona_phy : kona_branches[i];
+}
+
+static inline uint32_t
+kona_lane_order(void)
+{
+	return kona_lanes == 4 ? 0x3210 : 0x10;
+}
+
+/* Another module's receiver, while nothing of this one's runs. Only the four pairs the phone is wired with. */
+static bool
+kona_receiver(unsigned phy, unsigned lanes)
+{
+	static const uint8_t wired[][2] = { { 1, 4 }, { 4, 4 }, { 2, 4 }, { 0, 2 } };
+	if (kona_clk.saved || csid_running || ife_running || tpg_running) return false;
+	for (unsigned i = 0; i < 4; i++) {
+		if (wired[i][0] != phy || wired[i][1] != lanes) continue;
+		kona_phy = phy;
+		kona_lanes = lanes;
+		return true;
+	}
+	return false;
+}
+
 static bool
 kona_idle(void)
 {
@@ -182,7 +220,7 @@ kona_pll0_up(void)
 static bool
 kona_rcg(unsigned i, uint32_t value)
 {
-	uint32_t cmd = kona_rcgs[i].cmd;
+	uint32_t cmd = kona_root_at(i);
 	/* In particular, don't replace an RCG configuration while a
 	 * timed-out update still owns it on the way back. */
 	if (!wait_bits(cmd, 1, 0, 500) || !camcc_any(cmd + 4, value, 0x371f)) return false;
@@ -197,12 +235,12 @@ kona_clocks_up(void)
 	kona_clk.mode = rd(camcc + PLL_MODE);
 	if ((kona_clk.mode & ((1u << 31) | (1u << 20) | 1)) || rd(camcc + PLL_OPMODE)) return false;
 	for (unsigned i = 0; i < 12; i++) {
-		kona_clk.cb[i] = rd((i < 10 ? camcc : gcc) + kona_branches[i]);
+		kona_clk.cb[i] = rd((i < 10 ? camcc : gcc) + kona_branch_at(i));
 		if (kona_clk.cb[i] & 1) return false;
 	}
 	for (unsigned i = 0; i < 6; i++) {
-		if (rd(camcc + kona_rcgs[i].cmd) & 1) return false;
-		kona_clk.cfg[i] = rd(camcc + kona_rcgs[i].cmd + 4);
+		if (rd(camcc + kona_root_at(i)) & 1) return false;
+		kona_clk.cfg[i] = rd(camcc + kona_root_at(i) + 4);
 	}
 	for (unsigned i = 0; i < 9; i++) kona_clk.pll[i] = rd(camcc + kona_pll[i]);
 	if (!kona_pll0_up()) return false;
@@ -212,7 +250,7 @@ kona_clocks_up(void)
 	}
 	for (unsigned i = 0; i < 12; i++) {
 		vm_offset_t base = i < 10 ? camcc : gcc;
-		uint32_t off = kona_branches[i];
+		uint32_t off = kona_branch_at(i);
 		kona_clk.branches = i + 1;
 		wr(base + off, kona_clk.cb[i] | 1);
 		if (!wait_reg(base, off, 0x80000001, 1, 500)) return false;
@@ -234,8 +272,8 @@ kona_clocks_down(void)
 	while (kona_clk.branches) {
 		unsigned i = kona_clk.branches - 1;
 		vm_offset_t base = i < 10 ? camcc : gcc;
-		wr(base + kona_branches[i], kona_clk.cb[i]);
-		if (!wait_reg(base, kona_branches[i], 0x80000001, kona_clk.cb[i] & 0x80000001, 500)) return false;
+		wr(base + kona_branch_at(i), kona_clk.cb[i]);
+		if (!wait_reg(base, kona_branch_at(i), 0x80000001, kona_clk.cb[i] & 0x80000001, 500)) return false;
 		kona_clk.branches--;
 	}
 	while (kona_clk.rcgs) {
@@ -317,10 +355,12 @@ kona_csid_reset(void)
 static bool
 kona_csid_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t width, uint32_t height, bool cphy)
 {
-	/* The board and RWCTAB02 validation only authorize these two inputs. */
+	/* The board and RWCTAB02 validation only authorize these two inputs: the
+	 * pattern made inside, and the sensor whose PHY has its clocks. */
 	if (!csid_running || !kona_frame.reset || ife_running || tpg_running ||
-	    !((phy == -1 && vc == K_TPG_VC) || (phy == 1 && vc == 0)) ||
-	    lanes != 4 || lane_cfg != 0x3210 || cphy || !width || width > 8192 || (width & 3) ||
+	    !((phy == -1 && vc == K_TPG_VC && lanes == 4 && lane_cfg == 0x3210) ||
+	    (phy == (int)kona_phy && vc == 0 && lanes == kona_lanes && lane_cfg == kona_lane_order())) ||
+	    cphy || !width || width > 8192 || (width & 3) ||
 	    !height || height > 8192 || (height & 1)) return false;
 	kona_frame.reset = false;
 	uint32_t cfg0 = vc << 22 | K_RAW10_DT << 16 | 0xfu << 12 | 1u << 2 | 3u;

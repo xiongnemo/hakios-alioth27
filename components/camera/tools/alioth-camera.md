@@ -141,3 +141,37 @@ and rollback including partially acknowledged requests. The generic
 I2C helper overwrites high TLMM bits. This model refuses those and pins
 already configured as outputs. It does not model brownouts, actuator
 power, mode register tables or streaming.
+
+## One of the other sensors, for a trial
+
+`alioth_cam=1` works on the primary sensor. `cam_lens=N` names another by
+its cell above, 1 front, 2 ultra-wide, 3 macro, for three stages.
+
+| Arguments | What is done |
+| --- | --- |
+| `alioth_cam=1 cam=1 cam_lens=N` | power up, read the ID, power down |
+| `alioth_cam=1 cam=2 cam_lens=N` | also the initialisation and the picture's own table, no stream |
+| `alioth_cam=1 cam=4 alioth_cam_nom=1 cam_lens=N cam_bars=1` | also eight frames of the sensor's own colour bars |
+
+`cam_bars=1` works with `cam=4` alone and for `cam_lens=0` too: the primary
+sensor's bars are the ones already seen on this phone, a check of the check.
+`cam=3` and `cam=5` refuse another lens. Without either word nothing of the
+primary sensor's start, stream or stop differs (`camera_lens_test main_*`).
+
+The rows of `drivers/board/alioth_camera_parts.h` decide what is written.
+The board's row must equal the module's, and the module's file has to match
+its row before any register is touched, for `cam=1` as well. The file's own
+power-down order is kept on every way out. The sizes are 2592x1940, 3280x2464
+and 2592x1944 at about 30 frames a second.
+
+Two things differ from the primary. VDIG of the ultra-wide and the macro
+sensor is a rail of RPMh's. The macro one's, `ldoc2`, is asked for at 1.2 V,
+the panel's own request, because its sensor held the bus down on 16.5 when
+it was not. It is never withdrawn. A module with another macro sensor fails
+the ID check, and so does a file that was made for another module.
+
+The last of the eight frames is read where the write master left it, seven
+pairs of lines and no copy. The line with `trial:` and `ok=1` needs eight whole
+frames, no ECC or CRC error and, with `cam_bars=1`, all eight bars in their turn
+with their edges at the same place from top to bottom. The session's line with
+`restored=1 quarantine=0` says that everything else is as it was found.

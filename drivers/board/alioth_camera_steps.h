@@ -1,4 +1,5 @@
-/* SM8250 only. A launch is explicit, monotonic and confined to cell 0.
+/* SM8250 only. A launch is explicit, monotonic and confined to one cell:
+ * the main module's, or another named by cam_lens for a trial.
  * The old cam=0 probes do not enter the live backend. */
 #ifndef HAKIOS_ALIOTH_CAMERA_STEPS_H
 #define HAKIOS_ALIOTH_CAMERA_STEPS_H
@@ -8,7 +9,8 @@ enum kona_step {
 };
 struct kona_request {
 	unsigned cam, limit, last;
-	bool fake, nom, gpu;
+	unsigned lens;          /* Android's cell: 0 main, 1 front, 2 ultra-wide, 3 macro */
+	bool fake, nom, gpu, bars;
 };
 static inline bool
 kona_request_parse(const char *s, struct kona_request *r)
@@ -26,7 +28,8 @@ kona_request_parse(const char *s, struct kona_request *r)
 		unsigned bit = KONA_KEY("alioth_cam") ? 1 : KONA_KEY("cam") ? 2 :
 		    KONA_KEY("cam_step") ? 4 : KONA_KEY("cam_fake") ? 8 : KONA_KEY("alioth_cam_nom") ? 16 :
 		    KONA_KEY("cam_noiris") ? 32 : KONA_KEY("cam_isp4") ? 64 : KONA_KEY("cam_ae30") ? 128 :
-		    KONA_KEY("cam_43") ? 256 : KONA_KEY("cam_photo_trace") ? 512 : KONA_KEY("cam_gpu") ? 1024 : 0;
+		    KONA_KEY("cam_43") ? 256 : KONA_KEY("cam_photo_trace") ? 512 : KONA_KEY("cam_gpu") ? 1024 :
+		    KONA_KEY("cam_lens") ? 2048 : KONA_KEY("cam_bars") ? 4096 : 0;
 		/* the capture service's and the Camera application's own switches (components/camera): nothing of the hardware's */
 		bool user = KONA_KEY("cam_noprimary") || KONA_KEY("cam_noover") || KONA_KEY("cam_preview_trace") ||
 		    KONA_KEY("cam_graph_trace") || KONA_KEY("cam_zoom");
@@ -44,7 +47,10 @@ kona_request_parse(const char *s, struct kona_request *r)
 		unsigned x = v[1] - '0';
 		if (bit == 1 && x != 1) return false;
 		if ((bit == 128 || bit == 1024) && x > 2) return false; /* user space only */
+		if ((bit == 2048 && x > 3) || (bit == 4096 && x > 1)) return false;
 		if (bit == 1024) r->gpu = x == 1;
+		if (bit == 2048) r->lens = x;
+		if (bit == 4096) r->bars = x;
 		if (bit == 2) r->cam = x;
 		if (bit == 4) step = x;
 		if ((bit == 32 || bit == 64 || bit == 256 || bit == 512) && x > 1) return false; /* user space only, boolean, no duplicates */
@@ -56,6 +62,9 @@ kona_request_parse(const char *s, struct kona_request *r)
 	}
 	if ((seen & 3) != 3 || !r->cam || r->cam > 5 || (r->fake && r->cam != 5) ||
 	    r->nom != (r->cam >= 3 && !r->fake) || ((seen & 4) && !step)) return false;
+	/* The other modules have the stages of a trial, no service yet. A
+	 * sensor's own bars are looked for in its frames, all the way on. */
+	if ((r->lens && (r->cam == 3 || r->cam == 5)) || (r->bars && (r->cam != 4 || step))) return false;
 	r->limit = r->cam == 1 && step ? step : 4;
 	switch (r->cam) {
 	case 1: r->last = K_SENSOR; return step <= 4;
