@@ -50,19 +50,10 @@ static struct owner encoder = { "BWPhotoEncoderNode", 1, {
 } }, local = { "CAMStillImageLocalPersistenceResult", 2, {
 	{ "error", "@16@0:8", NULL }, { "captureResult", "@16@0:8", NULL }
 } };
-static struct owner quality = { "BWPhotoEncoderController", 1, {
-	{ "_addQualityOptionsToDictionary:codecType:pixelBuffer:imageDimensions:metadata:requestedStillImageCaptureSettings:"
-	  "resolvedStillImageCaptureSettings:enableHEIFTiling:enableHEIFOrientation:auxImageType:",
-	  "v80@0:8@16I24^{__CVBuffer=}28{?=ii}36@44@52@60B68B72i76", NULL }
-} };
-typedef uint32_t *CVPixelBufferRef;
-typedef struct { int32_t width, height; } CMVideoDimensions;
-static bool inherited, back;
-static bool hakios_camera_single_live(void) { return back; }
-static uint32_t CVPixelBufferGetPixelFormatType(CVPixelBufferRef b) { return *b; }
+static bool inherited;
 static Class objc_getClass(const char *s)
 {
-	Class classes[] = { &quality, &encoder, &controller, &persistence, &capture, &local };
+	Class classes[] = { &encoder, &controller, &persistence, &capture, &local };
 	for (unsigned i = 0; i < sizeof(classes) / sizeof(*classes); i++)
 		if (!strcmp(s, classes[i]->name)) return classes[i];
 	return NULL;
@@ -121,81 +112,13 @@ static uint64_t now_ns;
 #include "../components/camera/src/camera_photo_capture.h"
 #include "../components/camera/src/camera_photo_app.h"
 
-/* Replay the exact 24B119 main-image call, including the tail arguments
- * that travel on the stack. Changing the grid must preserve everything else. */
-static struct {
-	uint32_t codec;
-	CVPixelBufferRef image;
-	CMVideoDimensions size;
-	bool orientation, tiled;
-	int aux, calls;
-} expected;
-
-static void options(id self, SEL cmd, id dict, uint32_t codec, CVPixelBufferRef image,
-    CMVideoDimensions size, id metadata, id request, id resolved, bool tiled, bool orientation, int aux)
-{
-	CHECK(self == &quality && cmd == quality.methods[0].sel && dict == &good);
-	CHECK(image == expected.image && codec == expected.codec && aux == expected.aux);
-	CHECK(size.width == expected.size.width && size.height == expected.size.height);
-	CHECK(metadata == &second && request == &failed && resolved == &saved && orientation == expected.orientation);
-	CHECK(tiled == expected.tiled);
-	expected.calls++;
-}
-static void call_options(uint32_t codec, CVPixelBufferRef image, int w, int h, int aux, bool input, bool output)
-{
-	Method m = quality.methods;
-	int before = expected.calls;
-	expected.codec = codec;
-	expected.image = image;
-	expected.size = (CMVideoDimensions){ w, h };
-	expected.aux = aux;
-	expected.tiled = output;
-	expected.orientation = (before & 1) != 0;
-	((void (*)(id, SEL, id, uint32_t, CVPixelBufferRef, CMVideoDimensions, id, id, id, bool, bool, int))m->fn)(
-	    &quality, m->sel, &good, codec, image, expected.size, &second, &failed, &saved, input, expected.orientation, aux);
-	CHECK(expected.calls == before + 1);
-}
-
-static void fast_replay(void)
-{
-	uint32_t full = 0x34323066, video = 0x34323076, hevc = 0x68766331;
-	Method m = quality.methods;
-	m->fn = (IMP)options;
-	back = true;
-	call_options(hevc, &full, 4032, 3024, 0, true, true);
-	const char *abi = m->abi;
-	m->abi = "v80@0:8@16I24^{__CVBuffer=}28{?=dd}36@44@52@60B68B72i76";
-	photo_options_install(true);
-	CHECK(m->fn == (IMP)options);
-	m->abi = abi;
-	inherited = true;
-	photo_options_install(true);
-	CHECK(m->fn == (IMP)options);
-	inherited = false;
-	photo_options_install(false);
-	call_options(hevc, &full, 4032, 3024, 0, true, true);
-	m->fn = (IMP)options; /* next process */
-	photo_options_install(true);
-	call_options(hevc, NULL, 4032, 3024, 0, true, false);
-	call_options(hevc, &full, 4032, 3024, 0, true, false);
-	call_options(hevc, &full, 4032, 3024, 0, false, false);
-	call_options(hevc, &video, 4032, 3024, 0, true, true);
-	call_options(hevc, &full, 4032, 3024, 1, true, true);
-	call_options(0x6a706567, &full, 4032, 3024, 0, true, true);
-	call_options(hevc, NULL, 512, 384, 0, true, true);
-	call_options(hevc, &full, 4224, 2376, 0, true, true);
-	call_options(hevc, &full, 3024, 4032, 0, true, true);
-	back = false;
-	call_options(hevc, &full, 4032, 3024, 0, true, true);
-}
-
 int main(void)
 {
 	const char *off[] = { "", "cam=5", "cam_photo_trace=0", "cam_photo_trace=2", "xcam_photo_trace=1",
 	    "cam_photo_trace=11", "cam_photo_trace=1 cam_photo_trace=1", "cam_photo_trace cam_photo_trace=1",
 	    "cam_photo_trace=1 cam_photo_trace=0", "cam_photo_trace=1x" };
-	for (unsigned i = 0; i < sizeof(off) / sizeof(*off); i++) CHECK(!photo_option(off[i], "cam_photo_trace"));
-	CHECK(photo_option("cam=5\tcam_photo_trace=1 cam_zoom=1", "cam_photo_trace"));
+	for (unsigned i = 0; i < sizeof(off) / sizeof(*off); i++) CHECK(!photo_trace_option(off[i]));
+	CHECK(photo_trace_option("cam=5\tcam_photo_trace=1 cam_zoom=1"));
 	inherited = true;
 	photo_encoder_install();
 	photo_app_install();
@@ -311,11 +234,6 @@ int main(void)
 		deliver(1, &other_req, &saved);
 	}
 	CHECK(lines == 14 && !strcmp(line, "hakios: photo app=8 stage=saved ms=40.0 from=capture local=1 ok=1\n"));
-	CHECK(!photo_option("cam_photo_trace=1", "cam_photo_fast"));
-	CHECK(!photo_option("cam_photo_fast=0", "cam_photo_fast"));
-	CHECK(!photo_option("cam_photo_fast=1 cam_photo_fast=1", "cam_photo_fast"));
-	CHECK(photo_option("cam_photo_trace=0 cam_photo_fast=1", "cam_photo_fast"));
-	fast_replay();
 	printf("camera_photo: %u checks passed\n", checks);
 	return 0;
 }

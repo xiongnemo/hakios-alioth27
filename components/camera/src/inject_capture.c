@@ -578,12 +578,6 @@ register_hevc_encoder(void)
 
 	CFRelease(info);
 	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
-#ifdef HAKIOS_IOS27
-	if (!status) {
-		bool fast = photo_enabled("cam_photo_fast");
-		if (fast || photo_enabled("cam_photo_trace")) photo_options_install(fast);
-	}
-#endif
 }
 
 static bool
@@ -639,7 +633,7 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
 	IMP gnr = (IMP)gnr_render;
 #ifdef HAKIOS_IOS27
-	bool trace_photo = photo_enabled("cam_photo_trace");
+	bool trace_photo = photo_trace_enabled();
 	if (trace_photo) gnr = (IMP)photo_gnr;
 #endif
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", gnr, NULL);

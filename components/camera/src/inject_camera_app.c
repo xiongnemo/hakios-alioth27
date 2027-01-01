@@ -331,7 +331,7 @@ camera_app_init(void)
 #ifdef HAKIOS_IOS27
 	camera_iris_install(true);
 	camera_zoom_install();
-	if (photo_enabled("cam_photo_trace")) photo_app_install();
+	if (photo_trace_enabled()) photo_app_install();
 #endif
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
 	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));
