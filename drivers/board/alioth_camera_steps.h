@@ -46,7 +46,7 @@ kona_request_parse(const char *s, struct kona_request *r)
 		seen |= bit;
 		unsigned x = v[1] - '0';
 		if (bit == 1 && x != 1) return false;
-		if ((bit == 128 || bit == 1024) && x > 2) return false; /* user space only */
+		if ((bit == 128 && x > 3) || (bit == 1024 && x > 2)) return false; /* user space only */
 		if ((bit == 2048 && x > 3) || (bit == 4096 && x > 1)) return false;
 		if (bit == 1024) r->gpu = x == 1;
 		if (bit == 2048) r->lens = x;

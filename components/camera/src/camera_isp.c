@@ -246,6 +246,45 @@ isp_ae_refused(struct isp *isp)
 	isp->asked = false;
 }
 
+/* IMX582 only. The requested total is in exposure lines at unity
+ * gain. Use the first 30 Hz frame's integration time, then analog gain,
+ * then digital gain. Only lengthen the period if 3.2x is insufficient.
+ * The input to the slew limiter is the frame we got, not the last ask. */
+static void
+continuous_exposure(const struct hakios_camera_frame *f, uint32_t longest, double want,
+    uint32_t *lines, uint32_t *gain, uint32_t *frame, double *digital)
+{
+	const double budget = 3.2f; /* same precision as isp.digital at saturation */
+	const uint32_t fast = f->frame_lines_min - f->margin;
+	const uint32_t current = f->frame_lines - f->margin;
+	const uint32_t step = current / 10;
+	uint32_t period = (uint32_t)ceil(want / (16 * budget));
+	if (period < fast) period = fast;
+	if (period > longest - f->margin) period = longest - f->margin;
+
+	/* Keep up to 2% spare integration time instead of rocking between
+	 * two periods. Shorten all the way when well inside the fast range. */
+	if (period < current && current - period <= current / 50 && want > fast * 16 * budget * .98)
+		period = current;
+	if (period < current - step) period = current - step;
+	if (period > current + step) period = current + step;
+	*frame = period + f->margin;
+
+	/* As the frame length changes, re-split the SAME total at the
+	 * reachable exposure. In bright light the shutter can be shorter
+	 * than one frame even at unity gain. */
+	if (want < period) {
+		*lines = want < 4 ? 4 : (uint32_t)(want + .5);
+		*gain = f->gain_unity;
+		*digital = 1;
+	} else {
+		double total_gain = want / period;
+		*lines = period;
+		*gain = total_gain >= 16 ? f->gain_max : (uint32_t)(total_gain * f->gain_unity + .5);
+		*digital = total_gain <= 16 ? 1 : total_gain >= 16 * budget ? budget : total_gain / 16;
+	}
+}
+
 /*
  * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
  * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
@@ -271,23 +310,28 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
 	const bool settled = ratio > 0.94 && ratio < 1.06;
-	const bool trial = (isp->ae30 == 1 || isp->ae30 == 2) && f->frame_lines_min == 3054 &&
-	    f->margin == 40 && f->gain_unity == 256 && f->gain_max == 4096;
+	const bool imx582 = f->frame_lines_min == 3054 && f->margin == 40 &&
+	    f->gain_unity == 256 && f->gain_max == 4096;
+	const bool continuous = imx582 && isp->ae30 == 3 && f->frame_lines >= f->frame_lines_min &&
+	    f->frame_lines <= longest && longest <= 6108 && longest <= f->frame_lines_max;
+	const bool trial = continuous || (imx582 && (isp->ae30 == 1 || isp->ae30 == 2));
 	/* At constant brightness there may still be a shorter exposure with
 	 * the same integrated gain. Mode 1 allows no extra digital gain.
 	 * Mode 2 can trade noise for motion, with hysteresis on the way out. */
 	const double limit = (double)fast * 16;
 	const double budget = isp->ae30 == 2 ? (f->frame_lines == f->frame_lines_min ? 2.375 : 2.25) : 1;
-	if (settled) {
+	if (settled && !continuous) {
 		if (!trial || f->frame_lines <= f->frame_lines_min) return false;
 		/* Keep brightness if it fits. Just above the threshold, a
 		 * small brightening inside the dead band can also suffice. */
 		want = now <= limit * budget ? now : now * ratio;
 		if (want > limit * budget) return false;
 	} else {
-		want = now * pow(ratio, 0.7);
+		want = settled ? now : now * pow(ratio, 0.7);
 	}
-	if (want <= fast) {
+	if (continuous) {
+		continuous_exposure(f, longest, want, &lines, &gain, &frame_lines, &digital);
+	} else if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
 		gain = f->gain_unity;
 	} else if (want <= (double)fast * 16) {

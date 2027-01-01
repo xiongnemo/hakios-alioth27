@@ -398,6 +398,98 @@ scenario_preview4(void)
 	free(fr.raw);
 }
 
+/* Frame headers trail the exposure command. Supply the green level of a
+ * fixed scene in sensor units, before digital gain. */
+static unsigned
+continuous_scene(struct isp *v, struct hakios_camera_frame *f, double ms)
+{
+	unsigned changes = 0;
+	for (unsigned i = 0; i < 24; ++i) {
+		double measured = (double)f->line_ns * f->exposure_lines * f->gain / f->gain_unity / 1e6;
+		struct isp_stats stats = { .mean = {0, 0.15 * WHITE * measured / ms, 0} };
+		struct hakios_camera_command c;
+		if (!isp_ae(v, f, &stats, &c)) continue;
+		++changes;
+		CHECK(c.command == HAKIOS_CAMERA_EXPOSURE && c.c >= 3054 && c.c <= 6108 &&
+		    c.a >= 4 && c.a + 40 <= c.c && c.b >= 256 && c.b <= 4096, "safe exposure");
+		CHECK(10 * abs((int)c.c - (int)f->frame_lines) <= (int)f->frame_lines &&
+		    v->pending_digital >= 1 && v->pending_digital <= 3.2f, "bounded step and digital");
+		float applied = v->digital;
+		isp_ae_feedback(v, f);
+		CHECK(v->pending_digital && v->digital == applied && !isp_ae(v, f, &stats, &c), "old frame holds gain");
+		f->gain = c.b;
+		f->exposure_lines = c.a;
+		f->frame_lines = c.c;
+		isp_ae_feedback(v, f);
+		CHECK(!v->asked && !v->pending_digital, "acknowledged");
+	}
+	return changes;
+}
+
+static void
+scenario_continuous(void)
+{
+	struct isp v;
+	isp_init(&v);
+	v.ae30 = 3;
+	struct hakios_camera_frame f = { .exposure_lines = 6068, .gain_unity = 256, .gain = 4096,
+	    .gain_max = 4096, .frame_lines_min = 3054, .frame_lines_max = 65535, .margin = 40,
+	    .frame_lines = 6108, .line_ns = 10907 };
+	v.digital = 1652e6 / (f.line_ns * 6068. * 16.);
+	unsigned changes = continuous_scene(&v, &f, 1652);
+	double fps = 1e9 / (f.frame_lines * f.line_ns);
+	CHECK(fps >= 29 && changes >= 7 && changes <= 9, "cg3 needs at least 29 fps, got %.2f in %u steps", fps, changes);
+	CHECK(f.gain == 4096 && v.digital > 3.1 && v.digital <= 3.2f, "16x before digital");
+	CHECK(!continuous_scene(&v, &f, 1652), "no more writes at constant brightness");
+
+	changes = continuous_scene(&v, &f, 2450);
+	CHECK(changes && changes < 12 && f.frame_lines > 4000 && f.frame_lines < 4580, "intermediate cadence");
+	CHECK(!continuous_scene(&v, &f, 2400) && !continuous_scene(&v, &f, 2500), "no hunting on small changes");
+	changes = continuous_scene(&v, &f, 3304);
+	CHECK(changes && changes < 10 && f.frame_lines >= 5550 && f.frame_lines <= 6108, "half light");
+	continuous_scene(&v, &f, 12000);
+	CHECK(f.frame_lines == 6108 && v.digital == 3.2f, "dark end stops at budget");
+	continuous_scene(&v, &f, 220);
+	CHECK(f.frame_lines == 3054 && f.exposure_lines == 3014 && v.digital == 1 && f.gain < 4096, "analog range");
+	continuous_scene(&v, &f, 7);
+	CHECK(f.frame_lines == 3054 && f.exposure_lines < 800 && f.gain == 256 && v.digital == 1, "bright light");
+
+	struct hakios_camera_command c;
+	struct isp_stats stats = { .mean = {0, 92, 0} };
+	f.exposure_lines = 6068;
+	f.frame_lines = 6108;
+	f.gain = 4096;
+	v.digital = 1.56f;
+	f.margin = 39;
+	CHECK(!isp_ae(&v, &f, &stats, &c), "other sensor geometry");
+	f.margin = 40;
+	v.ae30 = 2;
+	CHECK(!isp_ae(&v, &f, &stats, &c), "two-step mode remains slow at cg3 brightness");
+	v.ae30 = 3;
+	CHECK(isp_ae(&v, &f, &stats, &c), "shorten the exposure");
+	isp_ae_refused(&v);
+	CHECK(v.digital == 1.56f && isp_ae(&v, &f, &stats, &c), "retry refusal from actual gain");
+
+	/* Steady total, first shortening then lengthening from either end.
+	 * The old policy skipped all these intermediate periods. */
+	for (unsigned ms = 1652; ms <= 3360; ms += 23) {
+		for (unsigned end = 0; end < 2; ++end) {
+			isp_init(&v);
+			v.ae30 = 3;
+			f.frame_lines = end ? 6108 : 3054;
+			f.exposure_lines = f.frame_lines - 40;
+			f.gain = 4096;
+			v.digital = fmin(3.2, ms * 1e6 / (f.line_ns * f.exposure_lines * 16.));
+			unsigned n = continuous_scene(&v, &f, ms);
+			double got = f.line_ns * (double)f.exposure_lines * 16 * v.digital / 1e6;
+			CHECK(n <= 9 && !continuous_scene(&v, &f, ms), "settles from end %u at %u", end, ms);
+			CHECK(f.gain == 4096 && fabs(got / ms - 1) < .061, "brightness: %.1f near %u", got, ms);
+			CHECK(f.frame_lines == f.exposure_lines + 40 && f.frame_lines >= 3054 && f.frame_lines <= 6108,
+			    "frame follows exposure");
+		}
+	}
+}
+
 static void
 scenario_cadence(void)
 {
@@ -604,6 +696,7 @@ main(int argc, char **argv)
 		{ "no_memory", scenario_no_memory },
 		{ "preview4", scenario_preview4 },
 		{ "cadence", scenario_cadence },
+		{ "continuous", scenario_continuous },
 		{ "gpu", scenario_gpu },
 	};
 

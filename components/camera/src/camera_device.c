@@ -1203,7 +1203,7 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0)) return;
 #endif
 	s->preview4 = preview4_requested(args);
-	s->ae30 = preview_option(args, "cam_ae30", 2);
+	s->ae30 = preview_option(args, "cam_ae30", 3);
 	test_card = preview_option(args, "camera_card", 1) != 0;
 	if (test_card) say("camera_card=1: a test card in place of the moving picture");
 	s->gpu_preview = preview_gpu_mode(args);
@@ -2402,6 +2402,10 @@ worker(void *context)
 			} else if (still) {
 				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
 				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE, NULL)) {
+					if (mapped && s->main_only && s->ae30 == 3)
+						say("IMX582 ae30 still active=%u exposure_ms=%.2f gain256=%u digital=%.3f frame=%u pending=%u",
+						    isp.ae30, f->exposure_lines * (double)f->line_ns / 1e6, f->gain, isp.digital,
+						    f->frame_lines, isp.pending_digital != 0);
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
 				} else {

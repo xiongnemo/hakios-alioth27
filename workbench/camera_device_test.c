@@ -1419,7 +1419,7 @@ scenario_photo43(void)
 	    LIVE_REAR "alioth_cam_plan=1", LIVE_REAR "cam_step=0", LIVE_REAR "alioth_cam_bus=0" };
 	for (unsigned i = 0; i < sizeof(deny) / sizeof(*deny); ++i)
 		CHECK(!preview_gpu_mode(deny[i]), "no automatic lease outside real main");
-	const char *on = LIVE_REAR "cam_zoom=1 cam_isp4=1 cam_43=1";
+	const char *on = LIVE_REAR "cam_zoom=1 cam_isp4=1 cam_43=1 cam_ae30=3";
 #undef LIVE_REAR
 	const char *off[] = { on, "", "alioth_cam=1 cam=5 cam_43=0", "cam=5", "alioth_cam=1", "alioth_cam=1 cam=1",
 	    "alioth_cam=1 cam=5 cam_43=1 cam_43=0", "cam_43=0", "cam_43=2", "cam_43=1 cam_43=1", "xcam_43=1", "cam_43=01" };
@@ -1443,7 +1443,7 @@ scenario_photo43(void)
 	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1";
 	device_make();
 	CFDictionaryRef def = CFArrayGetValueAtIndex(stream_of(stream_back)->formats, 1);
-	CHECK(stream_of(stream_back)->gpu_preview == 1, "K40 live rear preview defaults to the GPU");
+	CHECK(stream_of(stream_back)->gpu_preview == 1 && !stream_of(stream_back)->ae30, "GPU default, ordinary exposure");
 	CHECK(dimension(def, CFSTR("SensorCropWidth")) == 4032 && dimension(def, CFSTR("SensorCropHeight")) == 3024,
 	    "K40 live rear sensor defaults to Photo aspect");
 	device_end();
@@ -1452,7 +1452,7 @@ scenario_photo43(void)
 	struct stream *s = stream_of(stream_back);
 	CFArrayRef formats = NULL;
 	CHECK(!stream_copy_property(stream_back, CFSTR("SupportedFormatsArray"), NULL, &formats) &&
-	    CFArrayGetCount(formats) == 3 && s->preview4 && s->zoom_mode == 1, "three formats, preview and zoom intact");
+	    CFArrayGetCount(formats) == 3 && s->preview4 && s->zoom_mode == 1 && s->ae30 == 3, "three formats, preview and zoom intact");
 	CFDictionaryRef fes = CFArrayGetValueAtIndex(formats, 1);
 	CFDictionaryRef outputs = CFDictionaryGetValue(fes, CFSTR("SupportedOutputs"));
 	CFDictionaryRef still = CFDictionaryGetValue(outputs, CFSTR("StillImage"));
@@ -1579,17 +1579,18 @@ scenario_imx582(void)
 	unsigned mode = strstr(camera_args, "cam_gpu=2") ? 2 :
 	    (strstr(camera_args, "alioth_cam=1") && !strstr(camera_args, "cam_gpu=0"));
 	CHECK(!s->preview4 && !s->ae30 && s->gpu_preview == mode, "GPU default, opt out and timing only");
-	CHECK(preview_option("cam=5 cam_ae30=1 cam_isp4=1", "cam_ae30", 2) == 1 &&
-	    preview_option("cam_ae30=2", "cam_ae30", 2) == 2 && !preview_option("cam_ae30=3", "cam_ae30", 2) &&
-	    !preview_option("cam_ae30=1 cam_ae30=2", "cam_ae30", 2) &&
-	    !preview_option("cam_ae30=01", "cam_ae30", 2) && !preview_option("xcam_ae30=1", "cam_ae30", 2),
+	CHECK(preview_option("cam=5 cam_ae30=1 cam_isp4=1", "cam_ae30", 3) == 1 &&
+	    preview_option("cam_ae30=2", "cam_ae30", 3) == 2 && preview_option("cam_ae30=3", "cam_ae30", 3) == 3 &&
+	    !preview_option("cam_ae30=4", "cam_ae30", 3) &&
+	    !preview_option("cam_ae30=1 cam_ae30=2", "cam_ae30", 3) &&
+	    !preview_option("cam_ae30=01", "cam_ae30", 3) && !preview_option("xcam_ae30=1", "cam_ae30", 3),
 	    "cadence needs one exact request");
-	s->ae30 = 1;
+	s->ae30 = 3;
 	double before = stream_maximum(s);
 	s->max_fps = 24;
 	CHECK(!preview_cadence(s, true), "client maximum wins");
 	s->max_fps = 30;
-	CHECK(!preview_cadence(s, false) && preview_cadence(s, true) == 1, "leased preview only");
+	CHECK(!preview_cadence(s, false) && preview_cadence(s, true) == 3, "leased preview only");
 	s->main_only = false;
 	CHECK(!preview_cadence(s, true), "single rear camera only");
 	s->main_only = true;
