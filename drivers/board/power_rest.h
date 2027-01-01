@@ -34,6 +34,10 @@ rest_count(enum rest_counter counter)
 extern uint32_t hakios_rest_light;
 enum { REST_UNKNOWN, REST_LIT, REST_DARK };
 
+/* An on or dim request cancels a screen-only governor wait even before
+ * the new DCS command completes. It never creates an input boost. */
+void hakios_cpufreq_relight(void);
+
 static inline bool
 rest_enabled(void)
 {

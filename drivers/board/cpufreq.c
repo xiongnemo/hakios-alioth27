@@ -502,6 +502,8 @@ extern bool hakios_alioth_dark(void);
 static bool gov_dark_on;
 /* cpu_nap=1 (alioth): after eight quiet looks, wait up to five normal
  * periods between looks. Work without a UI event still gets a bounded look. */
+/* cpu_nap_dark=1 on alioth permits the same 40 ms wait after eight quiet looks only with confirmed display-off. */
+#define GOV_NAP_DARK_ONLY       2
 #define GOV_NAP_MS              40
 #define GOV_NAP_LOOKS           8
 #define GOV_NAP_BUSY            30
@@ -613,7 +615,7 @@ gov_start(void)
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
 	}
 	if (gov_on && gov_alioth(board)) {
-		uint32_t sparse = 0, dark = 0, nap = 0;
+		uint32_t sparse = 0, dark = 0, nap = 0, dark_nap = 0;
 
 		if (PE_parse_boot_argn("cpu_sparse", &sparse, sizeof(sparse)) && sparse == 1) {
 			uint64_t span;
@@ -625,6 +627,9 @@ gov_start(void)
 		if (PE_parse_boot_argn("cpu_nap", &nap, sizeof(nap)) && nap == 1) {
 			os_atomic_store(&gov_nap_on, 1, release);
 			tell("cpufreq: cpu_nap=1 idle wait up to %u ms after %u quiet looks\n", GOV_NAP_MS, GOV_NAP_LOOKS);
+		} else if (PE_parse_boot_argn("cpu_nap_dark", &dark_nap, sizeof(dark_nap)) && dark_nap == 1) {
+			os_atomic_store(&gov_nap_on, GOV_NAP_DARK_ONLY, release);
+			tell("cpufreq: cpu_nap_dark=1 idle wait up to %u ms after %u quiet dark looks\n", GOV_NAP_MS, GOV_NAP_LOOKS);
 		}
 		if (PE_parse_boot_argn("cpu_dark", &dark, sizeof(dark)) && dark == 1) {
 			for (uint32_t d = 1; d <= 2; d++) {
@@ -667,6 +672,18 @@ gov_poke(void)
 			thread_wakeup(&gov_events);
 		}
 	}
+}
+
+void
+hakios_cpufreq_relight(void)
+{
+	if (os_atomic_load(&gov_nap_on, acquire) == GOV_NAP_DARK_ONLY) gov_poke();
+}
+
+static bool
+gov_nap_allowed(void)
+{
+	return os_atomic_load(&gov_nap_on, relaxed) != GOV_NAP_DARK_ONLY || hakios_alioth_dark();
 }
 
 /* Input keeps its immediate hint, independently of compositor traffic. */
@@ -803,7 +820,7 @@ gov_quiet(uint64_t now, uint32_t busiest, bool ready)
 {
 	uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
 
-	if (!ready || busiest >= GOV_NAP_BUSY || (hint && (now <= hint || now - hint < gov_hint_span))) {
+	if (!ready || busiest >= GOV_NAP_BUSY || (hint && (now <= hint || now - hint < gov_hint_span)) || !gov_nap_allowed()) {
 		return false;
 	}
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -822,7 +839,7 @@ gov_nap_wait(uint64_t seen)
 	 * An event after the check wakes the already declared wait. */
 	assert_wait_timeout(&gov_events, THREAD_UNINT, GOV_NAP_MS, NSEC_PER_MSEC);
 	os_atomic_store(&gov_waiting, 1, seq_cst);
-	if (os_atomic_load(&gov_events, seq_cst) != seen) {
+	if (os_atomic_load(&gov_events, seq_cst) != seen || !gov_nap_allowed()) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else {
 		thread_block(THREAD_CONTINUE_NULL);

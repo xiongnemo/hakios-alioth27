@@ -499,7 +499,7 @@ panel_default(void)
 static void
 panel_other_board(void)
 {
-	panel_governor("phone-cmd", "cpu_sparse=1 cpu_dark=1 cpu_nap=1");
+	panel_governor("phone-cmd", "cpu_sparse=1 cpu_dark=1 cpu_nap=1 cpu_nap_dark=1");
 	hakios_cpufreq_hint();
 	look(0);
 	CHECK(!gov_burst_span && gov_hint_at, "other boards keep their frame hint");
@@ -563,6 +563,60 @@ nap_eligibility(void)
 }
 
 static void
+relight(void)
+{
+	backlight_off = false;
+	hakios_cpufreq_relight();
+}
+
+static void
+nap_dark(void)
+{
+	panel_governor("alioth", "cpu_nap_dark=1");
+	CHECK(gov_nap_on && logged("cpu_nap_dark=1"), "dark policy armed");
+	for (unsigned i = 0; i < GOV_DOWN_LOOKS; i++) look(0);
+	CHECK(!gov_quiet(mach_absolute_time(), 0, true), "lit or unknown stays fast at bottom");
+	backlight_off = true;
+	CHECK(gov_quiet(mach_absolute_time(), 29, true), "dark and quiet");
+	CHECK(!gov_quiet(mach_absolute_time(), 30, true), "busy while dark");
+	CHECK(!gov_quiet(mach_absolute_time(), 0, false), "incomplete while dark");
+	backlight_off = false;
+	gov_nap_wait(gov_events);
+	CHECK(!blocks && cancels == 1, "relit before arming");
+	backlight_off = true;
+	on_block = relight;
+	gov_nap_wait(gov_events);
+	CHECK(!gov_waiting && blocks == 1 && wakes == 1 && !gov_hint_at, "relight wakes without an input boost");
+	backlight_off = true;
+	uint64_t seen = gov_events;
+	relight();
+	backlight_off = true;
+	gov_nap_wait(seen);
+	CHECK(blocks == 1 && cancels == 2, "even a short relight between look and wait cancels");
+	on_block = hakios_cpufreq_input;
+	gov_nap_wait(gov_events);
+	CHECK(!gov_waiting && blocks == 2 && wakes == 2 && gov_hint_at, "side key or touch wakes and boosts");
+	CHECK(!gov_quiet(gov_hint_at + 1, 0, true), "the hint suppresses a new nap while still dark");
+}
+
+static void
+nap_invalid(void)
+{
+	panel_governor("alioth", "cpu_nap_dark=2");
+	hakios_cpufreq_input();
+	CHECK(!gov_nap_on && !gov_events && !backlight_checks, "unsupported dark option");
+}
+
+static void
+nap_both(void)
+{
+	panel_governor("alioth", "cpu_nap=1 cpu_nap_dark=1");
+	for (unsigned i = 0; i < GOV_DOWN_LOOKS; i++) look(0);
+	relight();
+	CHECK(gov_quiet(mach_absolute_time(), 0, true) && !backlight_checks && !gov_events, "original all-day policy wins");
+}
+
+static void
 nap_hold(void)
 {
 	uint32_t top;
@@ -570,9 +624,10 @@ nap_hold(void)
 }
 
 static void
-nap_wakeups(void)
+nap_wakeups_for(bool dark_only)
 {
-	panel_governor("alioth", "cpu_sparse=1 cpu_nap=1");
+	panel_governor("alioth", dark_only ? "cpu_sparse=1 cpu_nap_dark=1" : "cpu_sparse=1 cpu_nap=1");
+	backlight_off = dark_only;
 	uint64_t seen = gov_events;
 	hakios_cpufreq_input();
 	gov_nap_wait(seen);
@@ -592,6 +647,9 @@ nap_wakeups(void)
 	gov_nap_wait(gov_events);
 	CHECK(!gov_waiting && blocks == 4 && wakes == 3 && cancels == 1, "bounded quiet timeout");
 }
+
+static void nap_wakeups(void) { nap_wakeups_for(false); }
+static void nap_dark_wakeups(void) { nap_wakeups_for(true); }
 
 /* each group the kernel has all of is governed, said with its table */
 static void
@@ -830,7 +888,8 @@ main(int argc, char **argv)
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_asked", governor_not_asked }, { "governor_held_back", governor_held_back }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
-		{ "nap_eligibility", nap_eligibility }, { "nap_wakeups", nap_wakeups },
+		{ "nap_dark", nap_dark }, { "nap_invalid", nap_invalid }, { "nap_both", nap_both },
+		{ "nap_eligibility", nap_eligibility }, { "nap_wakeups", nap_wakeups }, { "nap_dark_wakeups", nap_dark_wakeups },
 		{ "nothing_to_park", nothing_to_park }, { "dark_ceiling", dark_ceiling },
 		{ "sparse_frames", sparse_frames }, { "panel_default", panel_default }, { "panel_other_board", panel_other_board },
 	};
