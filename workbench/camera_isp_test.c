@@ -613,6 +613,29 @@ scenario_cadence(void)
 #define ISP_GPU_HOST
 #include "../components/camera/src/camera_gpu_kernel.h"
 
+/* All four alternatives use the full groups from the device. Every
+ * thread of the last four padded rows must return before reading input.
+ * Compare the complete NV12 allocation including both pitches. */
+static void
+try_pixels(const uint32_t *raw, const struct isp *isp, const struct hakios_camera_frame *f,
+    const int *p, int *tables, const uint8_t *expected, uint8_t *out, int pitch)
+{
+	typedef void (*pair)(const uint32_t *, const int *, int, int, unsigned char *, unsigned char *, int);
+	const pair variants[] = { cam_b, cam_c, cam_d, cam_e };
+	CHECK(isp_gpu_tables(tables, isp, f), "texture views on shared storage");
+	tables[11] = p[11];
+	for (unsigned k = 0; k < 4; ++k) {
+		size_t yn = CAM_H * pitch, total = yn + yn / 2;
+		memset(out, 0xc2, total);
+		const int *args = (k & 1) ? tables : p;
+		for (int row = 0; row < 71*8; ++row)
+			for (int x = 0; x < 47*16; ++x)
+				variants[k](raw,args,x*2,row*2,out,out+yn,pitch);
+		CHECK(!memcmp(expected,out,total), "GPU variant %c, zoom %d, card %d", 'B'+k, (int)isp->zoom, p[11]);
+		variants[k](NULL,NULL,0,1128,NULL,NULL,0);
+	}
+}
+
 static void
 scenario_gpu(void)
 {
@@ -620,12 +643,17 @@ scenario_gpu(void)
 	 * named x once replaced the component selector of the R32 load. */
 	CHECK(strstr(cam_gpu_source,"raw.read(uint2((a),(cy>>1))).x") &&
 	    strstr(cam_gpu_source,"raw.read(uint2((a+1),(cy>>1))).x"), "two packed reads use the first channel");
+	CHECK(strstr(cam_b_source,"tid.y >= 564u") && strstr(cam_c_source,"constant int *p") &&
+	    strstr(cam_c_source,"lut.read") && strstr(cam_d_source,"raw_two") && strstr(cam_e_source,"raw_two") &&
+	    strstr(cam_e_source,"rows.read") && strstr(cam_write_source,"uv.write") &&
+	    strstr(cam_read_source,"match[0]") && !strstr(cam_read_source,"luma.write"), "device variants and guarded probes");
 	enum { pitch = 1536, yn = CAM_H*pitch, total = yn + yn/2 };
 	struct hakios_camera_frame f = { .width=4000, .height=3000, .stride=5008, .format=1, .black=64 };
 	uint32_t *raw = malloc(5008*3000);
 	uint8_t *cpu = malloc(total), *gpu = malloc(total);
 	int *params = malloc(CAM_WORDS*sizeof(int));
-	if (!raw || !cpu || !gpu || !params) abort();
+	int *tables = calloc(CAM_TEXTURE_WORDS,sizeof(int));
+	if (!raw || !cpu || !gpu || !params || !tables) abort();
 	unsigned seed = 729;
 	for (int i = 0; i < 5008*750; ++i) raw[i] = seed = 1664525u*seed + 1013904223u;
 	struct isp isp;
@@ -649,6 +677,7 @@ scenario_gpu(void)
 			for (int x = 0; x < CAM_W; x += 2)
 				isp_gpu_pair(raw,params,x,row,gpu,gpu+yn,pitch);
 		CHECK(!memcmp(cpu,gpu,total), "RAW10 and both plane pitches, case %d", j);
+		try_pixels(raw, &isp, &f, params, tables, cpu, gpu, pitch);
 	}
 	/* Match draw_card after a real preview conversion, including the short
 	 * bar at frame 31, wrap at 32, both crops and untouched row padding. */
@@ -674,12 +703,14 @@ scenario_gpu(void)
 			for (int x = 0; x < CAM_W; x += 2)
 				isp_gpu_pair(raw,params,x,row,gpu,gpu+yn,pitch);
 		CHECK(!memcmp(cpu,gpu,total), "grey card with frame %u, both planes and row padding", frames[j]);
+		try_pixels(raw, &isp, &f, params, tables, cpu, gpu, pitch);
 	}
 	isp.zoom = 1.75f;
 	CHECK(!isp_gpu_params(params, &isp, &f), "intermediate zoom");
 	isp.zoom = 1;
 	f.stride--;
 	CHECK(!isp_gpu_params(params, &isp, &f), "unknown stride");
+	free(tables);
 	free(params);
 	free(cpu);
 	free(gpu);

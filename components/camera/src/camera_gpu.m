@@ -23,11 +23,63 @@
 static id<IMX582Reader> gpu;
 static id<MTLCommandQueue> queue;
 static id<MTLBuffer> params;
-static id<MTLComputePipelineState> pipeline;
+static id<MTLComputePipelineState> pipelines[CAM_PIPELINES];
+static id<MTLBuffer> tables, scratch;
+static id<MTLTexture> columns, rows, lut, scratch_y, scratch_uv;
+static bool trials_ready;
 static int ready; /* 0 building, -1 unavailable, 1 ready */
 
+static bool
+prepare_pipe(unsigned k, const char *source, NSString *name, unsigned threads)
+{
+	NSError *err = nil;
+	id<MTLLibrary> lib = [[gpu newLibraryWithSource:[NSString stringWithUTF8String:source]
+	    options:nil error:&err] autorelease];
+	id<MTLFunction> fn = [[lib newFunctionWithName:name] autorelease];
+	if (fn) pipelines[k] = [gpu newComputePipelineStateWithFunction:fn error:&err];
+	bool ok = pipelines[k] && pipelines[k].maxTotalThreadsPerThreadgroup >= threads;
+	if (k != CAM_A || !ok)
+		fprintf(stderr, "hakios: camera: cam-gpu pipeline=%s ok=%d group=%u wave=%u\n",
+		    name.UTF8String, ok, threads, (unsigned)pipelines[k].threadExecutionWidth);
+	return ok;
+}
+
+static id<MTLTexture>
+view(id<MTLBuffer> buffer, MTLPixelFormat format, unsigned w, unsigned h, unsigned offset, unsigned pitch, bool writeOnly)
+{
+	/* Aligned buffer views must not use a snapshot of yesterday's tables. */
+	if ((offset | pitch) & 63) return nil;
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+	d.usage = writeOnly ? MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
+	d.storageMode = MTLStorageModeShared;
+	return [buffer newTextureWithDescriptor:d offset:offset bytesPerRow:pitch];
+}
+
+static bool
+prepare_trials(void)
+{
+	/* Allocate once for the capture service. Never bind either scratch
+	 * plane as a live output. All three tables are views, not uploads. */
+	enum { pitch = 1536, yn = CAM_H*pitch };
+	tables = [gpu newBufferWithLength:CAM_TEXTURE_WORDS*sizeof(int) options:MTLResourceStorageModeShared];
+	scratch = [gpu newBufferWithLength:yn+yn/2 options:MTLResourceStorageModeShared];
+	if (!tables.contents || !scratch) return false;
+	columns = view(tables, MTLPixelFormatRGBA32Uint, CAM_W, 1, CAM_X*4, CAM_W*16, false);
+	rows = view(tables, MTLPixelFormatRGBA32Uint, 18, CAM_H, CAM_Y*4, CAM_ROW_INTS*4, false);
+	lut = view(tables, MTLPixelFormatR8Uint, 64, 64, CAM_LUT*4, 64, false);
+	scratch_y = view(scratch, MTLPixelFormatR8Uint, CAM_W, CAM_H, 0, pitch, true);
+	scratch_uv = view(scratch, MTLPixelFormatRG8Uint, CAM_W/2, CAM_H/2, yn, pitch, true);
+	if (!columns || !rows || !lut || !scratch_y || !scratch_uv) return false;
+	return prepare_pipe(CAM_B, cam_b_source, @"cam_b", 128) &&
+	    prepare_pipe(CAM_C, cam_c_source, @"cam_c", 128) &&
+	    prepare_pipe(CAM_D, cam_d_source, @"cam_d", 128) &&
+	    prepare_pipe(CAM_E, cam_e_source, @"cam_e", 128) &&
+	    prepare_pipe(CAM_READ, cam_read_source, @"cam_read", 32) &&
+	    prepare_pipe(CAM_WRITE, cam_write_source, @"cam_write", 32);
+}
+
 void
-cam_gpu_warm(void)
+cam_gpu_warm(bool trial)
 {
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
@@ -37,23 +89,21 @@ cam_gpu_warm(void)
 				@try {
 					gpu = (id<IMX582Reader>)MTLCreateSystemDefaultDevice();
 					if ([gpu respondsToSelector:@selector(newHakiosRAW10Texture:length:)]) {
-						why = "library";
-						NSError *err = nil;
-						id<MTLLibrary> lib = [[gpu newLibraryWithSource:[NSString stringWithUTF8String:cam_gpu_source]
-						    options:nil error:&err] autorelease];
-						id<MTLFunction> fn = [[lib newFunctionWithName:@"cam_raw"] autorelease];
-						if (fn) {
-							why = "pipeline";
-							pipeline = [gpu newComputePipelineStateWithFunction:fn error:&err];
-							if (pipeline && pipeline.maxTotalThreadsPerThreadgroup >= 32) {
-								why = "resources";
-								queue = [gpu newCommandQueue];
-								params = [gpu newBufferWithLength:CAM_WORDS*sizeof(int) options:MTLResourceStorageModeShared];
-								if (queue && params.contents) why = NULL;
-							}
+						why = "pipeline";
+						if (prepare_pipe(CAM_A, cam_gpu_source, @"cam_raw", 32)) {
+							why = "resources";
+							queue = [gpu newCommandQueue];
+							params = [gpu newBufferWithLength:CAM_WORDS*sizeof(int) options:MTLResourceStorageModeShared];
+							if (queue && params.contents) why = NULL;
 						}
 					}
 				} @catch (id exception) { why = "exception"; }
+				if (!why && trial) {
+					@try { trials_ready = prepare_trials(); }
+					@catch (id exception) { trials_ready = false; }
+					fprintf(stderr, "hakios: camera: cam-gpu try=%s A_wave=%u constants=48B views=shared\n",
+					    trials_ready ? "armed" : "unavailable, baseline only", (unsigned)pipelines[CAM_A].threadExecutionWidth);
+				}
 				fprintf(stderr, "hakios: camera: cam-gpu prepare=%s\n", why ? why : "ready");
 				__atomic_store_n(&ready, why ? -1 : 1, __ATOMIC_RELEASE);
 			}
@@ -89,17 +139,9 @@ uptime_seconds(void)
 }
 
 static bool
-render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, const char **why,
-    struct cam_gpu_time *t)
+run_pass(unsigned k, id<MTLTexture> raw, id<MTLTexture> y, id<MTLTexture> uv,
+    bool *pending, const char **why, struct cam_gpu_time *t)
 {
-	double begin = uptime_seconds();
-	*why = "planes";
-	id<MTLTexture> y = plane(s,0), uv = plane(s,1);
-	if (!y || !uv) return false;
-	*why = "import";
-	id<MTLTexture> raw = [[gpu newHakiosRAW10Texture:(void *)(uintptr_t)loan->address length:loan->bytes] autorelease];
-	if (!raw) return false;
-	t->import_ms = (uptime_seconds() - begin) * 1000;
 	*why = "encoder";
 	id<IMX582Submission> cmd = (id<IMX582Submission>)[queue commandBuffer];
 	/* An older engine can still render. Probe only this buffer, before
@@ -109,12 +151,30 @@ render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, co
 	} @catch (id exception) {}
 	id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
 	if (!e) return false;
-	[e setComputePipelineState:pipeline];
-	[e setBuffer:params offset:0 atIndex:0];
-	[e setTexture:raw atIndex:0];
+	[e setComputePipelineState:pipelines[k]];
+	if (k == CAM_C || k == CAM_E) {
+		/* Only the matrix and three scalar controls go through the
+		 * 48-byte immediate binding. No image bytes go through it. */
+		[e setBytes:tables.contents length:12*sizeof(int) atIndex:0];
+		[e setTexture:columns atIndex:3];
+		[e setTexture:rows atIndex:4];
+		[e setTexture:lut atIndex:5];
+	} else if (k != CAM_WRITE) {
+		[e setBuffer:params offset:0 atIndex:0];
+	}
+	if (k == CAM_READ) {
+		int never = 65536;
+		[e setBytes:&never length:sizeof(never) atIndex:1];
+	}
+	if (k != CAM_WRITE) [e setTexture:raw atIndex:0];
 	[e setTexture:y atIndex:1];
-	[e setTexture:uv atIndex:2];
-	[e dispatchThreadgroups:MTLSizeMake(CAM_W/16,CAM_H/8,1) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+	if (k != CAM_READ) [e setTexture:uv atIndex:2];
+	if (k >= CAM_B && k <= CAM_E) {
+		/* One dispatch. The last group row has four spare rows. */
+		[e dispatchThreadgroups:MTLSizeMake(CAM_W/32,(CAM_H+15)/16,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
+	} else {
+		[e dispatchThreadgroups:MTLSizeMake(CAM_W/16,CAM_H/8,1) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+	}
 	[e endEncoding];
 	*why = "dispatch";
 	if (![cmd respondsToSelector:@selector(hakiosCameraDispatchReady)] || ![cmd hakiosCameraDispatchReady])
@@ -141,9 +201,41 @@ render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, co
 	return true;
 }
 
+static bool
+render(IOSurfaceRef s, const struct hakios_camera_lease *loan, bool *pending, const char **why,
+    struct cam_gpu_time *t)
+{
+	double begin = uptime_seconds();
+	*why = "planes";
+	id<MTLTexture> y = plane(s,0), uv = plane(s,1);
+	if (!y || !uv) return false;
+	*why = "import";
+	id<MTLTexture> raw = [[gpu newHakiosRAW10Texture:(void *)(uintptr_t)loan->address length:loan->bytes] autorelease];
+	if (!raw) return false;
+	t->import_ms = (uptime_seconds() - begin) * 1000;
+	if (!run_pass(cam_trial_live(t->trial), raw, y, uv, pending, why, t)) return false;
+
+	/* The live A picture is complete. F gets a separate command buffer
+	 * and timing range. Keep the same RAW lease until both fences are
+	 * certain. A refused probe cannot discard a completed picture. */
+	unsigned probe = cam_trial_probe(t->trial);
+	if (probe) {
+		struct cam_gpu_time f = {0};
+		@try {
+			if (run_pass(probe, raw, scratch_y, scratch_uv, pending, why, &f) &&
+			    f.sampled && f.dispatch_ms > 0 && f.dispatch_ms <= (f.told - f.commit)*1000) {
+				t->probe_ok = true;
+				t->probe_ms = f.dispatch_ms;
+			}
+		} @catch (id exception) { *why = "scratch-exception"; }
+		if (*pending) return false;
+	}
+	return true;
+}
+
 enum cam_result
 cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp *isp, CVPixelBufferRef pb, int card,
-    const char **why, struct cam_gpu_time *t)
+    unsigned step, const char **why, struct cam_gpu_time *t)
 {
 	*t = (struct cam_gpu_time){0};
 	int state = __atomic_load_n(&ready, __ATOMIC_ACQUIRE);
@@ -154,12 +246,16 @@ cam_gpu_run(int device, const struct hakios_camera_lease *loan, const struct isp
 	if (!hakios_camera_lease_valid(loan) || CVPixelBufferGetWidth(pb) != CAM_W ||
 	    CVPixelBufferGetHeight(pb) != CAM_H || CVPixelBufferGetPixelFormatType(pb) != '420f') return CAM_FALLBACK;
 	if (isp->zoom != 1 && isp->zoom != 2) return CAM_INTERMEDIATE;
+	t->trial = trials_ready && step <= CAM_TRIAL ? step : 0;
 	bool armed = false, pending = false, finished = false;
 	@try {
 		@autoreleasepool {
 			*why = "parameters";
-			if (!isp_gpu_params(params.contents, isp, &loan->frame)) return CAM_FALLBACK;
-			((int *)params.contents)[11] = card;
+			bool tex = cam_trial_tables(t->trial);
+			int *p = tex ? tables.contents : params.contents;
+			if (!(tex ? isp_gpu_tables(p, isp, &loan->frame) : isp_gpu_params(p, isp, &loan->frame)))
+				return CAM_FALLBACK;
+			p[11] = card;
 			*why = "planes";
 			IOSurfaceRef s = CVPixelBufferGetIOSurface(pb);
 			if (!s || IOSurfaceGetPlaneCount(s) != 2) return CAM_FALLBACK;
