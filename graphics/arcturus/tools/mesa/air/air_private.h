@@ -69,6 +69,7 @@ struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
    bool is_image;                    /* a texture the shader writes: an image, not a view */
+   bool write_array;                 /* direct array of write-only textures */
    uint8_t array_length;             /* direct texture or sampler arrays only */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */

@@ -2217,6 +2217,85 @@ TEST(compiler_apple3_texture_arrays_refuse_malformed_descriptors) {
     compilerSetApple3(saved);
 }
 
+// The two handles occupy the last two Metal image slots. Check declarations
+// and the stores ir3 sees separately. A duplicated first handle would leave
+// the second slot declared but unwritten.
+TEST(compiler_apple3_direct_write_array_has_two_half_images) {
+    const bool saved = compilerSetApple3(true);
+    auto k = checkAirKernel("apple3_array_write");
+    if (k) {
+        CHECK_EQ(k->kernel.numTextureSlots, 0u);
+        CHECK_EQ(k->kernel.numIbos, 32u);
+        CHECK_EQ(k->resources.size(), 2u);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& tx = k->kernel.textures[30 + i];
+            CHECK_EQ(tx.kind, kTexImage);
+            CHECK_EQ(tx.dim, kTexDim2D);
+            CHECK_EQ(tx.element, kElemFloat);
+            CHECK_EQ(tx.bits, 16u);
+            CHECK(tx.write && !tx.read && !tx.isArray);
+            if (i >= k->resources.size()) continue;
+            const auto& r = k->resources[i];
+            CHECK_EQ(r.index, 30 + i);
+            CHECK(r.kind == Resource::kImage && r.write && !r.read);
+            CHECK(r.typeName == "texture2d<half, write>");
+        }
+
+        // The dispatch must supply both image descriptors in Metal order.
+        Gpu gpu(std::make_unique<FakeGpu>());
+        TextureDesc td;
+        td.format = PixelFormat::kRGBA16Float;
+        td.usage = kTextureUsageWrite;
+        std::string why;
+        auto first = Texture::make(gpu, td, &why);
+        auto second = Texture::make(gpu, td, &why);
+        CHECK(first && second);
+        if (first && second) {
+            Bindings bindings;
+            bindings.textures.resize(32);
+            bindings.textures[30] = first.get();
+            const uint32_t one[] = {1, 1, 1};
+            alignas(64) uint8_t table[compute::kTableBytes] = {};
+            auto encode = [&]() {
+                pm4::Stream stream;
+                return compute::encode(stream, k->kernel, one, one, bindings, nullptr, 0x10000, 0x20000, table, &why);
+            };
+            CHECK(!encode());
+            CHECK(why.find("no texture bound at index 31") != std::string::npos);
+            bindings.textures[31] = second.get();
+            CHECK(encode());
+            for (unsigned i : {30u, 31u}) {
+                auto expected = bindings.textures[i]->storageDescriptor();
+                CHECK(!memcmp(table + compute::kTableIbosAt + 64 * i, expected.dword, sizeof(expected.dword)));
+            }
+        }
+    }
+
+    compilerSetApple3(saved);
+}
+
+TEST(compiler_apple3_direct_write_array_refuses_unsafe_access) {
+    const bool saved = compilerSetApple3(true);
+    auto dynamic = bitcodeOf("apple3_array_write_dynamic");
+    CHECK(!dynamic.empty());
+    std::string why;
+    CHECK(!compileAir(dynamic.data(), dynamic.size(), &why));
+    CHECK(why.find("write texture array indexed at run time") != std::string::npos);
+    for (const char* wrong : {"array<texture2d<half, write>, 3>", "array<texture2d<half, read >, 2>",
+                              "array<texture2d<bool, write>, 2>"}) {
+        auto bc = bitcodeOf("apple3_array_write");
+        const std::string from = "array<texture2d<half, write>, 2>";
+        auto it = std::search(bc.begin(), bc.end(), from.begin(), from.end());
+        CHECK(it != bc.end() && from.size() == strlen(wrong));
+        if (it == bc.end() || from.size() != strlen(wrong)) continue;
+        std::copy_n(wrong, from.size(), it);
+        why.clear();
+        CHECK(!compileAir(bc.data(), bc.size(), &why));
+        CHECK(why.find("direct array") != std::string::npos);
+    }
+    compilerSetApple3(saved);
+}
+
 // Evaluate the actual AIR lowering for all four pairs, not just its masks.
 // Substitute a distinct constant for each (texture, sampler) instruction and
 // lane id, then fold through the shader's selects to the stored float.
