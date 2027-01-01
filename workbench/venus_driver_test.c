@@ -85,7 +85,7 @@ static void test_barrier(void), test_flush(uintptr_t start, uintptr_t end), test
 /* ---- what this scenario's hardware is like ---------------------------------------------------------------- */
 
 static struct {
-	bool in_use, divider, pll_stuck, domain_stuck, tbu_stuck, clock_stuck, root_stuck, no_version, controller_dead;      /* the unit */
+	bool in_use, divider, ahb_shown, xo_stuck, pll_stuck, domain_stuck, tbu_stuck, clock_stuck, root_stuck, no_version, controller_dead;      /* the unit */
 	bool never_rests, nom_deaf, bus_deaf, no_bus;
 	bool no_call, refuses_header, refuses_place, refuses_image, refuses_protect, keeps_it;                          /* TrustZone */
 	bool image_rots, lost_part, wrong_kind, overlaps, outside;                                                      /* the image */
@@ -456,9 +456,11 @@ cc_read(uint32_t at)
 		return domain_has_power(at) ? v | OFF : v & ~OFF;
 	case 0xc34:
 		return mvs0c_runs() ? v & ~OFF : v | OFF;
-	case 0xd34:
-	case 0xe58:
+	case 0xe58:                                     /* (the phone: 0 whatever is written, unless as.ahb_shown) */
+		return !as.ahb_shown ? 0 : v & 1 ? v & ~OFF : v | OFF;
 	case 0xeec:
+		return v & 1 && !as.xo_stuck ? v & ~OFF : v | OFF;
+	case 0xd34:
 		return v & 1 ? v & ~OFF : v | OFF;
 	}
 	return v;
@@ -526,6 +528,10 @@ cc_write(uint32_t at, uint32_t value)
 		}
 		break;
 	case 0xe58:
+		if (!as.ahb_shown) {
+			return;
+		}
+		break;
 	case 0xeec:
 		break;
 	default:
@@ -1577,6 +1583,8 @@ refused(const char *arguments, const char *says, const char *calls)
 
 static void in_use(void) { as.in_use = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: somebody uses the unit", ""); CHECK(cc_writes == 0 && unit_touches == 0, "not touched"); as_found(); }
 static void divider(void) { as.divider = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: the unit's clock dividers are not by two and by three", ""); CHECK(cc_writes == 0, "not touched"); as_found(); }
+static void xo_stuck(void) { as.xo_stuck = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: a clock of the unit's clock controller stands still", ""); CHECK(unit_touches == 0, "not touched"); as_found(); }
+static void ahb_shown(void) { as.ahb_shown = true; refused("venus=1 venus_step=1 venus_pause=0", "step=1 over, 1 of 1 done", ""); CHECK(!logged("not ours to switch"), "its bit holds"); as_found(); }
 static void controller_dead(void) { as.controller_dead = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: the clock controller does not answer", ""); CHECK(cc_writes == 0, "not touched"); as_found(); }
 static void pll_stuck(void) { as.pll_stuck = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: the PLL does not lock", ""); CHECK(unit_touches == 0, "not touched"); as_found(); }
 static void domain_stuck(void) { as.domain_stuck = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: a power domain", ""); CHECK(unit_touches == 0, "not touched"); as_found(); }
@@ -1799,7 +1807,7 @@ main(int argc, char **argv)
 		{ "off", off }, { "step1", step1 }, { "step2", step2 }, { "step3", step3 }, { "step4", step4 }, { "step5", step5 }, { "late", late }, { "holds_back", holds_back }, { "header_apart", header_apart },
 		{ "mild_property", mild_property }, { "no_session", no_session }, { "no_picture", no_picture }, { "flat", flat }, { "encodes_wrong", encodes_wrong },
 		{ "too_many_bytes", too_many_bytes }, { "unknown_property", unknown_property }, { "no_end", no_end }, { "in_use", in_use },
-		{ "divider", divider }, { "controller_dead", controller_dead }, { "pll_stuck", pll_stuck }, { "domain_stuck", domain_stuck },
+		{ "divider", divider }, { "xo_stuck", xo_stuck }, { "ahb_shown", ahb_shown }, { "controller_dead", controller_dead }, { "pll_stuck", pll_stuck }, { "domain_stuck", domain_stuck },
 		{ "tbu_stuck", tbu_stuck }, { "clock_stuck", clock_stuck }, { "no_version", no_version }, { "no_bus", no_bus }, { "root_stuck", root_stuck },
 		{ "nom_deaf", nom_deaf }, { "bus_deaf", bus_deaf }, { "never_rests", never_rests }, { "no_call", no_call }, { "refuses_header", refuses_header },
 		{ "refuses_place", refuses_place }, { "refuses_image", refuses_image }, { "refuses_protect", refuses_protect }, { "keeps_it", keeps_it },

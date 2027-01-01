@@ -327,6 +327,49 @@ unit_is_free(void)
 	return true;
 }
 
+/*
+ * The clock controller's own two clocks, VIDEO_CC_AHB_CLK and VIDEO_CC_XO_CLK. Both drivers set their bits once, for good, and
+ * never look whether they hold. On this phone the first reads 0 whatever is written to it (vn1, 2027-01-02): it is not the
+ * kernel's to switch, and it runs, or nothing else here would answer. So the bits are asked for, and what counts is that
+ * neither clock says it stands still.
+ */
+static const uint32_t kept_at[2] = { CC_AHB, CC_XO };
+static bool kept_asked[2];
+
+static bool
+kept_on(void)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		const uint32_t was = rd(videocc.base + kept_at[i]);
+
+		if (!(was & CC_CBCR_ENABLE)) {
+			kept_asked[i] = true;
+			wr(videocc.base + kept_at[i], was | CC_CBCR_ENABLE);
+			hakios_barrier();
+		}
+		if (!hakios_cc_wait(&videocc, kept_at[i], CC_CBCR_OFF, 0, CC_BRANCH_US)) {
+			return false;
+		}
+		if (!(rd(videocc.base + kept_at[i]) & CC_CBCR_ENABLE)) {
+			say("venus: %u: videocc %#x reads %#x after its bit was set: not ours to switch, and it runs\n", step, kept_at[i],
+			    rd(videocc.base + kept_at[i]));
+		}
+	}
+	return true;
+}
+
+static void
+kept_back(void)
+{
+	for (unsigned i = 2; i-- > 0;) {
+		if (kept_asked[i]) {
+			wr(videocc.base + kept_at[i], rd(videocc.base + kept_at[i]) & ~CC_CBCR_ENABLE);
+			hakios_barrier();
+			kept_asked[i] = false;
+		}
+	}
+}
+
 /* A power domain of the unit's: how it is to come up, as both drivers set it, then on. */
 static bool
 domain_on(uint32_t at, const char *name)
@@ -495,8 +538,10 @@ unit_on(void)
 			return no("the SMMU's part for the unit does not come on");
 		}
 	}
-	if (!hakios_cc_branch_on(&domains_on, &videocc, CC_AHB, "ahb") || !hakios_cc_branch_on(&domains_on, &videocc, CC_XO, "xo") ||
-	    !domain_on(CC_MVS0C_DOMAIN, "mvs0c") || !domain_on(CC_MVS0_DOMAIN, "mvs0")) {
+	if (!kept_on()) {
+		return no("a clock of the unit's clock controller stands still");
+	}
+	if (!domain_on(CC_MVS0C_DOMAIN, "mvs0c") || !domain_on(CC_MVS0_DOMAIN, "mvs0")) {
 		return no("a power domain of the unit does not come on");
 	}
 	if (!unit_reset()) {
@@ -546,6 +591,7 @@ unit_off(void)
 		wrong += hakios_cc_undo(&domains_on);
 		hakios_barrier();
 	}
+	kept_back();
 	if (up.videocc) {                               /* (while its bus clock still runs) */
 		wrong += held_look(HELD_IN_GCC, HELD, true);
 		up.videocc = false;
