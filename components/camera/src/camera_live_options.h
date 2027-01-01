@@ -60,4 +60,10 @@ preview_live_front(const char *args)
 	return preview_live_main(args) && preview_option(args, "cam_front", 1);
 }
 
+static inline bool
+preview_live_wide(const char *args)
+{
+	return preview_live_main(args) && preview_option(args, "cam_wide", 1);
+}
+
 #endif

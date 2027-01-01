@@ -136,6 +136,7 @@ run alioth_gpu_guard_test -I"$SRC" -I"$BOARDS" "$HERE/alioth_gpu_guard_test.c"
 python3 -B "$HERE/../components/camera/tools/test_alioth_camera.py" 2>&1 | tail -3 || failed=1
 run camera_photo_test -pthread "$HERE/camera_photo_test.c"
 run camera_front_app_test "$HERE/camera_front_app_test.c"
+run camera_wide_app_test "$HERE/camera_wide_app_test.c"
 run camera_video_app_test -pthread "$HERE/camera_video_app_test.c"
 run alioth_camera_bars_test -I"$SRC" "$HERE/alioth_camera_bars_test.c"
 run alioth_camera_dma_test -I"$SRC" "$HERE/alioth_camera_dma_test.c"

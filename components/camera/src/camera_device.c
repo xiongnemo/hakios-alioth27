@@ -131,6 +131,7 @@ static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
+static CFStringRef port_wide;           /* kFigCapturePortType_BackFacingSuperWideCamera (the iPhones with one: else NULL) */
 
 /*
  * The frames' metadata: what H10ISP's stream attaches to every frame (a dictionary under
@@ -178,6 +179,8 @@ find_functions(void)
 	port_back = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	port_wide = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_attachment = port != NULL ? *port : NULL;
 	for (int i = 0; i < MD_KEYS; i++) {
@@ -494,7 +497,10 @@ static const struct camera {
 	 * (28.11). 0: 1.
 	 */
 	double          base_zoom;
-} cameras[2] = {
+	/* The K40's module behind it: its number in the kernel's frames (Android's: 0 main, 1 front, 2 ultra-wide), its chip. */
+	uint32_t        sensor;
+	const char      *chip;
+} cameras[] = {
 #ifdef HAKIOS_IOS27
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
@@ -503,10 +509,21 @@ static const struct camera {
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, CAMERA_WIDE_BASE },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, CAMERA_WIDE_BASE,  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
+	  0, "IMX582" },
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
-	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
+	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0, 1, "S5K3T2" },
+	/*
+	 * N104's second rear camera: the same plist's, whose "Back Ultra Wide Camera" has a sensor of 3024 lines in the
+	 * formats it takes over from the back camera, and a front-end scaler of 1648. Lens 1 of sensor 0x0372, 1.54 mm, and no
+	 * actuator (CameraSetup.plist). The field of view is the iPhone's too, 106 degrees across; the K40's own, by its maker's
+	 * 119 corner to corner, is within a degree or two of it. Published on its own, never as a constituent of a dual
+	 * camera: the device names no synchronized streams, and CMCapture disables the dual one for that.
+	 */
+	{ false, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 106.0,
+	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 },
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0372, 1.0, 2, "IMX355" },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
@@ -514,6 +531,8 @@ static const struct camera {
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
 #endif
 };
+
+#define CAMERAS ((int)(sizeof(cameras) / sizeof(cameras[0])))
 
 /* the kernel's sensor whose frames a camera shows: the board's; a phone with no front camera gives the back one's */
 static uint32_t
@@ -539,7 +558,8 @@ struct stream {
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
-	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units (cameras[].base_zoom) */
+	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units (base_zoom) */
+	double          base_zoom;      /* cameras[].base_zoom, but where the ultra-wide is a camera of its own: then each camera's is 1 */
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            preview4;
@@ -547,7 +567,7 @@ struct stream {
 	uint64_t        render_wall, render_busy, render_cpu_ns;
 	unsigned        render_four;    /* complete conversions during this timing window */
 	bool            kona_live;      /* K40 private service, one leased sensor at a time */
-	bool            switchable;     /* request a module before the first read of every open */
+	bool            switchable;     /* more than one module: one is asked for before the first read of every open */
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
@@ -573,13 +593,13 @@ wide_request(const struct stream *s)
 {
 	float request;
 	__atomic_load(&s->zoom_asked, &request, __ATOMIC_RELAXED);
-	return request > 0 ? request : CAMERA_WIDE_BASE;
+	return request > 0 ? request : (float)s->base_zoom;
 }
 
 static float
-wide_crop(float request)
+wide_crop(const struct stream *s, float request)
 {
-	return request > CAMERA_WIDE_BASE ? (float)(request / CAMERA_WIDE_BASE) : 1;
+	return request > s->base_zoom ? (float)(request / s->base_zoom) : 1;
 }
 #endif
 
@@ -676,7 +696,7 @@ picture_configs(struct stream *s, CFIndex n, const void **keys, const void **val
 		}
 		replace[k] = true;
 		if (CFGetTypeID(values[i]) != CFDictionaryGetTypeID()) continue;
-		next[k] = picture_config(&s->out[k], values[i], s->camera->front ? "S5K3T2" : "IMX582");
+		next[k] = picture_config(&s->out[k], values[i], s->camera->chip);
 		if (!next[k]) goto done;
 	}
 	for (int k = 0; k < OUTPUTS; k++) {
@@ -728,10 +748,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 * focus actuator and stabilisation integrator as well, and fails the stream's start without them
 		 * ("lensIDcf && actuatorIDcf && integratorIDcf", -12783: the session never ran). The tuning's
 		 * FocalLengthCharacterization knows lens 1 with actuator 1 on the back camera, and lens 1 with none
-		 * (a fixed focus) on the front one.
+		 * (a fixed focus) on the front one, and so on the ultra-wide.
 		 */
 		put(info, "ModuleLensID", number_i(1));
-		put(info, "ModuleActuatorID", number_i(port_front != NULL && CFEqual(s->port, port_front) ? 0 : 1));
+		put(info, "ModuleActuatorID", number_i(s->camera->sensor || s->camera->front ? 0 : 1));
 		put(info, "ModuleIntegratorID", number_i(1));
 		value = info;
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
@@ -829,7 +849,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 #ifdef HAKIOS_IOS27
 		if (s->zoom_mode == 1) answer = wide_request(s);
 		if (s->zoom_mode && __atomic_fetch_add(&s->zoom_reads, 1, __ATOMIC_RELAXED) < 8)
-			say("stream: IMX582 zoom read=%.3f option=%u", answer, s->zoom_mode);
+			say("stream: %s zoom read=%.3f option=%u", s->camera->chip, answer, s->zoom_mode);
 #endif
 		value = number_f(answer);
 	} else if (key_is(key, "SupportedColorSpaces")) {
@@ -950,13 +970,13 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		/* (in the sensor's own terms: what the graph asked over the camera's base zoom, never less than the whole sensor;
 		 * NaN: 1, not a NaN crop) */
-		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
+		double base = s->base_zoom;
 
 #ifdef HAKIOS_IOS27
 		if (s->zoom_mode) {
 			float request = !isfinite(zoom) || zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : (float)zoom;
 			if (__atomic_fetch_add(&s->zoom_lines, 1, __ATOMIC_RELAXED) < 16)
-				say("stream: IMX582 zoom request=%.3f crop=%.3f option=%u", zoom, wide_crop(request), s->zoom_mode);
+				say("stream: %s zoom request=%.3f crop=%.3f option=%u", s->camera->chip, zoom, wide_crop(s, request), s->zoom_mode);
 			if (s->zoom_mode == 1) {
 				__atomic_store(&s->zoom_asked, &request, __ATOMIC_RELAXED);
 				return 0;
@@ -1091,7 +1111,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 	    key_is(key, "PeakTrackingFocusNow") || key_is(key, "LockAFNow") || key_is(key, "ManualFocusNow") ||
 	    key_is(key, "AFWindowParams") || key_is(key, "AutoFocusMode")) {
-		if (s->kona_live && s->camera->front) return 0; /* fixed focus */
+		if (s->kona_live && s->camera->sensor) return 0; /* fixed focus */
 		/*
 		 * Camera.app's tap: AutoFocusMode "AutoFocusModeWeightedSum", AFWindowParams an array of
 		 * { hStart, vStart, width, height, weight } in thousandths of the frame (the first window is
@@ -1178,10 +1198,11 @@ static bool test_card;
 static void
 live_policy(struct stream *s, struct fmt formats[FORMATS], const char *args)
 {
-	s->switchable = preview_live_front(args);
-	s->preview4 = !s->camera->front && preview4_requested(args);
+	const bool main = s->camera->sensor == 0;       /* (the quick ways to a picture are written for the IMX582's) */
+	s->switchable = preview_live_front(args) || preview_live_wide(args);
+	s->preview4 = main && preview4_requested(args);
 	s->ae30 = preview_option_or(args, "cam_ae30", 3, preview_live_main(args) ? 3 : 0);
-	if (!s->camera->front) {
+	if (main) {
 		test_card = preview_option(args, "camera_card", 1) != 0;
 		if (test_card) say("camera_card=1: a test card in place of the moving picture");
 		s->gpu_preview = preview_gpu_mode(args);
@@ -1197,10 +1218,10 @@ live_policy(struct stream *s, struct fmt formats[FORMATS], const char *args)
 	 * An explicit wide pool still controls the ISP crop in deliver(). */
 	struct fmt *fes = &formats[1];
 	bool live_rear = preview_option(args, "alioth_cam", 1) && preview_option(args, "cam", 5) == 5;
-	if (preview_option_or(args, "cam_43", 1, live_rear) && fes->fes_width == 2304 && fes->fes_height == 1728) {
+	if (preview_option_or(args, "cam_43", 1, live_rear) && !s->camera->front && fes->fes_width == 2304) {
 		fes->crop_width = formats[0].crop_width;
 		fes->crop_height = formats[0].crop_height;
-		say("IMX582 cam_43 format=1 StillImage native=%dx%d", fes->crop_width, fes->crop_height);
+		say("%s cam_43 format=1 StillImage native=%dx%d", s->camera->chip, fes->crop_width, fes->crop_height);
 	}
 }
 
@@ -1589,7 +1610,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 */
 	/* (in the units it asked in: the sensor's zoom times the camera's base, or what it asked when that was less) */
 	{
-		double base = st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1, asked = frame_request > 0 ? frame_request : (st_of ? st_of->zoom_asked : 0);
+		double base = st_of != NULL ? st_of->base_zoom : 1, asked = frame_request > 0 ? frame_request : (st_of ? st_of->zoom_asked : 0);
 		double applied = isp->zoom * base;
 
 		md_put(m, MD_ZOOM, number_f(asked > 0 && asked < applied ? asked : applied));
@@ -1614,7 +1635,7 @@ still_format_zoom(const struct stream *s, CFMutableDictionaryRef m)
 	if (!z || CFGetTypeID(z) != CFNumberGetTypeID() || !CFNumberGetValue(z, kCFNumberDoubleType, &factor) ||
 	    !(factor > 1 && factor <= MAX_ZOOM) || CFDictionaryGetValue(m, key)) return;
 	CFDictionarySetValue(m, key, z);
-	say("IMX582 StillImage applied zoom=%.3f crop=%.3f", factor, wide_crop((float)factor));
+	say("%s StillImage applied zoom=%.3f crop=%.3f", s->camera->chip, factor, wide_crop(s, (float)factor));
 }
 #endif
 
@@ -2235,7 +2256,7 @@ static bool
 end_of_session(const struct stream *s, int error)
 {
 	if (s->kona_live && error == EPIPE) {
-		say("%s session ended, closing for a fresh reservation", s->camera->front ? "S5K3T2" : "IMX582");
+		say("%s session ended, closing for a fresh reservation", s->camera->chip);
 		return true;
 	}
 	if (error == EIO) {
@@ -2281,7 +2302,7 @@ worker(void *context)
 	/* Opening reserves the service but does not start the IFE. Even the
 	 * header read would start it, so select here, including on return to
 	 * the rear. Never present the previous module if a switch failed. */
-	const uint32_t expected = s->camera->front ? 1 : 0;
+	const uint32_t expected = s->camera->sensor;
 	if (s->switchable) {
 		struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = expected, .b = ~0u };
 		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
@@ -2295,7 +2316,7 @@ worker(void *context)
 		}
 	}
 	isp_init(&isp);
-	isp.neutral_if_untuned = s->kona_live && s->camera->front;
+	isp.neutral_if_untuned = s->kona_live && s->camera->sensor;
 	const bool use_four = s->kona_live && s->preview4;
 	s->render_four = 0;
 	s->render_wall = s->render_busy = s->render_cpu_ns = 0;
@@ -2327,7 +2348,7 @@ worker(void *context)
 			}
 			if (head.unused == HAKIOS_CAMERA_LOAN) {
 				if (!hakios_camera_loan_shape(&head) || head.sensor != expected ||
-				    (s->camera->front && !s->switchable) || !isp_frame_readable(&head)) {
+				    (s->camera->sensor && !s->switchable) || !isp_frame_readable(&head)) {
 					say("no compatible wired sensor for this stream");
 					break;
 				}
@@ -2438,7 +2459,7 @@ worker(void *context)
 #ifdef HAKIOS_IOS27
 		if (s->zoom_mode == 1) {
 			frame_request = wide_request(s);
-			isp.zoom = wide_crop(frame_request);
+			isp.zoom = wide_crop(s, frame_request);
 		} else
 #endif
 		{
@@ -2642,7 +2663,7 @@ worker(void *context)
  * another's frames run begins with its start: the service reserves each port in turn when it is made,
  * and a graph may reserve one and give it back, and nothing would begin the other's frames again.
  */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
+static CMBaseObjectRef all_streams[CAMERAS];    /* the device's, each at its camera's place (NULL: not published) */
 /*
  * The starts and stops of both streams, one at a time, each whole: they come from the capture graph's threads,
  * the device's RequestStreams and the streams' finalizing, and a start stops the other stream's frames. Two at
@@ -2693,7 +2714,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		return ERR_NOT_AVAILABLE;
 	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < CAMERAS; i++) {
 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
 
 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
@@ -2846,7 +2867,7 @@ stream_finalize(CMBaseObjectRef o)
 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
 	pthread_mutex_lock(&run_lock);
 	stream_stop_locked(o);
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < CAMERAS; i++) {
 		if (all_streams[i] == o) {
 			all_streams[i] = NULL;
 		}
@@ -2883,8 +2904,10 @@ stream_finalize(CMBaseObjectRef o)
 static CFStringRef
 stream_description(CMBaseObjectRef o)
 {
-	return CFRetain(stream_of(o)->camera->front ? CFSTR("<HakiosCaptureStream: the front camera>") :
-	    CFSTR("<HakiosCaptureStream: the wide camera>"));
+	const struct camera *camera = stream_of(o)->camera;
+
+	return CFRetain(camera->front ? CFSTR("<HakiosCaptureStream: the front camera>") :
+	    camera->sensor ? CFSTR("<HakiosCaptureStream: the ultra-wide camera>") : CFSTR("<HakiosCaptureStream: the wide camera>"));
 }
 
 static const struct base_class stream_base = {
@@ -2915,6 +2938,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->af_window[2] = s->af_window[3] = 0.7f;
 	s->max_fps = 30;
 	s->camera = camera;
+	s->base_zoom = camera->base_zoom > 0 ? camera->base_zoom : 1;
 	s->port = port;
 	for (int i = 0; i < OUTPUTS; i++) {
 		s->out[i].name = output_names[i];
@@ -3079,8 +3103,8 @@ static const struct device_class device_derived = { 3, NULL, device_request_stre
 static const struct vtable device_vtable = { NULL, &device_base, &device_derived };
 
 #ifdef HAKIOS_IOS27
-/* A single K40 service feeds the graph, even with both ports listed.
- * Keep the graph's unsupported-output filters for either position. */
+/* A single K40 service feeds the graph, even with two or three ports
+ * listed. Keep the graph's unsupported-output filters for any of them. */
 static bool single_live_camera;
 bool hakios_camera_single_live(void);
 
@@ -3115,6 +3139,19 @@ module_there(unsigned sensor)
 	if (why) say("the kernel on camera %u: %s%s", sensor, strerror(why), last[sensor % 3] ? "" : ": not shown");
 	return last[sensor % 3];
 }
+
+/* The ultra-wide is a camera of the device's only where it can give a picture: asked for, its port known to CMCapture, and its module one
+ * the kernel serves. Else the application would show a 0.5x that is dark. */
+static bool
+wide_there(const char *args)
+{
+	if (!preview_live_wide(args)) return false;
+	if (port_wide == NULL) {
+		say("cam_wide=1: no port type for a second rear camera: not shown");
+		return false;
+	}
+	return module_there(2);
+}
 #endif
 
 /* The vendor's device create function (as H10ISPCaptureDeviceCreate is called). */
@@ -3124,7 +3161,8 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2] = { NULL, NULL };
+	CMBaseObjectRef device = NULL, stream[CAMERAS] = { NULL }, there[CAMERAS];
+	CFIndex count = 0;
 	const char *live_args = NULL;
 #ifdef HAKIOS_IOS27
 	/* stat identifies the private K40 service before any hardware runs.
@@ -3150,41 +3188,49 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back, live_args)) == NULL) {
+	bool front = !live_args, wide = false, whole = true;
+#ifdef HAKIOS_IOS27
+	if (live_args) {
+		front = preview_live_front(live_args) && module_there(1);
+		wide = wide_there(live_args);
+	}
+#endif
+	const bool wanted[CAMERAS] = { true, front, wide };
+	const CFStringRef ports[CAMERAS] = { port_back, port_front, port_wide };
+	for (int i = 0; i < CAMERAS && whole; i++) {
+		if (wanted[i]) whole = (stream[i] = there[count++] = stream_create(allocator, &cameras[i], ports[i], live_args)) != NULL;
+	}
+	if (whole && (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL)) {
+		say("the device cannot be made");
+		whole = false;
+	}
+	if (!whole) {
+		for (int i = 0; i < CAMERAS; i++) if (stream[i]) CFRelease(stream[i]);
 		return ERR_UNSUPPORTED;
 	}
 #ifdef HAKIOS_IOS27
 	if (live_args) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
-#endif
-	bool front = !live_args;
-#ifdef HAKIOS_IOS27
-	front = front || (stream_of(stream[0])->switchable && module_there(1));
-#endif
-	if (front && (stream[1] = stream_create(allocator, &cameras[1], port_front, live_args)) == NULL) {
-		CFRelease(stream[0]);
-		return ERR_UNSUPPORTED;
+	if (wide) {
+		/* Each rear camera is then a device of its own, whose ZoomFactor 1 is its whole picture: nobody asks the main
+		 * one for the 2 that is its picture seen from the ultra-wide. */
+		stream_of(stream[2])->zoom_mode = stream_of(stream[0])->zoom_mode;
+		stream_of(stream[0])->base_zoom = 1;
 	}
-	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
-		CFRelease(stream[0]);
-		if (stream[1]) CFRelease(stream[1]);
-		say("the device cannot be made");
-		return ERR_UNSUPPORTED;
-	}
+#endif
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, front ? 2 : 1, &kCFTypeArrayCallBacks);
+	d->streams = CFArrayCreate(NULL, (const void **)there, count, &kCFTypeArrayCallBacks);
 	pthread_mutex_lock(&run_lock);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
+	memcpy(all_streams, stream, sizeof(all_streams));       /* (kept by the device's array) */
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	CFRelease(stream[0]);
-	if (stream[1]) CFRelease(stream[1]);
+	for (int i = 0; i < CAMERAS; i++) if (stream[i]) CFRelease(stream[i]);
 #ifdef HAKIOS_IOS27
 	__atomic_store_n(&single_live_camera, live_args != NULL, __ATOMIC_RELEASE);
 #endif
 	*out = device;
-	if (!front) say("the device made: IMX582 back camera only, fixed focus");
+	if (wide) say("the device made: IMX582 and IMX355 back%s, one sensor at a time", front ? ", S5K3T2 front" : "");
+	else if (!front) say("the device made: IMX582 back camera only, fixed focus");
 	else if (live_args) say("the device made: IMX582 back and S5K3T2 front, one sensor at a time");
 	else say("the device made: two streams, the back camera and the front one");
 	return 0;

@@ -687,6 +687,8 @@ static unsigned returned, bad_loan;
 static bool front_capable, reject_select, selected, wrong_header, wrong_lease, force_pipe;
 static unsigned absent;                 /* the modules the kernel has not, or refuses for the rest of its run: a bit each */
 static unsigned torch_tries, torch_zero, front_given;
+static bool wide_capable;               /* the kernel was started with the ultra-wide module asked for */
+static int ports_due;                           /* the streams a device is to have (0: one on the K40, two elsewhere) */
 #define TORCH_FD 901
 
 static int
@@ -768,7 +770,7 @@ test_read(int fd, void *buffer, size_t bytes)
 		f.unused = HAKIOS_CAMERA_LOAN;
 		f.darwin_front = front_capable ? 1 : HAKIOS_CAMERA_NONE;
 		if (front_capable && !selected) ++bad_loan;
-		if (bytes == sizeof(f) ? wrong_header : wrong_lease) f.sensor ^= 1;
+		if (bytes == sizeof(f) ? wrong_header : wrong_lease) f.sensor = f.sensor == 2 ? 0 : f.sensor ^ 1;
 		f.focus = 300;  /* even a reported position must not enable a motor */
 		memcpy(f.chip, "IMX582", 7);
 		if (f.sensor == 1) {
@@ -781,6 +783,18 @@ test_read(int fd, void *buffer, size_t bytes)
 			f.line_ns = 16080;
 			f.margin = 40;
 			f.frame_lines = f.frame_lines_min = 2064;
+			f.frame_lines_max = 0xfff0;
+			f.focus = HAKIOS_CAMERA_NO_FOCUS;
+		} else if (f.sensor == 2) {
+			memcpy(f.chip, "IMX355", 7);
+			f.width = 3280;
+			f.height = 2464;
+			f.stride = 4112;
+			f.line_ns = 13292;
+			f.margin = 40;
+			f.gain = f.gain_unity = 256;
+			f.gain_max = 4096;
+			f.frame_lines = f.frame_lines_min = 2506;
 			f.frame_lines_max = 0xfff0;
 			f.focus = HAKIOS_CAMERA_NO_FOCUS;
 		}
@@ -836,7 +850,7 @@ test_write(int fd, const void *buffer, size_t bytes)
 			loan_token = 0;
 			returned++;
 		} else if (front_capable && c->command == HAKIOS_CAMERA_SENSOR) {
-			if (selected || c->a > 1 || c->b != ~0u || c->c || c->d || c->bytes) ++bad_loan;
+			if (selected || c->a > (wide_capable ? 2u : 1u) || c->b != ~0u || c->c || c->d || c->bytes) ++bad_loan;
 			if (reject_select || (absent >> c->a & 1)) {
 				errno = reject_select ? EBUSY : ENXIO;
 				return -1;
@@ -945,6 +959,7 @@ enum cam_result cam_gpu_run(int fd, const struct hakios_camera_lease *l, const s
 #undef close
 #undef dlsym
 #undef stat
+#undef access
 
 /* CoreMedia's derived objects, as the file lays out their tables */
 static OSStatus
@@ -975,13 +990,13 @@ static CMBaseClassID test_device_class(void) { return &device_class_tag; }
 static CMBaseClassID test_stream_class(void) { return &stream_class_tag; }
 
 /* the names the file looks up: CoreMedia's and CMCapture's functions and keys */
-static CFStringRef dlsym_strings[MD_KEYS + 3];
+static CFStringRef dlsym_strings[MD_KEYS + 4];
 
 static void *
 test_dlsym(void *handle, const char *name)
 {
-	static const char *const ports[3] = { "kFigCapturePortType_BackFacingCamera", "kFigCapturePortType_FrontFacingCamera",
-		"kFigCaptureSampleBufferAttachmentKey_MetadataDictionary" };
+	static const char *const ports[4] = { "kFigCapturePortType_BackFacingCamera", "kFigCapturePortType_FrontFacingCamera",
+		"kFigCaptureSampleBufferAttachmentKey_MetadataDictionary", "kFigCapturePortType_BackFacingSuperWideCamera" };
 
 	(void)handle;
 	if (strcmp(name, "CMDerivedObjectCreate") == 0) {
@@ -996,8 +1011,8 @@ test_dlsym(void *handle, const char *name)
 	if (strcmp(name, "FigCaptureStreamGetClassID") == 0) {
 		return (void *)test_stream_class;
 	}
-	for (int i = 0; i < MD_KEYS + 3; i++) {
-		const char *known = i < 3 ? ports[i] : md_names[i - 3];
+	for (int i = 0; i < MD_KEYS + 4; i++) {
+		const char *known = i < 4 ? ports[i] : md_names[i - 4];
 
 		if (strcmp(name, known) == 0) {
 			if (dlsym_strings[i] == NULL) {
@@ -1014,6 +1029,7 @@ test_dlsym(void *handle, const char *name)
 /* a block as clang lays one out, made by hand: ^(CVPixelBufferRef, CMTime), counting the pictures it is given */
 static unsigned pictures, large_previews;
 static long live_at[2];                 /* CF objects there are at the 10th picture and at the 40th */
+static double zoom_given;               /* what the last picture says the camera zoomed it by */
 
 static void
 picture_given(void *block, CVPixelBufferRef pb, CMTime t)
@@ -1025,6 +1041,12 @@ picture_given(void *block, CVPixelBufferRef pb, CMTime t)
 		++large_previews;
 	} else {
 		CHECK(pb != NULL && pb->width == WIDTH / 2 && pb->height == HEIGHT / 2, "a picture of the pool's size");
+	}
+	if (wide_capable) {
+		CFDictionaryRef md = CVBufferGetAttachment(pb, md_attachment, NULL);
+		const struct cf *zoom = md ? CFDictionaryGetValue(md, md_key[MD_ZOOM]) : NULL;
+
+		zoom_given = zoom ? zoom->number : -1;
 	}
 	if (front_capable) __atomic_add_fetch(&front_given, 1, __ATOMIC_RELEASE);
 	pictures++;
@@ -1052,7 +1074,8 @@ device_make(void)
 	CFArrayRef streams = NULL;
 
 	CHECK(hakios_camera_device_create(NULL, NULL, &d) == 0 && d != NULL, "the device is made");
-	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == (raw_address && (!front_capable || (absent & 2)) ? 1 : 2),
+	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 &&
+	    CFArrayGetCount(streams) == (ports_due ? ports_due : raw_address && (!front_capable || (absent & 2)) ? 1 : 2),
 	    "only the installed cameras");
 	device_made = d;
 	stream_back = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
@@ -1190,6 +1213,7 @@ static Method class_getInstanceMethod(Class cls, SEL sel)
 	return NULL;
 }
 static const char *method_getTypeEncoding(Method m) { return m->abi; }
+static IMP method_getImplementation(Method m) { return m->implementation; }
 static void method_setImplementation(Method m, IMP hook) { m->implementation = hook; }
 #include "../components/camera/src/camera_iris.h"
 
@@ -1405,7 +1429,7 @@ check_zoom_points(struct stream *s)
 			md_key[MD_ZOOM] = key;
 		}
 		prior = wide_request(s);
-		isp.zoom = wide_crop(prior);
+		isp.zoom = wide_crop(s, prior);
 		for (unsigned still = 0; still < 2; ++still) {
 			uint32_t x, y, w, h;
 			crop(&isp, &f, still ? 4000 : 1504, still ? 3000 : 1128, &x, &y, &w, &h);
@@ -1568,7 +1592,7 @@ scenario_photo43(void)
 	still_zoom_key = CFSTR("NondisruptiveSwitchingFormatZoomFactor");
 	for (int i = 0; i < 3; ++i) {
 		wide_still = i == 2;
-		isp.zoom = wide_crop(i ? 4 : 2);
+		isp.zoom = wide_crop(s, i ? 4 : 2);
 		uint32_t x, y, cw, ch, px, py, pw, ph;
 		crop(&isp, &f, 1504, 1128, &px, &py, &pw, &ph);
 		int width = wide_still ? 4224 : w, height = wide_still ? 2376 : h;
@@ -1936,6 +1960,267 @@ scenario_reserved(void)
 	device_end();
 	CHECK(!outstanding, "released all workers' allocations");
 	munmap(p, bytes);
+}
+
+/* ---- the ultra-wide module as the second rear camera (cam_wide=1) ---- */
+
+#define LIVE_WIDE "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=1 "
+
+static double
+zoom_set(CMBaseObjectRef st, double factor)
+{
+	struct stream *s = stream_of(st);
+	CFNumberRef request = number_f(factor);
+
+	CHECK(!stream_set_property(st, CFSTR("ZoomFactor"), request), "a zoom is taken");
+	CFRelease(request);
+	return wide_crop(s, wide_request(s));
+}
+
+static const struct cf *
+module_info(CMBaseObjectRef st, CFStringRef key)
+{
+	static struct cf answer;
+	CFDictionaryRef info = NULL;
+
+	CHECK(!stream_copy_property(st, CFSTR("ModuleInfo"), NULL, &info) && info, "the module's numbers");
+	const struct cf *v = CFDictionaryGetValue(info, key);
+	answer = v != NULL ? *v : (struct cf){ .integer = -1 };
+	CFRelease(info);
+	return &answer;
+}
+
+/* what CMCapture finds a stream's format by, for a rear camera of N104's whose sensor has so many lines */
+static void
+check_formats(CFArrayRef formats, int lines, int fes_lines)
+{
+	static const struct { int fps, width, fes; } plist[3] = { { 60, 4224, 0 }, { 30, 4224, 2304 }, { 60, 4224, 0 } };
+
+	CHECK(CFArrayGetCount(formats) == 3, "Photo, its FES companion, Video-60");
+	for (int i = 0; i < 3; i++) {
+		CFDictionaryRef f = CFArrayGetValueAtIndex(formats, i);
+		CFDictionaryRef still = CFDictionaryGetValue(CFDictionaryGetValue(f, CFSTR("SupportedOutputs")), CFSTR("StillImage"));
+		int fps = i == 0 && lines == 3024 ? 30 : plist[i].fps, height = i == 2 ? 2384 : lines;
+
+		CHECK(dimension(f, CFSTR("SensorWidth")) == plist[i].width && dimension(f, CFSTR("SensorHeight")) == height &&
+		    dimension(f, CFSTR("VideoMaxFrameRate")) == fps && CFDictionaryGetValue(f, CFSTR("SIFREnabled")) == kCFBooleanTrue,
+		    "format %d: %dx%d at %d", i, dimension(f, CFSTR("SensorWidth")), dimension(f, CFSTR("SensorHeight")), dimension(f, CFSTR("VideoMaxFrameRate")));
+		CHECK(i == 1 ? dimension(f, CFSTR("FrontEndScalerOutputWidth")) == 2304 && dimension(f, CFSTR("FrontEndScalerOutputHeight")) == fes_lines :
+		    !CFDictionaryGetValue(f, CFSTR("FrontEndScalerOutputWidth")), "format %d: its front-end scaler", i);
+		CHECK(dimension(still, CFSTR("NativeWidth")) == (i == 2 ? 4224 : 4032) && dimension(still, CFSTR("NativeHeight")) == (i == 2 ? 2376 : 3024),
+		    "format %d: %dx%d photographs", i, dimension(still, CFSTR("NativeWidth")), dimension(still, CFSTR("NativeHeight")));
+	}
+}
+
+static void
+scenario_wide(void)
+{
+	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
+	void *p = mmap(NULL, bytes, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	CHECK(p != MAP_FAILED, "one RAW ring");
+	if (p == MAP_FAILED) return;
+	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
+
+	/* One rear camera, and its base of 2, unless the word, the board and the module's own file all say otherwise. */
+	const char *deny[] = { "cam_wide=1", LIVE_WIDE "cam_wide=1", LIVE_WIDE "cam_fake=1", LIVE_WIDE "cam_lens=2",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=0", "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_wide=01",
+	    "alioth_cam=1 cam=5 alioth_cam_nom=1 xcam_wide=1" };
+	for (unsigned i = 0; i < sizeof(deny) / sizeof(*deny); ++i) {
+		camera_args = deny[i];
+		device_make();
+		CHECK(!all_streams[1] && !all_streams[2] && stream_of(stream_back)->base_zoom == CAMERA_WIDE_BASE, "a second rear camera for \"%s\"", deny[i]);
+		device_end();
+	}
+	CHECK(!kernel.opens, "the kernel asked for a camera nobody wants");
+	front_capable = wide_capable = true;    /* (the kernel takes a choice from here on) */
+	/* ... and of each of the two it says whether it serves it, neither for the other */
+	static const struct { const char *words; unsigned absent; int due; } there[] = {
+		{ LIVE_WIDE, 4, 1 }, { LIVE_WIDE "cam_front=1", 4, 2 }, { LIVE_WIDE "cam_front=1", 2, 2 }, { LIVE_WIDE "cam_front=1", 6, 1 },
+	};
+	for (unsigned i = 0; i < sizeof(there) / sizeof(there[0]); i++) {
+		const bool wide = !(there[i].absent & 4), front = there[i].due == 2 && !wide;
+
+		camera_args = there[i].words;
+		absent = there[i].absent;
+		ports_due = there[i].due;
+		device_make();
+		CHECK((all_streams[1] != NULL) == front && (all_streams[2] != NULL) == wide, "case %u: a camera the kernel does not serve", i);
+		CHECK(stream_of(stream_back)->base_zoom == (wide ? 1 : CAMERA_WIDE_BASE) && !kernel.reads, "case %u: the main one's units", i);
+		device_end();
+	}
+	absent = 0;
+	ports_due = 2;
+	camera_args = LIVE_WIDE;
+	device_make();
+	kernel.opens = kernel.closes = kernel.sensor_commands = 0;
+	CHECK(!all_streams[1] && all_streams[2] && all_streams[2] != stream_back, "the ultra-wide alone beside the main one");
+	for (int i = 2; i >= 0 && all_streams[2]; i -= 2) {
+		preview_configure(all_streams[i]);
+		CHECK(!stream_start(all_streams[i]), "each of the two");
+		aim = __atomic_load_n(&front_given, __ATOMIC_ACQUIRE) + 2;
+		CHECK(wait_for(delivered, 2000) && kernel.sensor == (uint32_t)i, "gives its own sensor's frames");
+	}
+	CFArrayRef one = CFArrayCreate(NULL, (const void *[]){ all_streams[2] }, 1, &kCFTypeArrayCallBacks);
+	CHECK(!device_request_streams(device_made, one, NULL) && more_from(stream_back, 2), "the main one goes on while the ultra-wide is only reserved");
+	CFRelease(one);
+	CHECK(!stream_stop(stream_back) && kernel.opens == 2 && kernel.sensor_commands == 2, "the ultra-wide put back before the main one is opened");
+	device_end();
+	kernel.opens = kernel.closes = kernel.sensor_commands = kernel.reads = pictures = 0;
+
+	ports_due = 3;
+	camera_args = LIVE_WIDE "cam_front=1 cam_isp4=1 cam_gpu=1";
+	device_make();
+	CHECK(kernel.opens == 2 && kernel.closes == 2 && !kernel.reads, "the kernel asked for each, and nothing started");
+	kernel.opens = kernel.closes = kernel.sensor_commands = 0;
+	CMBaseObjectRef main = all_streams[0], front = all_streams[1], wide = all_streams[2];
+	CHECK(main == stream_back && front && wide && hakios_camera_single_live(), "three ports, one live service");
+	if (!wide || !front) goto end;
+	struct stream *s = stream_of(wide);
+	CFStringRef id = NULL;
+	CHECK(s->port == port_wide && s->port != port_back && !s->camera->front, "its own port");
+	CHECK(!stream_copy_property(wide, CFSTR("UniqueID"), NULL, &id) && key_is(id, "com.apple.avfoundation.avcapturedevice.built-in_video:5"),
+	    "N104's ultra-wide, by the ID CMCapture gives that device");
+	CFRelease(id);
+	CHECK(module_info(wide, CFSTR("sensorID"))->integer == 0x0372 && module_info(wide, CFSTR("ModuleLensID"))->integer == 1 &&
+	    !module_info(wide, CFSTR("ModuleActuatorID"))->integer, "no focus motor");
+	CHECK(module_info(main, CFSTR("sensorID"))->integer == 0x0503 && module_info(main, CFSTR("ModuleActuatorID"))->integer == 1, "the main one's as ever");
+	check_formats(s->formats, 3024, 1648);
+	check_formats(stream_of(main)->formats, 3168, 1728);
+	CHECK(!s->gpu_preview && !s->gpu_video && !s->preview4 && preview_cadence(s, true) == 3 && stream_of(main)->gpu_preview == 1 &&
+	    stream_of(main)->preview4, "the processor draws the ultra-wide, the main one keeps its quick ways");
+	stream_set_property(wide, CFSTR("AutoFocusNow"), kCFBooleanTrue);
+	CHECK(!s->af_now, "nothing to focus");
+	CMBaseObjectRef pairs[3][3] = { { main, wide }, { wide, front }, { wide, main, front } };
+	for (int i = 0; i < 3; i++) {
+		CFArrayRef some = CFArrayCreate(NULL, (const void **)pairs[i], i == 2 ? 3 : 2, &kCFTypeArrayCallBacks);
+
+		CHECK(device_request_streams(device_made, some, NULL) == ERR_NOT_AVAILABLE && !kernel.opens, "two sensors asked for at once");
+		CFRelease(some);
+	}
+
+	/* Every rear camera is a device of its own: 1 is its whole picture, 2 the middle half of it each way. */
+	CHECK(s->base_zoom == 1 && stream_of(main)->base_zoom == 1 && s->zoom_mode == 1 && stream_of(main)->zoom_mode == 1, "their units");
+	for (int i = 0; i < 2; i++) {
+		CMBaseObjectRef st = i ? main : wide;
+
+		CHECK(wide_crop(stream_of(st), wide_request(stream_of(st))) == 1, "the whole picture before anything is asked");
+		CHECK(zoom_set(st, 1) == 1 && zoom_set(st, 1.5) == 1.5 && zoom_set(st, 2) == 2 && zoom_set(st, 5) == 5 && zoom_set(st, 0.5) == 1 &&
+		    zoom_set(st, 1) == 1, "camera %d: a crop other than the zoom asked for", i);
+	}
+
+	check_picture_configs(wide);
+	preview_configure(wide);
+	preview_configure(front);
+	preview_configure(main);
+	/* A refused choice, the main module's header, its lease after the right header: no picture of another lens, no fault. */
+	for (int i = 0; i < 3; ++i) {
+		reject_select = i == 0;
+		wrong_header = i == 1;
+		wrong_lease = i == 2;
+		unsigned before = kernel.reads;
+		CHECK(!stream_start(wide), "worker started");
+		for (int ms = 0; ms < 2000 && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE); ms++) usleep(1000);
+		stream_stop(wide);
+		CHECK(!pictures && kernel.reads == before + (unsigned)i && !kernel_fault, "no substituted frame on refusal %d", i);
+	}
+	wrong_lease = false;
+
+	/* 0.5x, 1x, the front one, back to 0.5x, 2x, 0.5x: one sensor at a time, each chosen by its number before the first read. */
+	static const struct { int camera; double zoom; } taps[] = { { 2, 1 }, { 0, 1 }, { 1, 1 }, { 2, 1 }, { 0, 2 }, { 2, 1.5 } };
+	CFNumberRef on = number_f(1);
+	for (unsigned i = 0; i < sizeof(taps) / sizeof(taps[0]); ++i) {
+		CMBaseObjectRef st = all_streams[taps[i].camera];
+		unsigned lit = torch_tries;
+
+		if (taps[i].camera != 1) (void)zoom_set(st, taps[i].zoom);
+		CHECK(!stream_start(st), "tap %u", i);
+		aim = __atomic_load_n(&front_given, __ATOMIC_ACQUIRE) + 2;
+		CHECK(wait_for(delivered, 2000), "tap %u: two frames in a new session", i);
+		CHECK(!stream_set_property(st, CFSTR("StillImageCaptureNow"), kCFBooleanTrue), "the shutter");
+		aim = __atomic_load_n(&front_given, __ATOMIC_ACQUIRE) + 3;
+		CHECK(wait_for(delivered, 2000) && __atomic_load_n(&stream_of(st)->stills_given, __ATOMIC_RELAXED) >= 1, "tap %u: a photograph", i);
+		pthread_mutex_lock(&kernel.lock);
+		CHECK(kernel.sensor == (unsigned)taps[i].camera, "tap %u: sensor %u", i, kernel.sensor);
+		pthread_mutex_unlock(&kernel.lock);
+		stream_set_property(st, CFSTR("TorchLevel"), on);
+		CHECK((torch_tries != lit) == (taps[i].camera != 1), "the rear lamp with a rear camera");
+		CHECK(!stream_stop(st) && zoom_given == taps[i].zoom, "tap %u: the picture says %g, not %g", i, zoom_given, taps[i].zoom);
+	}
+	CFRelease(on);
+	for (int i = 0; i < 18; ++i) CHECK(!stream_start(all_streams[(i * 2) % 3]), "rapid switch");
+	for (int i = 0; i < 3; ++i) CHECK(!stream_stop(all_streams[i]), "stopped");
+	CHECK(kernel.sensor_commands + 1 == kernel.opens && !bad_loan && !loan_token, "one selection after each open, before read");
+	CHECK(torch_zero == 5 && !raw_allocs && !gpu_calls, "the lamp off at every switch, no copy of a picture, the GPU never for the ultra-wide");
+end:
+	device_end();
+	CHECK(!outstanding, "released all workers' allocations");
+	munmap(p, bytes);
+}
+
+/* The same field in the viewfinder and on the photograph, for each rear camera at 1 and at 2: bright bands on the edges of those
+ * fields and darkness elsewhere, through the picture processor to the graph's own pool. */
+static void
+scenario_wide_photo(void)
+{
+	static const struct hakios_camera_frame module[2] = {
+		{ .width = 4000, .height = 3000, .stride = 5008, .format = 1, .black = 64 },
+		{ .width = 3280, .height = 2464, .stride = 4112, .format = 1, .black = 64, .sensor = 2 },
+	};
+	uint8_t *raw = calloc(3000, 5008);
+
+	CHECK(raw != NULL, "synthetic RAW10");
+	if (!raw) return;
+	raw_address = (uintptr_t)raw;
+	camera_args = LIVE_WIDE;
+	front_capable = wide_capable = true;
+	device_make();
+	handler_block.invoke = photo_given;
+	CFStringRef old = md_attachment, key = md_key[MD_ZOOM];
+	md_attachment = CFSTR("sample");
+	md_key[MD_ZOOM] = CFSTR("ZoomFactor");
+	still_zoom_key = CFSTR("NondisruptiveSwitchingFormatZoomFactor");
+	for (int camera = 0; camera < 2; camera++) {
+		const struct hakios_camera_frame *f = &module[camera];
+		CMBaseObjectRef st = all_streams[camera * 2];
+
+		CHECK(st != NULL, "camera %d", camera);
+		if (!st) break;
+		struct stream *s = stream_of(st);
+		preview_configure(st);
+		CFMutableDictionaryRef config = (CFMutableDictionaryRef)new_dict();
+		put(config, "BufferPool", pool_make(4032, 3024, PF_420F));
+		set_one(st, "VideoOutputConfigurations", "StillImage", config);
+		CFRelease(config);
+		memset(raw, 0, 3000 * 5008);
+		for (uint32_t row = 0; row < f->height; row++) {
+			const uint32_t quarter = f->height / 4;
+
+			if (row < 16 || row >= f->height - 16 || (row >= quarter - 6 && row < quarter + 10) ||
+			    (row >= 3 * quarter - 10 && row < 3 * quarter + 6)) memset(raw + row * f->stride, 255, f->stride);
+		}
+		for (int i = 0; i < 2; i++) {
+			struct isp isp;
+			struct isp_stats stats = { 0 };
+			uint32_t v[4], p[4];
+
+			isp_init(&isp);
+			graph_request = i + 1;
+			isp.zoom = (float)zoom_set(st, graph_request);
+			crop(&isp, f, 1504, 1128, &v[0], &v[1], &v[2], &v[3]);
+			crop(&isp, f, 4032, 3024, &p[0], &p[1], &p[2], &p[3]);
+			for (int k = 0; k < 4; k++) CHECK(abs((int)v[k] - (int)p[k]) <= 2, "camera %d at %d: the viewfinder's field is not the photograph's", camera, i + 1);
+			CHECK(abs((int)p[2] - (int)f->width / (2 * (i + 1))) <= 4, "camera %d at %d: %u cells across", camera, i + 1, p[2]);
+			CFDictionaryRef md = frame_metadata(&isp, f, &stats, s->port, s, wide_request(s));
+			CHECK(deliver(s, &s->out[2], &isp, f, raw, md, NULL, QOS_CLASS_USER_INTERACTIVE, NULL), "a photograph");
+			CFRelease(md);
+		}
+	}
+	md_attachment = old;
+	md_key[MD_ZOOM] = key;
+	CHECK(pictures == 4 && !raw_allocs, "%u photographs, no RAW copy", pictures);
+	device_end();
+	free(raw);
+	CHECK(!outstanding, "no allocations left");
 }
 
 static void scenario_gpu_card(void)
@@ -2331,6 +2616,8 @@ static const struct {
 	{ "front", scenario_front },
 	{ "front_absent", scenario_front_absent },
 	{ "reserved", scenario_reserved },
+	{ "wide", scenario_wide },
+	{ "wide_photo", scenario_wide_photo },
 	{ "frames", scenario_frames },
 	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },

@@ -103,10 +103,86 @@ front_capabilities_install(const char *args, bool loan_node)
 	return true;
 }
 
+/* CameraUI 24B119 finds 0.5x for two rear cameras that are no dual one
+ * (+[CAMZoomControlUtilities shouldEmulateWideDualCameraZoomForMode:...],
+ * 1bf721928) when the mode has both of them and has no dual wide camera.
+ * Both answers come from the model, an iPhone with all three, whatever the
+ * session finds. Here CMCapture disables the dual one (its streams would
+ * have to run together), and the ultra-wide is there when AVFoundation has
+ * it. So ask for that device, and with it say what is true of both. Without
+ * it nothing changes: no camera is claimed that the session cannot open. */
+static bool (*wide_device)(void);
+static bool (*native_answer[2])(id, SEL);
+
+static inline bool
+wide_published(void)
+{
+	return wide_device && wide_device();
+}
+
+static bool
+wide_dual_supported(id self, SEL cmd)
+{
+	return !wide_published() && native_answer[0](self, cmd);
+}
+
+static bool
+wide_supported(id self, SEL cmd)
+{
+	return wide_published() || native_answer[1](self, cmd);
+}
+
+static inline bool
+wide_capabilities_install(const char *args, bool loan_node, bool (*there)(void))
+{
+	static const char *const names[] = { "isBackWideDualSupported", "isBackSuperWideSupported" };
+	if (!loan_node || !preview_live_wide(args)) return false;
+	Class cls = objc_getClass("CAMCaptureCapabilities");
+	Method methods[2];
+	for (unsigned i = 0; i < 2; ++i) {
+		methods[i] = camera_boolean_getter(cls, names[i]);
+		if (!methods[i]) {
+			say("hakios: Camera: no 0.5x, no matching %s\n", names[i]);
+			return false;
+		}
+	}
+	for (unsigned i = 0; i < 2; ++i) native_answer[i] = (bool (*)(id, SEL))method_getImplementation(methods[i]);
+	wide_device = there;
+	method_setImplementation(methods[0], (IMP)wide_dual_supported);
+	method_setImplementation(methods[1], (IMP)wide_supported);
+	say("hakios: Camera: two rear cameras, the ultra-wide when AVFoundation has it\n");
+	return true;
+}
+
 #ifdef __APPLE__
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include "../../../include/board/camera_map.h"
+#include <dlfcn.h>
+
+/* Asked once, when CameraUI first wants to know: by then it is about to
+ * look for its cameras in the same way. */
+static bool
+wide_in_avfoundation(void)
+{
+	static int known;       /* 1: there, 2: not */
+	int is = __atomic_load_n(&known, __ATOMIC_ACQUIRE);
+
+	if (!is) {
+		Class cls = objc_getClass("AVCaptureDevice");
+		SEL sel = sel_registerName("defaultDeviceWithDeviceType:mediaType:position:");
+		const id *type = dlsym(RTLD_DEFAULT, "AVCaptureDeviceTypeBuiltInUltraWideCamera");
+		const id *video = dlsym(RTLD_DEFAULT, "AVMediaTypeVideo");
+		id device = cls && type && video && class_getClassMethod(cls, sel) ?
+		    ((id (*)(id, SEL, id, id, long))objc_msgSend)((id)cls, sel, *type, *video, 1 /* back */) : NULL;
+
+		is = device ? 1 : 2;
+		if (!__atomic_exchange_n(&known, is, __ATOMIC_ACQ_REL))
+			say("hakios: Camera: the ultra-wide is %s\n", device ? "there: 0.5x" : "not among AVFoundation's cameras: no 0.5x");
+	}
+	return is == 1;
+}
+
 static void
 camera_capabilities_install(bool app)
 {
@@ -115,11 +191,14 @@ camera_capabilities_install(bool app)
 	struct stat st;
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0)) return;
 	bool no_iris = iris_requested(args);
-	if (!no_iris && !(app && preview_live_front(args))) return;
+	if (!no_iris && !(app && (preview_live_front(args) || preview_live_wide(args)))) return;
 	/* Same live node test as the vendor factory, before it opens the sensor. */
 	bool single = stat(HAKIOS_CAMERA_DEVICE, &st) == 0 && S_ISCHR(st.st_mode) &&
 	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
-	if (app) front_capabilities_install(args, single);
+	if (app) {
+		front_capabilities_install(args, single);
+		wide_capabilities_install(args, single, wide_in_avfoundation);
+	}
 	if (!no_iris) return;
 	bool set = iris_install(app, single);
 	say("hakios: IMX582 noiris app=%d single=%d format=%d modes=%d\n", app, single, set, set && app);

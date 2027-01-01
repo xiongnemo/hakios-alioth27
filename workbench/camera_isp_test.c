@@ -594,6 +594,91 @@ scenario_front(void)
 	CHECK(v.wb[0] == 2 && v.wb[2] > 1, "use tuning when present");
 }
 
+/* IMX355, its one mode, 30.020 Hz: a Sony's gain in 256ths, mounted as the main module is. */
+static void
+scenario_wide(void)
+{
+	struct isp v;
+	isp_init(&v);
+	struct hakios_camera_frame f = { .sensor = 2, .darwin_front = HAKIOS_CAMERA_NONE, .chip = "IMX355", .focus = HAKIOS_CAMERA_NO_FOCUS,
+	    .width = 3280, .height = 2464, .stride = 4112, .bayer = 0, .black = 64, .format = 1,
+	    .exposure_lines = 4972, .gain_unity = 256, .gain = 4096, .gain_max = 4096, .frame_lines_min = 2506,
+	    .frame_lines_max = 0xfff0, .margin = 40, .frame_lines = 5012, .line_ns = 13292 };
+	v.digital = (float)(1652e6 / (f.line_ns * 4972. * 16.));
+	struct isp_stats steady = { .mean = {0, 0.15 * WHITE / v.digital, 0} };
+	struct hakios_camera_command c = {0};
+	for (v.ae30 = 0; v.ae30 < 3; ++v.ae30)
+		CHECK(!isp_ae(&v, &f, &steady, &c), "only continuous mode on the ultra-wide");
+	for (unsigned i = 0; i < 7; ++i) {
+		struct hakios_camera_frame other = f;
+		switch (i) {
+		case 0: other.sensor = 1; break;
+		case 1: other.chip[3] = '5'; break;
+		case 2: other.line_ns++; break;
+		case 3: other.gain_max = 2048; break;
+		case 4: other.frame_lines_min = 2505; break;
+		case 5: other.stride = 4100; break;
+		case 6: other.bayer = 3; break;
+		}
+		CHECK(!isp_ae(&v, &other, &steady, &c), "reject a different header %u", i);
+	}
+	float prior = v.digital;
+	CHECK(isp_ae(&v, &f, &steady, &c) && c.c < 5012 && c.b == 4096, "shorten at fixed brightness");
+	for (int i = 0; i < 2; ++i) {
+		isp_ae_feedback(&v, &f);
+		CHECK(v.pending_digital && v.digital == prior && !isp_ae(&v, &f, &steady, &c), "two old frames");
+	}
+	isp_ae_refused(&v);
+	unsigned changes = continuous_scene(&v, &f, 1652);
+	CHECK(changes && changes <= 9 && f.frame_lines == 2506 && f.gain == 4096 && v.digital > 3.1f && v.digital <= 3.2f,
+	    "30 Hz in a room, got %u lines after %u changes", f.frame_lines, changes);
+	continuous_scene(&v, &f, 2450);
+	CHECK(f.frame_lines > 3500 && f.frame_lines < 3800 && !continuous_scene(&v, &f, 2400) &&
+	    !continuous_scene(&v, &f, 2500), "intermediate rate, no hunting, got %u", f.frame_lines);
+	continuous_scene(&v, &f, 12000);
+	CHECK(f.frame_lines == 5012 && v.digital == 3.2f, "dark end");
+	continuous_scene(&v, &f, 220);
+	CHECK(f.frame_lines == 2506 && f.exposure_lines == 2466 && v.digital == 1 && f.gain < 4096, "analog range");
+	continuous_scene(&v, &f, 7);
+	CHECK(f.frame_lines == 2506 && f.exposure_lines < 600 && f.gain == 256 && v.digital == 1, "bright end");
+
+	/* Four quadrants in RGGB order: red, green / white, blue, and so they stay. The viewfinder has a cell for every pixel, a
+	 * 1080p movie has not; the photograph is larger than the sensor and takes the same field. */
+	isp_init(&v);
+	struct frame fr;
+	frame_make(&fr, f.width, f.height, f.stride);
+	fr.f = f;
+	for (unsigned y = 0; y < f.height; ++y) {
+		uint8_t *row = fr.raw + y * f.stride;
+		for (unsigned x = 0; x < f.width; x += 4) {
+			unsigned quadrant = 2 * (y >= f.height / 2) + (x >= f.width / 2);
+			static const unsigned site[] = {0, 1, 1, 3};
+			for (unsigned k = 0; k < 4; ++k)
+				row[k] = quadrant == 2 || quadrant == site[(y & 1) * 2 + (k & 1)] ? 255 : 16;
+			row[4] = 0;
+			row += 5;
+		}
+	}
+	v.turned = f.upside_down;
+	static const struct { unsigned width, height; enum isp_path path; } shots[] = {
+		{ 1504, 1128, ISP_NEAREST }, { 1920, 1080, ISP_BILINEAR }, { 4032, 3024, 0 } };
+	for (unsigned shot = 0; shot < 3; ++shot) {
+		struct picture p;
+		picture_make(&p, shots[shot].width, shots[shot].height);
+		if (!shots[shot].path) isp_render_still_nv12(&v, &f, fr.raw, p.y, p.y_stride, p.uv, p.uv_stride, p.width, p.height, 0, p.height, false);
+		else CHECK(isp_render_nv12(&v, &f, fr.raw, p.y, p.y_stride, p.uv, p.uv_stride,
+		    p.width, p.height, 0, p.height, false) == shots[shot].path, "%u wide: another way", p.width);
+		for (unsigned i = 0; i < 4; ++i) {
+			static const int luma[] = {76, 150, 255, 29};
+			uint32_t x = p.width / 4 * (i & 1 ? 3 : 1), y = p.height / 4 * (i & 2 ? 3 : 1);
+			CHECK(abs(p.y[y * p.y_stride + x] - luma[i]) <= 1, "quadrant %u of the %u wide one is %u", i, p.width, p.y[y * p.y_stride + x]);
+		}
+		picture_free(&p);
+	}
+	free(fr.raw);
+	CHECK(!outstanding, "no outstanding frames");
+}
+
 static void
 scenario_cadence(void)
 {
@@ -916,6 +1001,7 @@ main(int argc, char **argv)
 		{ "cadence", scenario_cadence },
 		{ "continuous", scenario_continuous },
 		{ "front", scenario_front },
+		{ "wide", scenario_wide },
 		{ "gpu", scenario_gpu },
 		{ "gpu_video", scenario_gpu_video },
 		{ "first_white", scenario_first_white },

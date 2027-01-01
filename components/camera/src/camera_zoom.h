@@ -1,5 +1,5 @@
-/* Single live IMX582, with the N104 wide camera's graph scale.
- * The last zoom point bounds the dial. The two preceding points get buttons. */
+/* A live IMX582, with the N104 wide camera's graph scale. The last zoom
+ * point bounds the dial. Each of the preceding points gets a button. */
 #ifndef HAKIOS_CAMERA_ZOOM_H
 #define HAKIOS_CAMERA_ZOOM_H
 #include <math.h>
@@ -42,7 +42,7 @@ camera_zoom_mode(void)
 }
 
 struct camera_zoom_points {
-	double raw[3], display[3];
+	double raw[4], display[4];
 };
 
 /* 24B119 Photo=0, BackWide=2, BackWideDual=6. Only replace the plain
@@ -65,5 +65,27 @@ camera_zoom_plan(unsigned option, long mode, long device, bool simultaneous, uns
 	*out = (struct camera_zoom_points) { { CAMERA_WIDE_BASE, 2 * CAMERA_WIDE_BASE, top },
 	    { 1, 2, top / CAMERA_WIDE_BASE } };
 	return true;
+}
+
+/* Two rear cameras, each a device of its own: BackWide=2 and the
+ * ultra-wide, BackSuperWide=5. CameraUI then shows the dial of the dual
+ * camera it has not (+shouldApplyContinuousZoomForMode:..., 1bf722308):
+ * 0.5x, 1x and the end, in the units of the device it is on, whose own
+ * whole picture is 1. It changes device by itself, from the main camera
+ * for anything under 1x and from the ultra-wide for 1x and more
+ * (+deviceForEmulatingZoomFactor:..., 1bf7214c4), and changes the factor
+ * by the same 2 as it does. So 2x is a point in between on either, and
+ * always the middle of the main camera's picture. Returns how many
+ * points there are, 0 to leave CameraUI's as they are. */
+static inline unsigned
+camera_two_plan(unsigned option, long mode, long device, bool simultaneous, unsigned count,
+    const struct camera_zoom_points *in, struct camera_zoom_points *out)
+{
+	if (option != 1 || mode != 0 || simultaneous || count != 3 || (device != 2 && device != 5)) return 0;
+	const double one = device == 2 ? 1 : 2, top = in->raw[2];       /* (1x on this device) */
+	if (in->raw[0] != one / 2 || in->raw[1] != one || in->display[0] != 0.5 || in->display[1] != 1 ||
+	    !isfinite(top) || top <= 2 * one || top > 16 || in->display[2] != top / one) return 0;
+	*out = (struct camera_zoom_points) { { one / 2, one, 2 * one, top }, { 0.5, 1, 2, top / one } };
+	return 4;
 }
 #endif
