@@ -36,6 +36,8 @@ void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
 void psci_smp_cpu_sleep(void) __dead2;
 void psci_smp_sleep_boot_cpu(void) __dead2;
+bool psci_idle_wanted(void);                    /* osfmk/arm64/psci_idle.c: boot-arg cpu_suspend=MASK */
+void psci_processor_idle(void *cpu_id, boolean_t enter, uint64_t *new_timeout_ticks);
 void ml_cpu_init_completed(void);
 /* the scheduler knows every processor (ml_cpu_init_completed()): the system may sleep (iokit/Kernel/IOPMrootDomain.cpp) */
 bool hakios_cpus_ready;

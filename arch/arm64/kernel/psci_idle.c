@@ -28,6 +28,7 @@
 #include <kern/misc_protos.h>
 #include <kern/processor.h>
 #include <kern/thread.h>
+#include <kern/timer_queue.h>
 #include <machine/atomic.h>
 #include <arm/cpu_data_internal.h>
 #include <arm/cpu_internal.h>
