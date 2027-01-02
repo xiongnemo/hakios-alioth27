@@ -851,6 +851,7 @@ public:
 	MiniIOSurface * acceptFlip(MiniIOSurface **upper);
 	unsigned flipBack(void);
 	void pollFlipSettle(void);
+	uint32_t swapsWaiting(void) const { return __atomic_load_n(&fSwapsWaiting, __ATOMIC_RELAXED); }
 	enum fb_flip_action checkFlip(unsigned waited);
 	void flipSettle(void);
 	void flipShow(unsigned buffer, uint32_t sid = 0, uint32_t fence = 0);
@@ -2661,6 +2662,13 @@ hakios_display_poll_settle(void)
 	if (gFlipping != NULL) {
 		gFlipping->pollFlipSettle();
 	}
+}
+
+/* pictures handed over and not shown yet: while there is one, the page on the panel will be left (BoardGPU.cpp submit()) */
+extern "C" uint32_t
+hakios_display_swaps_waiting(void)
+{
+	return gFlipping != NULL ? gFlipping->swapsWaiting() : 0;
 }
 
 extern "C" void

@@ -281,7 +281,19 @@ int main(void)
 		assert(gpu_pair_permits(readers, 0) == !readers);
 		assert(gpu_pair_permits(readers, MSM_SUBMIT_BO_WRITE) == !readers);
 		assert(gpu_pair_permits(readers, MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_READ) == !readers);
+		/* drawing into a page on the panel: the window server's own compressed page is drawn into once it was waited for in
+		 * vain, half of a live pair is not, and another program's import of a compressed page never */
+		for (unsigned access = 0; access < 4; access++) {
+			const bool reads = access == MSM_SUBMIT_BO_READ;
+			assert(!gpu_shown_refused(readers, access, false, true));
+			assert(gpu_shown_refused(readers, access, true, true) == !reads);
+			assert(gpu_shown_refused(readers, access, false, false) == (readers && !reads));
+			assert(gpu_shown_refused(readers, access, true, false) == (readers && !reads));
+		}
 	}
+	/* a compressed page is left by the panel when another picture is queued, however late: longer than that one's own work */
+	assert(gpu_shown_wait(false, 0) == 100 && gpu_shown_wait(false, 3) == 100 && gpu_shown_wait(true, 0) == 100);
+	assert(gpu_shown_wait(true, 1) >= 1000 && gpu_shown_wait(true, 3) == gpu_shown_wait(true, 1));
 	struct gpu_host_span s;
 	const uint32_t ro = MSM_BO_GPU_READONLY, host = GPU_BUFFER_HOST;
 	assert(gpu_host_range(0x12000, 10752, ro, 16384, &s));

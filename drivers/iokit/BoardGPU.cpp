@@ -268,8 +268,6 @@ gpuRefusalSaid(void)
 	return OSIncrementAtomic((volatile SInt32 *) &said) < 64;
 }
 #define GPU_SUBMIT_BOS          8192
-#define GPU_SHOWN_WAIT_MS       100             /* a submission waits for the display's copy of its surface this long at most (30 until
-                                                 * 2027-01: less than the display's own 33 ms for a late swap, FB_WAIT_OLD_US as well) */
 #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
@@ -324,6 +322,7 @@ extern "C" uint32_t hakios_gpu_fair_ms;       /* (board/adreno.c, where sysctl k
 #define gGPUFairMs hakios_gpu_fair_ms
 extern "C" void hakios_cputop_start(void);
 extern "C" void hakios_display_poll_settle(void);
+extern "C" uint32_t hakios_display_swaps_waiting(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
@@ -2543,15 +2542,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	IOLockLock(gGPULock);
 	if (sample) gpu_cost_mark(&cost, GPU_COST_LOCK, gpuCostUs());
 	/*
-	 * A surface this submission draws into that the display's driver is copying to the panel right now: waited for, the
-	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
-	 * submission goes on all the same, as before.
+	 * A surface this submission draws into that the display's driver is copying to the panel right now, or that is on the
+	 * panel itself: waited for, the lock let go meanwhile (MiniIOSurface shownReading). Past gpu_shown_wait() the submission
+	 * goes on all the same (GPUHost.h).
 	 */
 	uint64_t shownFrom;                     /* no initializer: the jumps to out above pass this line */
 
 	shownFrom = mach_absolute_time();
-	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
-		bool reading = false;
+	for (uint32_t waited = 0;; waited++) {
+		bool reading = false, compressed = false;
+		uint64_t shownFor;
 		if (gShotPin) gpuShotCollect();
 
 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
@@ -2560,19 +2560,26 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
 			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+			if (reading) compressed = b->surface->ubwcOwner != 0;
 			if ((traceSwap || ranges) && reading && !heldSid) heldSid = b->surface->sid;
 		}
 		if (!reading) {
 			if (waited != 0 && mach_absolute_time() - shownFrom > gGPUStat.shownMost) gGPUStat.shownMost = mach_absolute_time() - shownFrom;
 			break;
 		}
-		if (waited + 1 == GPU_SHOWN_WAIT_MS * 10) gGPUStat.shownOver++;
+		absolutetime_to_nanoseconds(mach_absolute_time() - shownFrom, &shownFor);
+		if (shownFor >= gpu_shown_wait(compressed, hakios_display_swaps_waiting()) * (uint64_t)NSEC_PER_MSEC) {
+			gGPUStat.shownOver++;
+			break;
+		}
 		if ((traceSwap || sample) && waited == 0) held = mach_absolute_time();
 		if (waited == 1) {
 			gGPUStat.shownWaits++;
 		}
 		IOLockUnlock(gGPULock);
-		if (waited != 0) {
+		if (shownFor >= 3 * NSEC_PER_MSEC) {
+			IOSleep(1);             /* (a page's own turn is over in less: this is another program's work) */
+		} else if (waited != 0) {
 			delay_for_interval(100, NSEC_PER_USEC);
 		}
 		hakios_display_poll_settle();
@@ -2621,11 +2628,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			    (access & MSM_SUBMIT_BO_WRITE)) shotHandle = bos[i].handle;
 		}
 		/* gpuWait can drop the lock. Recheck after the fair wait and even
-		 * after the ordinary 30 ms reader bound. Never draw into either
+		 * after the ordinary reader bound. Never draw into either
 		 * half of a live pair, including an unconfirmed rollback. */
-		if (b && b->surface &&
-		    !gpu_pair_permits(b->surface->ubwcOwner && (b->flags & MSM_BO_GPU_READONLY) ? 1u :
-		    __atomic_load_n(&b->surface->pairAccess.readers, __ATOMIC_ACQUIRE), bos[i].flags)) {
+		if (b && b->surface && gpu_shown_refused(__atomic_load_n(&b->surface->pairAccess.readers, __ATOMIC_ACQUIRE), bos[i].flags,
+		    (b->flags & MSM_BO_GPU_READONLY) != 0, b->surface->ubwcOwner != 0)) {
 			const bool compressed = b->surface->ubwcOwner != 0;
 			IOLockUnlock(gGPULock);
 			if (compressed) IOLog("fb-ubwc: STOP write to active or read-only slot refused\n");
@@ -2932,7 +2938,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 			absolutetime_to_nanoseconds(gGPUStat.shownMost, &most);
 			IOLog("HakiosGPU: on the panel: %u waited, the longest %llu us, %u drew into it after %u ms\n",
-			    gGPUStat.shownWaits, most / NSEC_PER_USEC, gGPUStat.shownOver, GPU_SHOWN_WAIT_MS);
+			    gGPUStat.shownWaits, most / NSEC_PER_USEC, gGPUStat.shownOver, (unsigned)GPU_SHOWN_WAIT_MS);
 		}
 		if (gGPUFairMs != 0) {
 			uint64_t waited;
