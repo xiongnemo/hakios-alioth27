@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
 --- a/bsd/kern/sys_work_interval.c
 +++ b/bsd/kern/sys_work_interval.c
-@@ -265,6 +265,28 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+@@ -265,6 +265,27 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
  
  		break;
  

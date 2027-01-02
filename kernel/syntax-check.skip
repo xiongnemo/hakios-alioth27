@@ -9,6 +9,7 @@ osfmk/arm64/gic_v3_irq.c
 osfmk/arm64/cpu_idle.c
 osfmk/arm64/prof.c
 osfmk/arm64/loader_return.c
+osfmk/arm64/psci_idle.c
 osfmk/arm64/psci_smp.c
 osfmk/arm64/a64emu.c
 osfmk/arm64/user_exception_trace.c
