@@ -136,8 +136,8 @@ static uint64_t         gSurfaceLogged[2];                      /* selectors alr
 static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
 /* surf_row=N: log up to 64 creators of IOSurfaces whose row is N bytes, for matching Metal imports by ID (default off). */
 static TUNABLE(uint32_t, gSurfaceRow, "surf_row", 0);
-/* surface_port_use=1: a surface is in use for as long as a port for it lives, so that a pool does not draw into one that is still on its way to another program (default off). */
-static TUNABLE(uint32_t, gSurfacePortUse, "surface_port_use", 0);
+/* surface_port_use=0: a surface is not in use while a port for it is on its way to another program, and a pool may draw into it again (default 1: it is). */
+static TUNABLE(uint32_t, gSurfacePortUse, "surface_port_use", 1);
 /* surface_ports=1: whose ports for surfaces live, and for how long, printed at every hundredth surface and where there is no memory for one (default off). */
 static TUNABLE(uint32_t, gSurfacePorts, "surface_ports", 0);
 static void surfacePortsReport(void);
@@ -1284,6 +1284,8 @@ surfaceUnhold(MiniIOSurface * s)
  * global use count by one until the port is deleted"). CoreVideo's pools hand out the next surface for which
  * IOSurfaceIsInUse() is false. Without this there is a moment in which nobody is said to use it: the sender has let go and the
  * other program has not taken it yet, and an application that writes a movie draws its next picture over one that is not encoded.
+ * On the phone, 2027-01-02, by movie_check: with surface_port_use=0 pictures of one to four later in movies written and in movies
+ * read, where it is the decoder that draws; with it every picture right, H.264 and HEVC, exported, two at once.
  *
  * Not so a port that is asked for with SURFACE_PORT_WIRES: iOS 27's IOSurfaceWiringAssertion, which CoreVideo makes for the
  * surface of every pixel buffer and keeps as long as the buffer, so that its memory stays. It goes to nobody. Counted, no buffer

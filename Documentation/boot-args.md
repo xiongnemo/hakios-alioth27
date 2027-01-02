@@ -328,7 +328,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `surf_clear` | surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) |
 | `surf_row` | surf_row=N: log up to 64 creators of IOSurfaces whose row is N bytes, for matching Metal imports by ID (default off). |
 | `surf_snapshot` | surf_snapshot=1 counts surface paths and client snapshot copies, 2 also preserves the creation seed to skip the first redundant copy. |
-| `surface_port_use` | surface_port_use=1: a surface is in use for as long as a port for it lives, so that a pool does not draw into one that is still on its way to another program (default off). |
+| `surface_port_use` | On the phone, 2027-01-02, by movie_check: with surface_port_use=0 pictures of one to four later in movies written and in movies read, where it is the decoder that draws; with it every picture right, H.264 and HEVC, exported, two at once. |
 | `surface_ports` | surface_ports=1: whose ports for surfaces live, and for how long, printed at every hundredth surface and where there is no memory for one (default off). |
 | `surftrace` | surftrace=N: log the first N surfaces created (default 24). |
 | `surftrace_of` | surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for surftrace (then up to N of theirs), and what becomes of them is said as well: the ports made for them and who looks them up from a port (another program, which shows it: the window server for a layer). |
