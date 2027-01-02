@@ -104,7 +104,7 @@ jobs:
               touch_fts_thread_test camera_wiring_test camera_lens_test a64emu_test a64emu_stats_test user_exception_trace_test amfi_jit_test \
               adreno_driver_test sdx55_driver_test speaker_driver_test speaker_cs35l41_test haptic_driver_test \
               fuel_gauge_driver_test battery_driver_test nfc_driver_test ir_driver_test torch_driver_test bt_qca_test \
-              wifi_qca6390_test mic_driver_test slpi_driver_test slpi_start_test cpufreq_driver_test psci_idle_test thermal_driver_test \
+              wifi_qca6390_test mic_driver_test slpi_driver_test slpi_start_test cpufreq_driver_test psci_idle_test frames_test thermal_driver_test \
               loader_screenshot_test loader_window_test; do
             if ! cc "${flags[@]}" "workbench/$test.c" -o "$W/$test"; then
               echo "FAIL $test does not compile"; failed=1; continue

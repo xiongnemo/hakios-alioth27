@@ -417,12 +417,14 @@ F:	drivers/board/scmi_perf.c
 F:	drivers/board/ddr.c
 F:	drivers/board/bench.c
 F:	drivers/board/cputop.c
+F:	drivers/board/frames.c
 F:	drivers/board/cputop_threads.h
 F:	drivers/iokit/MiniIOReport.cpp
 T:	workbench/cpufreq_driver_test.c
 T:	workbench/scmi_perf_test.c
 T:	workbench/ddr_driver_test.c
-K:	cpufreq-epss, ddr-rpmh; cpufreq=, cpu_nap_dark=, ddr=, membench=, cpuload=, cputop=, cputop_kernel=
+T:	workbench/frames_test.c
+K:	cpufreq-epss, ddr-rpmh; cpufreq=, cpu_nap_dark=, ddr=, membench=, cpuload=, cputop=, cputop_kernel=, frames=
 
 MODEM
 F:	drivers/board/mpss.c

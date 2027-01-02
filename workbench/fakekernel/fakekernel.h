@@ -104,6 +104,10 @@ bool thread_call_cancel(thread_call_t call);
 #define os_atomic_add(pointer, value, order)    __sync_add_and_fetch((pointer), (value))
 #define os_atomic_inc(pointer, order)           __sync_add_and_fetch((pointer), 1)
 #define os_atomic_cmpxchg(pointer, old, new, order)     __sync_bool_compare_and_swap((pointer), (old), (new))
+#define os_atomic_xchg(pointer, value, order)   __atomic_exchange_n((pointer), (value), __ATOMIC_SEQ_CST)
+#define os_atomic_cmpxchgv(pointer, old, new, seen, order)      ({ __typeof__(*(pointer)) expected_ = (old); \
+	bool done_ = __atomic_compare_exchange_n((pointer), &expected_, (new), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+	*(seen) = expected_; done_; })
 #define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
 #define os_atomic_store(pointer, value, order)  __atomic_store_n((pointer), (value), __ATOMIC_SEQ_CST)
 typedef int boolean_t;

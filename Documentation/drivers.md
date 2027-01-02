@@ -80,6 +80,7 @@ global surfaces.
 | `bsd/dev/board/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery=1` | any phone whose loader provides it |
 | `bsd/dev/board/fuel_gauge.c` | The battery through the fuel gauge of the charger's PMIC (a PM8150B's, the vendor's `qcom,fg-gen4`), over SPMI: the charge, the voltage, the current, the charger's state; read, never written, the temperature not known. | `battery-fg-gen4` / `battery=1` | data (`spmi { }`, `fuel-gauge { }`) |
 | `bsd/dev/board/cputop.c` | Which processes use the CPU (`cputop=S`). | — | any |
+| `bsd/dev/board/frames.c` | When each frame of the window server and of an application was to be ready, as iOS says itself, and how many were late (`frames=1`, `2`). | — | any |
 
 The frequency table of a group is read as Linux's `qcom-cpufreq-hw.c` reads it for the source and the multiplier, up
 to the row it repeats, in either of its layouts (`drivers/board/cpufreq_hw.h`: EPSS's, and the OSM's with its rows 32
