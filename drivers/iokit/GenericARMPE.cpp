@@ -122,6 +122,7 @@ GenericARMCPU::start(IOService * provider)
 	info.phys_id = physID;
 	info.cluster_id = topology->cluster_id;
 	info.cluster_type = topology->cluster_type;
+	info.processor_idle = psci_idle_wanted() ? psci_processor_idle : NULL;  /* boot-arg cpu_suspend=MASK: down in idle */
 	/*
 	 * Before it is registered: registering starts it, and it says it runs (initCPU()) before ml_processor_register()
 	 * returns -- set after, this took that back, and IOKit believed no processor ran: IOCPUSleepKernel() would have left

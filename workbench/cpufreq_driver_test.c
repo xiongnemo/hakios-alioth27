@@ -111,6 +111,9 @@ void hakios_membench(void) { benchmarks++; }
 void hakios_cpufreq_init(void);
 static bool backlight_off;
 static unsigned backlight_checks;
+static unsigned idle_starts;
+void psci_idle_start(void) { idle_starts++; }
+size_t psci_idle_text(char *text, size_t size) { (void)text; (void)size; return 0; }
 bool hakios_alioth_dark(void) { backlight_checks++; return backlight_off; }
 
 #pragma GCC diagnostic ignored "-Wformat"

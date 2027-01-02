@@ -289,6 +289,28 @@ special_not_ended(void)
 }
 
 /*
+ * A core back from a power-down in idle: its CPU interface set up again -- bring-up would skip it, as of a core that is up --
+ * and its redistributor, which kept its state, only woken.
+ */
+static void
+back_from_power_down(void)
+{
+	controller(0x1f);
+	gic_v3_irq_cpu_resume();
+	CHECK(nwrites == 0, "before its bring-up there is nothing to put back: %u writes", nwrites);
+	CHECK(init(), "bring-up panicked: %s", panic_text);
+	set32(gicr_mem, 0x20000 + GICR_WAKER, GICR_WAKER_PROCSLEEP | 0x10);
+	set32(gicr_mem, 0x20000 + GICR_ISENABLER0, 0);
+	nwrites = 0;
+	gic_v3_irq_cpu_resume();
+	CHECK(written("ICC_SRE_EL1", 1) && written("ICC_PMR_EL1", 0xff) && written("ICC_BPR1_EL1", 0) && written("ICC_AP1R0_EL1", 0),
+	    "the interface as bring-up leaves it");
+	CHECK(written("ICC_IGRPEN1_EL1", 1) && strcmp(writes[nwrites - 1].name, "ICC_IGRPEN1_EL1") == 0, "Group 1 on, and last");
+	CHECK(reg32(gicr_mem, 0x20000 + GICR_WAKER) == 0x10, "the redistributor woken: %#x", reg32(gicr_mem, 0x20000 + GICR_WAKER));
+	CHECK(reg32(gicr_mem, 0x20000 + GICR_ISENABLER0) == 0, "what it kept is not written again");
+}
+
+/*
  * A core switched off (gic_v3_irq_cpu_shutdown(): everything in its redistributor off, Group 1 off in its CPU interface)
  * and started again by the firmware: its bring-up is done again, not skipped because its redistributor is known.
  */
@@ -348,7 +370,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "espi_ended", espi_ended }, { "lpi_ended", lpi_ended }, { "special_not_ended", special_not_ended },
-		{ "restart_after_shutdown", restart_after_shutdown }, { "bad_stride_refused", bad_stride_refused },
+		{ "restart_after_shutdown", restart_after_shutdown }, { "back_from_power_down", back_from_power_down }, { "bad_stride_refused", bad_stride_refused },
 		{ "stride_past_the_end", stride_past_the_end }, { "distributor_too_small", distributor_too_small },
 	};
 

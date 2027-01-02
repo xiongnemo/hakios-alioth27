@@ -482,6 +482,36 @@ gic_v3_irq_sleep_exit(void)
 	__builtin_arm_isb(ISB_SY);
 }
 
+/*
+ * Back from a power-down in idle (psci_idle.c): the CPU interface is in the core's power domain and comes back reset; the
+ * redistributor is in the interrupt controller's and has kept its state. So the system registers' part of
+ * gic_v3_irq_cpu_init() again, as Linux does it on every CPU_PM exit. Interrupts are off.
+ */
+void
+gic_v3_irq_cpu_resume(void)
+{
+	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
+	uint32_t waker;
+
+	if (gicr == 0) {
+		return;
+	}
+	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
+	__builtin_arm_isb(ISB_SY);
+	waker = gic_read32(gicr + GICR_WAKER);
+	if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
+		gic_write32(gicr + GICR_WAKER, waker & ~GICR_WAKER_PROCSLEEP);
+		while (gic_read32(gicr + GICR_WAKER) & GICR_WAKER_CHILDASLEEP) {
+			/* until the redistributor is awake */
+		}
+	}
+	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
+	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
+	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+	__builtin_arm_isb(ISB_SY);
+}
+
 static vm_offset_t
 gic_find_redistributor(void)
 {

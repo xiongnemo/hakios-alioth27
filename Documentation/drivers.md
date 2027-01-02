@@ -22,6 +22,7 @@ needs its feature in the board's `features`.
 | --- | --- | --- |
 | `osfmk/arm64/gic_v3_irq.c` | Interrupts through a GICv3. | any (addresses from the loader) |
 | `osfmk/arm64/psci_smp.c` | The other cores, started through PSCI. `cpus=N`. The system's sleep (`syssleep=1`): the other cores switched off, the boot processor waiting in WFI for the power button or a wake; seen on a phone, seven sleeps in a row. | any |
+| `osfmk/arm64/psci_idle.c` | Idle cores taken down by the firmware instead of waiting in WFI (`cpu_suspend=MASK`, off by default), the SoC's own timer waking them; only then is the fastest core given its top speed. Not run on a phone yet. | `soc = "sm8250"`, the Redmi K40 |
 | `osfmk/arm64/loader_return.c` | Return to the loader with the log, on exit and on panic. | any |
 | `osfmk/arm64/a64emu.c` | The few arm64e instructions an ARMv8.2 core lacks, emulated when they trap. | any |
 | `osfmk/arm64/prof.c`, `user_exception_trace.c` | A sampling profiler (`hakios_prof=NAME`) and crash descriptions (`systrace=`). | any |

@@ -4,6 +4,7 @@
 #ifndef _ARM64_PSCI_SMP_H_
 #define _ARM64_PSCI_SMP_H_
 
+#include <stdbool.h>
 #include <mach/mach_types.h>
 #include <sys/cdefs.h>
 
@@ -28,6 +29,13 @@ extern void             psci_smp_stop_here(void);
 extern void             psci_smp_cpu_sleep(void) __dead2;
 extern void             psci_smp_sleep_boot_cpu(void) __dead2;
 extern uint64_t         psci_sleep_wake_at;
+
+/* One idle core down through the firmware (boot-arg cpu_suspend=MASK), osfmk/arm64/psci_idle.c */
+extern int64_t          psci_cpu_suspend(int64_t power_state);
+extern bool             psci_idle_wanted(void);
+extern void             psci_processor_idle(void *cpu_id, boolean_t enter, uint64_t *new_timeout_ticks);
+extern void             psci_idle_start(void);
+extern size_t           psci_idle_text(char *text, size_t size);
 
 /* osfmk/arm64/gic_v3_irq.c */
 extern void             gic_v3_irq_signal(uint32_t phys_id);

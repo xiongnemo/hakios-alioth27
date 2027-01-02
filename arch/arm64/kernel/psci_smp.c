@@ -65,6 +65,7 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
 #if defined(GENERIC_PSCI_SMP)
 
 #define PSCI_CPU_OFF            0x84000002u
+#define PSCI_CPU_SUSPEND        0xC4000001u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
 #define PSCI_SYSTEM_RESET       0x84000009u
@@ -137,6 +138,23 @@ psci_system_reset(void)
 	int64_t status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
 
 	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));
+}
+
+/*
+ * CPU_SUSPEND into a state that loses the core's context: the core comes back where a started one begins -- the loader's
+ * piece of code if it wants to be passed through, then the kernel's reset vector, which finds the core's cpu data and goes
+ * to its cpu_reset_handler (resume_idle_cpu, cpu_machine_idle_init()). A return means it did not go down: the status.
+ * psci_idle.c is who asks.
+ */
+int64_t
+psci_cpu_suspend(int64_t power_state)
+{
+	uint64_t entry = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+
+	if (psci_smp_loader_entry != 0) {
+		return psci_call(PSCI_CPU_SUSPEND, (uint64_t)power_state, psci_smp_loader_entry, entry);
+	}
+	return psci_call(PSCI_CPU_SUSPEND, (uint64_t)power_state, entry, 0);
 }
 
 static const char *

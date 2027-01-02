@@ -559,10 +559,13 @@ gov_set(struct gov_group *g, uint32_t row)
 	}
 }
 
+extern void psci_idle_start(void);                              /* osfmk/arm64/psci_idle.c (boot-arg cpu_suspend=MASK) */
+extern size_t psci_idle_text(char *text, size_t size);
+
 static bool
 gov_alioth(const struct hakios_board *b)
 {
-	return b->name && !strcmp(b->name, "alioth") && b->soc && !strcmp(b->soc, "sm8250") &&
+	return b != NULL && b->name && !strcmp(b->name, "alioth") && b->soc && !strcmp(b->soc, "sm8250") &&
 	       b->cpufreq.block == HAKIOS_CPUFREQ_EPSS;
 }
 
@@ -982,7 +985,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			quiet = gov_quiet(now, busiest, complete && (!parking || parked)) ? MIN(quiet + 1, GOV_NAP_LOOKS) : 0;
 		}
 		if (now - said >= ten) {
-			char rows[96] = "";
+			char rows[480] = "";
 			size_t at = 0;
 
 			/* (and how many looks each governed group spent at each row, its top last: "g1 0:12 7:30 ...") */
@@ -1008,6 +1011,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			    "timer reads trapped: %llu/s\n",
 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
 			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull);
+			if (psci_idle_text(rows, sizeof(rows)) != 0) {
+				hakios_tl("tl: idle%s\n", rows);
+			}
 			if (nap) {
 				hakios_tl("tl: cpu_nap waits %u with events %u\n", waits, events);
 				waits = events = 0;
@@ -1050,6 +1056,9 @@ hakios_cpufreq_init(void)
 	uint32_t enabled = 0, cores[CPUFREQ_GROUPS] = { 0 }, before, here;
 
 	hakios_cpuload_start();
+	if (gov_alioth(hakios_board())) {
+		psci_idle_start();              /* (the timer and the states it knows are that phone's) */
+	}
 	PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled));
 	if (CONFIG_QCOM_DDR_VOTE) {
 		hakios_ddr_init(enabled != 0);  /* (the memory first, as before: bsd/dev/board/ddr.c) */
