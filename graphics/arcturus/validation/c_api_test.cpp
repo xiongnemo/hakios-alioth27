@@ -2269,12 +2269,34 @@ TEST(c_api_only_long_buffers_go_to_the_recorder) {
     CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 0);
 }
 
-// A recorder that is held up holds its caller for a tenth of a second and no longer, and says so.
+// The kernel takes longer for a submission than any frame has, as it does while another program keeps the GPU busy: the
+// commit waits for it, as the caller's own submission would. (It went after a tenth of a second once, and the window
+// server showed surfaces nobody had drawn into.)
+TEST(c_api_a_recorded_commit_waits_for_a_slow_kernel) {
+    if (!arcturus_engine_has_compiler()) return;
+    auto model = std::make_unique<SlowSubmit>();
+    model->delayMs = 350;
+    RecorderRig r(std::move(model), 2);
+    auto* cb = r.record(40);
+    arcturus_engine_cb_commit(cb, nullptr, nullptr);
+    uint32_t fence = 0;
+    const auto status = arcturus_engine_cb_observe(cb, &fence);
+    CHECK(fence != 0);
+    CHECK(status == ARCTURUS_ENGINE_SCHEDULED || status == ARCTURUS_ENGINE_COMPLETED);
+    char line[256];
+    CHECK_EQ(arcturus_engine_queue_recorder_line(r.q, line, sizeof line), 1);
+    CHECK(strstr(line, " late=0 slow=1 ") != nullptr);
+    arcturus_engine_cb_wait(cb);
+    arcturus_engine_cb_free(cb);
+}
+
+// A recorder that never comes back holds its caller up to the limit and no longer, and says so.
 TEST(c_api_a_held_recorder_lets_its_caller_go) {
     if (!arcturus_engine_has_compiler()) return;
     auto model = std::make_unique<SlowSubmit>();
     auto* gpu = model.get();
     RecorderRig r(std::move(model), 2);
+    arcturus_engine_queue_set_recorder_limit(r.q, 100);
     gpu->held = true;
     auto* cb = r.record(40);
     const auto from = std::chrono::steady_clock::now();

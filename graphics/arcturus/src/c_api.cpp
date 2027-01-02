@@ -74,9 +74,13 @@ namespace {
 struct DrawCopy;   // a draw's arguments, copied (with the draws below)
 class Deferrer {
 public:
-    // (longer than any frame: a recorder that is held up -- by the kernel, or by a handler that wants a lock of the
-    // caller's -- must not hold its caller for ever)
-    static constexpr int kHandInMs = 100;
+    // How long a commit waits for its recorder. The caller's own submission waits for the kernel as long as it takes, and
+    // so must this: a commit that came back without it had the window server show a surface nobody had drawn into yet.
+    // (It was a tenth of a second at first: a GPU kept busy by another program held the recorder up for longer, 372 commits
+    // of 10080, and the lock screen flickered with pieces of old pictures, run 0103-040524.) Only a recorder that never
+    // comes back -- a handler that wants a lock of the caller's -- must not hold it for ever: longer than the kernel
+    // takes to find a hung GPU and start it again.
+    static constexpr int kHandInMs = 5000, kSlowMs = 100;
     explicit Deferrer(bool handsIn = false) : handsIn_(handsIn), thread_([this] { run(); }) {}
     ~Deferrer();
     bool handsIn() const { return handsIn_; }
@@ -91,7 +95,7 @@ public:
     // 250 draws a frame, and fourteen allocations for each were half of what a posted draw cost its thread)
     std::unique_ptr<DrawCopy> takeCopy();
     void post(arcturus_engine_cb* cb, std::shared_ptr<std::atomic<int>> pending, std::unique_ptr<DrawCopy> draw);
-    // until the jobs posted for one command buffer are done, its commit the last of them; false: given up after kHandInMs
+    // until the jobs posted for one command buffer are done, its commit the last of them; false: given up after handInMs_
     bool handIn(const std::shared_ptr<std::atomic<int>>& pending) {
         const auto from = std::chrono::steady_clock::now();
         const int left = pending->load() - 1;
@@ -99,7 +103,7 @@ public:
         bool done = pending->load(std::memory_order_acquire) == 0;
         if (!done) {
             std::unique_lock<std::mutex> g(m_);
-            done = done_.wait_for(g, std::chrono::milliseconds(kHandInMs), [&] { return pending->load() == 0; });
+            done = done_.wait_for(g, std::chrono::milliseconds(handInMs_.load()), [&] { return pending->load() == 0; });
         }
         const auto us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - from).count());
         std::lock_guard<std::mutex> g(m_);
@@ -108,8 +112,10 @@ public:
         account_.longestUs = std::max(account_.longestUs, us);
         account_.behind += uint32_t(std::max(left, 0));
         account_.late += done ? 0 : 1;
+        account_.slow += us >= kSlowMs * 1000u;
         return done;
     }
+    void setHandInMs(int ms) { handInMs_.store(ms); }   // (for a test that holds the recorder up for good)
     // what the recorder did since the last time it was asked, at most every five seconds (arcturus_engine_queue_recorder_line)
     bool line(char* out, size_t size);
     // until the jobs posted for one command buffer are done
@@ -192,6 +198,7 @@ private:
     static constexpr size_t kSpare = 512;
     bool busy_ = false, quit_ = false, asleep_ = false;
     std::atomic<uint32_t> lastDraws_{0};
+    std::atomic<int> handInMs_{kHandInMs};
     std::atomic<bool> queued_{false};   // Q_ is not empty, or QUIT_: for the looking, without the lock
     const bool handsIn_;
 #ifdef __APPLE__
@@ -205,7 +212,7 @@ private:
     void stand();
 #endif
     struct Account {
-        uint32_t commits = 0, draws = 0, woken = 0, late = 0, longestUs = 0, behind = 0, on[8] = {};
+        uint32_t commits = 0, draws = 0, woken = 0, late = 0, slow = 0, longestUs = 0, behind = 0, on[8] = {};
         uint64_t waitUs = 0;
     } account_;
     int sched_[2] = {-1, -1};   // the recorder's own policy and priority, for the line (-1: not asked)
@@ -1598,6 +1605,10 @@ void arcturus_engine_queue_set_deferred(arcturus_engine_queue* q, int on) {
     if (on && q->deferrer != nullptr && q->deferrer->handsIn() != (on == 2)) q->deferrer.reset();
     if (on && q->deferrer == nullptr) q->deferrer = std::make_shared<Deferrer>(on == 2);
     if (!on) q->deferrer.reset();
+}
+
+void arcturus_engine_queue_set_recorder_limit(arcturus_engine_queue* q, int ms) {
+    if (q != nullptr && q->deferrer != nullptr) q->deferrer->setHandInMs(ms);
 }
 
 void arcturus_engine_cb_keep_here(arcturus_engine_cb* cb) { cb->later.reset(); }
@@ -3660,8 +3671,8 @@ bool Deferrer::line(char* out, size_t size) {
     told_ = now;
     const Account a = account_;
     account_ = Account{};
-    snprintf(out, size, "recorder: commits=%u draws=%u behind=%u wait_us=%u/%u late=%u woken=%u on=%u,%u,%u,%u,%u,%u,%u,%u sched=%d/%d!", a.commits,
-             a.draws, a.behind / a.commits, unsigned(a.waitUs / a.commits), a.longestUs, a.late, a.woken, a.on[0], a.on[1], a.on[2], a.on[3], a.on[4],
+    snprintf(out, size, "recorder: commits=%u draws=%u behind=%u wait_us=%u/%u late=%u slow=%u woken=%u on=%u,%u,%u,%u,%u,%u,%u,%u sched=%d/%d!", a.commits,
+             a.draws, a.behind / a.commits, unsigned(a.waitUs / a.commits), a.longestUs, a.late, a.slow, a.woken, a.on[0], a.on[1], a.on[2], a.on[3], a.on[4],
              a.on[5], a.on[6], a.on[7], sched_[0], sched_[1]);
     return true;
 }
