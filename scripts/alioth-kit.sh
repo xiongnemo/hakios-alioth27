@@ -48,7 +48,7 @@ OURS="init stage0 child var_store to_bench net_test rwtouch apfsrw_test xtra_fet
 	libhakios-backlight.dylib libhakios-bluetool.dylib libhakios-brightness.dylib libhakios-camapp.dylib libhakios-capture.dylib
 	libhakios-chrono.dylib libhakios-console.dylib libhakios-gnss.dylib libhakios-heic.dylib libhakios-island.dylib
 	libhakios-layers.dylib libhakios-locationd.dylib libhakios-mad.dylib libhakios-poster.dylib libhakios-rate.dylib
-	libhakios-sb.dylib libhakios-setup.dylib libhakios-statusbar.dylib libhakios-tweaks.dylib libhakios-wallpaper.dylib
+	libhakios-sb.dylib libhakios-setup.dylib libhakios-statusbar.dylib libhakios-tweaks.dylib libhakios-video.dylib libhakios-wallpaper.dylib
 	libhakios-weather.dylib liblocationd-silo.dylib"
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)

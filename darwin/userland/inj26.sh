@@ -107,7 +107,10 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework Foundation -framework Metal -framework VideoToolbox -lobjc -o "$O/libhakios-capture.dylib" \
 	-x objective-c -fobjc-exceptions "$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_gpu.m" \
-	-x c "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" "$RN/../components/camera/src/video_encoder.c"
+	-x c "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c"
+# the encoders for movies and photographs, a plug-in VideoToolbox opens by itself in every program that encodes (init.c: video_encoders)
+$DYN -O2 -dynamiclib -install_name /hakios/lib/libhakios-video.dylib -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
+	-framework IOSurface -framework VideoToolbox -o "$O/libhakios-video.dylib" "$RN/../components/camera/src/video_encoder.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)

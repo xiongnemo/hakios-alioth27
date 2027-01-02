@@ -2066,6 +2066,46 @@ undo:
 	printf("kept: notify bind or lookup failed rollback=%d\n", rollback);
 }
 
+/*
+ * The encoders for movies and photographs, for every program (components/camera/src/video_encoder.c): VideoToolbox opens
+ * H264H7.videoencoder in this directory as it makes its list of encoders. iOS 27 has the directory, empty (the system image made of
+ * it may have none: then there is one for this boot), and not the file. The small image's share/video-encoders is mounted over
+ * it, read-only: a link of that name to our library.
+ * video_encoders=0 leaves it out. A system that has the file itself is left alone. (Encoders of Apple's are in the shared cache,
+ * where dyld finds them under this directory's name all the same.)
+ */
+#define ENCODERS_DIR "/System/Library/VideoEncoders"
+#define ENCODERS_FILE "/H264H7.videoencoder"
+
+static void
+video_encoders(void)
+{
+	const char *from = in_image("/share/video-encoders");
+	struct stat st, at;
+
+	if (kept_word("video_encoders", 1) != 1) {
+		printf("video encoders: left out (video_encoders=0)\n");
+		return;
+	}
+	if (stat(from, &st)) {
+		printf("video encoders: none in this image\n");
+		return;
+	}
+	if (lstat(ENCODERS_DIR, &st) && !synthetic_dir(ENCODERS_DIR)) {
+		printf("video encoders: no directory for them, and none can be made\n");
+		return;
+	}
+	if (lstat("/", &at) || lstat(ENCODERS_DIR, &st) || st.st_dev != at.st_dev || (st.st_mode & S_IFMT) != S_IFDIR ||
+	    !lstat(ENCODERS_DIR ENCODERS_FILE, &st)) {
+		printf("video encoders: this system has its own, or the directory is somebody's: unchanged\n");
+		return;
+	}
+	if (bind_dir(from, ENCODERS_DIR)) {
+		printf("video encoders: %s\n", stat(ENCODERS_DIR ENCODERS_FILE, &st) == 0 && st.st_size > 0 ? "in place for every program" :
+		    "mounted, but the library is not there");
+	}
+}
+
 /* kept_chrono=0 leaves it out (on by itself since 12-31, storage session n11). One boot with an empty timeline cache. Require the
  * original directory and do not even chmod it if the mount did not change
  * devices. No rename, copy, deletion or change to the archive policy. */
@@ -3190,6 +3230,7 @@ main(int argc, char **argv, char **envp)
 	}
 	mount_writable();
 	restore_var(dsu);
+	video_encoders();
 	clock_floor();
 	clock_rtc();
 	forget_old_modulation();

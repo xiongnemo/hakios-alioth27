@@ -30,8 +30,7 @@
  * is given none. What the capture graph asks of hardware this phone has none of is refused or passed by,
  * as on 16.5 (see each below): video stabilization, the microphone of a capture session, the photograph's
  * SIS bracket and noise reduction -- and on iOS 27 its unified bracketing (NRF), its HDR and its packed 10-bit
- * buffers, which leave the photograph the pipeline 16.5 had; and the software HEVC encoder is registered for HEIC
- * photographs.
+ * buffers, which leave the photograph the pipeline 16.5 had.
  *
  * (iOS 16.5 did all this in mediaserverd, by the addresses of the code it replaced:
  * userland/userland/src/inject_media.c.)
@@ -564,39 +563,23 @@ no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, _
 }
 
 /*
- * The photograph's encoder: HEIC is HEVC, and VideoToolbox here has only the iPhone's hardware HEVC encoders.
- * Apple's software codec (VCPHEVC.videocodec) has an encoder its own registration leaves out; it is
- * registered here, as the codec registers its decoder.
+ * The photograph's encoder (HEIC is HEVC) and the movie's are libhakios-video.dylib's (src/video_encoder.c). VideoToolbox finds it
+ * by itself where init has put it; where it has not (video_encoders=0, another system) it is opened here.
  */
 static void
-register_hevc_encoder(void)
+encoders(void)
 {
-	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
-	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
-	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
-	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
-	CFStringRef *id_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
-	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
-	CFStringRef *hardware_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
+	void (*enter)(void) = NULL;
+	void *library;
 
-	if (create == NULL || register_encoder == NULL || id_key == NULL || name_key == NULL || hardware_key == NULL) {
-		say("hakios: cameracaptured: no software HEVC encoder to register\n");
+	if (access("/System/Library/VideoEncoders/H264H7.videoencoder", F_OK) == 0) return;
+	if ((library = dlopen("/hakios/lib/libhakios-video.dylib", RTLD_NOW | RTLD_LOCAL)) != NULL) enter = dlsym(library, "H264H7EncoderRegister");
+	if (enter == NULL) {
+		say("hakios: cameracaptured: no encoder for photographs and movies\n");
 		return;
 	}
-	const void *keys[] = { *id_key, *name_key, *hardware_key };
-	const void *values[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"), CFSTR("HEVC (VCPHEVC, software)"),
-		kCFBooleanFalse };
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	int status = register_encoder('hvc1', info, create);
-
-	CFRelease(info);
-	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
+	enter();
 }
-
-#ifdef HAKIOS_IOS27
-void hakios_video_unit_register(void);
-#endif
 
 static bool
 replace_class_method(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
@@ -674,10 +657,7 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
-	register_hevc_encoder();
-#ifdef HAKIOS_IOS27
-	hakios_video_unit_register();   /* (after the software one, and preferred to it: components/camera/src/video_encoder.c) */
-#endif
+	encoders();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 

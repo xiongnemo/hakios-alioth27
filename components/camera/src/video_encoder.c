@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: MIT
- * The phone's video unit as an encoder of VideoToolbox's (boot-arg venus=2): H.264 and HEVC in hardware for the
- * process it is registered in, the camera's (src/inject_capture.c), through /dev/hakios-video0 and 1 (src/video_unit.h).
+ * libhakios-video.dylib: the phone's video unit as an encoder of VideoToolbox's (boot-arg venus=2), H.264 and HEVC in
+ * hardware through /dev/hakios-video0 and 1 (src/video_unit.h), and Apple's own HEVC encoder in software beside it.
+ *
+ * Every program that encodes gets it, and none of them is changed for that. As its list of encoders is made, VideoToolbox opens a
+ * fixed list of files and calls one function of each (vtLoadVideoEncodersGuts). One of them is H264H7.videoencoder, the
+ * encoder of an iPhone of 2013. iOS 27 does not have the file any more and asks for it all the same: init puts this library there
+ * (init/init.c, video_encoders). Two processes need it for one movie. The program asks its own list whether there is an encoder
+ * at all (AVFoundation: -[AVAVVideoSettingsVideoOutputSettings encoderIsAvailableOnCurrentSystemReturningError:]), and videocodecd
+ * encodes, for every program but cameracaptured.
  *
  * The plug-in's shape is Apple's own VCPHEVC.videocodec's: a CMBaseObject of VTVideoEncoder's class with four functions of its
  * own, as the software H.264 encoder of this port for iOS 16.5 has it.
@@ -693,14 +700,14 @@ create_instance(CMVideoCodecType codec, CFAllocatorRef allocator, CMBaseObjectRe
 	return noErr;
 }
 
-void hakios_video_unit_register(void);
+static OSStatus (*register_encoder)(CMVideoCodecType, CFDictionaryRef, void *);
 
-/* For 'avc1' and 'hvc1', where the kernel offers the unit: preferred to what the system has in software. */
-void
-hakios_video_unit_register(void)
+/* For 'avc1' and 'hvc1', where the kernel offers the unit: preferred to what the system has in software. Who may open it is asked
+ * when one is made: a program's own list needs the encoder there, and videocodecd is the one that opens it. */
+static const char *
+unit_register(void)
 {
 	static const CMVideoCodecType codecs[] = { kCMVideoCodecType_H264, kCMVideoCodecType_HEVC };
-	OSStatus (*register_encoder)(CMVideoCodecType, CFDictionaryRef, void *) = dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
 	/* What an encoder is ranked by: a higher rating first, then hardware, then the name. (The public keys, kVTVideoEncoderList_...,
 	 * are for the list a program is given, and count for nothing here.) */
 	const CFStringRef *rating_key = dlsym(RTLD_DEFAULT, "kVTVideoEncoder_Rating");
@@ -709,17 +716,16 @@ hakios_video_unit_register(void)
 	const int first = 10000;
 
 	snprintf(path, sizeof(path), HAKIOS_VIDEO_DEVICE, 0);
-	if (access(path, F_OK) != 0) return;    /* (venus=2 is not asked for, or there is no such unit) */
+	if (access(path, F_OK) != 0) return "there is no video unit, or venus=2 is not asked for";
 	derived_create = dlsym(RTLD_DEFAULT, "CMDerivedObjectCreate");
 	derived_storage = dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
 	class_id = dlsym(RTLD_DEFAULT, "VTVideoEncoderGetClassID");
 	set_attributes = dlsym(RTLD_DEFAULT, "VTEncoderSessionSetPixelBufferAttributes");
 	create_description = dlsym(RTLD_DEFAULT, "VTEncoderSessionCreateVideoFormatDescription");
 	emit = dlsym(RTLD_DEFAULT, "VTEncoderSessionEmitEncodedFrame");
-	if (access(path, R_OK | W_OK) != 0 || register_encoder == NULL || derived_create == NULL || derived_storage == NULL || class_id == NULL ||
-	    set_attributes == NULL || create_description == NULL || emit == NULL || rating_key == NULL || hardware_key == NULL) {
-		say("hakios: video unit: not registered: %s\n", access(path, R_OK | W_OK) != 0 ? strerror(errno) : "VideoToolbox has not what it needs");
-		return;
+	if (derived_create == NULL || derived_storage == NULL || class_id == NULL || set_attributes == NULL || create_description == NULL ||
+	    emit == NULL || rating_key == NULL || hardware_key == NULL) {
+		return "not the video unit: VideoToolbox has not what it needs";
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		const bool hevc = codecs[i] == kCMVideoCodecType_HEVC;
@@ -731,8 +737,56 @@ hakios_video_unit_register(void)
 		CFDictionaryRef info = CFDictionaryCreate(NULL, names, values, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		const OSStatus status = register_encoder(codecs[i], info, (void *)create_instance);
 
-		say("hakios: video unit: registered for %s: %d\n", hevc ? "'hvc1'" : "'avc1'", (int)status);
 		CFRelease(info);
 		CFRelease(rating);
+		if (status != noErr) return "not the video unit: VideoToolbox does not take it";
 	}
+	return "H.264 and HEVC by the video unit";
+}
+
+/* HEIC is HEVC, and VCPHEVC.videocodec has an encoder that its own VCPHEVCRegisterEncoder, an empty function, leaves out. */
+static OSStatus
+software_create(CMVideoCodecType codec, CFAllocatorRef allocator, CMBaseObjectRef *out)
+{
+	static OSStatus (*create)(CMVideoCodecType, CFAllocatorRef, CMBaseObjectRef *);
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		void *software = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
+
+		create = software != NULL ? dlsym(software, "HEVCVideoEncoder_CreateInstance") : NULL;
+		if (create == NULL) say("hakios: %s: no HEVC encoder in software\n", getprogname());
+	});
+	return create != NULL ? create(codec, allocator, out) : kVTCouldNotFindVideoEncoderErr;
+}
+
+static OSStatus
+software_register(void)
+{
+	const void *names[] = { kVTVideoEncoderList_EncoderID, kVTVideoEncoderList_EncoderName, kVTVideoEncoderList_IsHardwareAccelerated };
+	const void *values[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"), CFSTR("HEVC (VCPHEVC, software)"), kCFBooleanFalse };
+	CFDictionaryRef info = CFDictionaryCreate(NULL, names, values, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const OSStatus status = register_encoder(kCMVideoCodecType_HEVC, info, (void *)software_create);
+
+	CFRelease(info);
+	return status;
+}
+
+__attribute__((visibility("default"))) void H264H7EncoderRegister(void);
+
+/* What VideoToolbox calls, under the name it calls it by. */
+void
+H264H7EncoderRegister(void)
+{
+	OSStatus software;
+	const char *unit;
+
+	register_encoder = dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
+	if (register_encoder == NULL) {
+		say("hakios: %s: no encoder registered: VideoToolbox without VTRegisterVideoEncoderWithInfo\n", getprogname());
+		return;
+	}
+	software = software_register();
+	unit = unit_register();
+	say("hakios: %s: encoders: %s; HEVC in software (%d)\n", getprogname(), unit, (int)software);
 }

@@ -199,6 +199,9 @@ fi
 SEED=${ARCTURUS_CACHE_SEED:-${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}}
 bash "$RN/userland/seed-cache.sh" "$SEED" "$T/share/arcturus-engine-cache"
 cp "$OBJ"/*.dylib "$T/lib/"
+# what init mounts over /System/Library/VideoEncoders: the one name VideoToolbox opens there (components/camera/src/video_encoder.c)
+mkdir -p "$T/share/video-encoders"
+ln -sfn /hakios/lib/libhakios-video.dylib "$T/share/video-encoders/H264H7.videoencoder"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"

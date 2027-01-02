@@ -604,6 +604,7 @@ F:	include/board/video.h
 F:	components/camera/src/video_unit.h
 F:	components/camera/src/video_check.c
 F:	components/camera/src/video_encoder.c
+F:	components/camera/src/movie_check.m
 F:	tools/venus-stream.py
 T:	workbench/venus_hfi_test.c
 T:	workbench/venus_driver_test.c
