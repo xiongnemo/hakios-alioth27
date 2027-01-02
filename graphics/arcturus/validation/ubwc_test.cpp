@@ -939,7 +939,7 @@ struct ShotDriver : FakeGpu {
                 auto* p = static_cast<uint8_t*>(FakeGpu::map(table, render::kTableBytes));
                 if (p) memset(p + render::kTableHoleAt, 0, 8);
             }
-            if (fault == Expired) clock += 700000000;
+            if (fault == Expired) clock += 2800000000;
             return e;
         }
         int e = FakeGpu::call(r, data, size);

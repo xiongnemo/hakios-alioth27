@@ -15,7 +15,9 @@
 #define SCAN_SHOT_PAGES   ((SCAN_SHOT_BYTES + SCAN_SHOT_PAGE - 1) / SCAN_SHOT_PAGE)
 #define SCAN_SHOT_ALLOC   (SCAN_SHOT_PAGES * SCAN_SHOT_PAGE)
 #define SCAN_SHOT_WC      0x00020000u
-#define SCAN_SHOT_TIMEOUT_MS 750u
+/* (a program that keeps the GPU busy has its work before the picture's: scstress had it wait longer than 180 ms, and then no
+ * picture was taken for the rest of the run, 2027-01-03) */
+#define SCAN_SHOT_TIMEOUT_MS 3000u
 
 struct scan_shot_link {
 	uint64_t magic;

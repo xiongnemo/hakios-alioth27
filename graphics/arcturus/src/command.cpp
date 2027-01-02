@@ -105,18 +105,20 @@ bool serviceScanoutShot(Gpu& gpu, uint32_t queue, uint64_t& lastTicket, void (*r
     memcpy(ib->cpu(), words.data(), words.size() * 4);
     uint64_t before = 0, after = 0;
     if ((error = gpu.param(kParamFaults, &before))) return finish("fault-counter");
-    if (io.nowNs() - start > 400000000) return finish("setup-deadline");
+    if (io.nowNs() - start > 800000000) return finish("setup-deadline");
     error = gpu.submit(queue, *ib, 0, uint32_t(words.size()),
                        {{&src->buffer()->bo(), false}, {&dst->buffer()->bo(), true}, {table.get(), true}}, &fence);
     if (error || !fence) return finish("submit", 0, !error || error == ETIMEDOUT);
-    if ((error = gpu.wait(queue, fence, 180000000))) return finish("wait", 0, true);
+    // (as long as the loader waits, less what is left to do: another program's work may stand before this. Past that the
+    // fence is pending yet and both objects with it, so the worker ends)
+    if ((error = gpu.wait(queue, fence, 1900000000))) return finish("wait", 0, true);
     if ((error = gpu.param(kParamFaults, &after)) || before != after) return finish("gpu-reset", 0, true);
     const auto* check = reinterpret_cast<const volatile uint32_t*>(stamps);
     if (check[render::kTableClearFlushAt / 4] != render::kClearFlushValue ||
         check[render::kTableTimestampsAt / 4 + 1] != 2 ||
         check[render::kTableHoleAt / 4] != tag[0] || check[render::kTableHoleAt / 4 + 1] != tag[1])
         return finish("missing-marker", 0, true);
-    if (io.nowNs() - start > 600000000) return finish("expired");
+    if (io.nowNs() - start > 2750000000) return finish("expired");
     return finish("oem-screenshot", dst->buffer()->bo().handle());
 }
 
