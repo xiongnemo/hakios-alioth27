@@ -907,6 +907,19 @@ prime_gone_to(void)
 	WAIT_FOR(rotations() == 1, 1000);
 	CHECK(fake_rotation_preferred == 0x80 && fake_rotation_left == 0x70, "core 7 first, 4 to 6 left: %#llx %#llx",
 	    (unsigned long long)fake_rotation_preferred, (unsigned long long)fake_rotation_left);
+	usleep(20000);
+	CHECK(!sched_prime_for_frames, "for every thread");
+}
+
+/* 3: the same lists, and the scheduler told whose they are (what it makes of them: core_lists_test) */
+static void
+prime_for_frames(void)
+{
+	parking_phone("cpufreq=1 sched_prime=3", 0x0f);
+	WAIT_FOR(rotations() == 1, 1000);
+	CHECK(fake_rotation_preferred == 0x80 && fake_rotation_left == 0x70, "the same two lists");
+	WAIT_FOR(sched_prime_for_frames, 1000);
+	CHECK(sched_prime_for_frames, "for the threads that make frames");
 }
 
 /* not asked, no governor (so no tables), or big cores that are alike: the scheduler is told nothing */
@@ -995,7 +1008,7 @@ main(int argc, char **argv)
 		{ "nap_dark", nap_dark }, { "nap_invalid", nap_invalid }, { "nap_both", nap_both },
 		{ "nap_eligibility", nap_eligibility }, { "nap_wakeups", nap_wakeups }, { "nap_dark_wakeups", nap_dark_wakeups },
 		{ "nothing_to_park", nothing_to_park },
-		{ "prime_first", prime_first }, { "prime_gone_to", prime_gone_to }, { "prime_not_asked", prime_not_asked },
+		{ "prime_first", prime_first }, { "prime_gone_to", prime_gone_to }, { "prime_for_frames", prime_for_frames }, { "prime_not_asked", prime_not_asked },
 		{ "prime_without_governor", prime_without_governor }, { "prime_alike", prime_alike }, { "prime_not_known", prime_not_known }, { "prime_slower", prime_slower },
 		{ "prime_switched_off", prime_switched_off }, { "dark_ceiling", dark_ceiling },
 		{ "sparse_frames", sparse_frames }, { "panel_default", panel_default }, { "panel_other_board", panel_other_board },

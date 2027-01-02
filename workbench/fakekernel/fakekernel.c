@@ -599,6 +599,7 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) { fa
 unsigned fake_rotations;
 uint32_t fake_rotation_cluster = ~0u;
 uint64_t fake_rotation_preferred, fake_rotation_left;
+bool sched_prime_for_frames;
 void
 sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t pset_id, uint64_t preferred_bitmask, uint64_t migration_bitmask)
 {

@@ -368,6 +368,7 @@ T:	workbench/place_kernel_test.py
 T:	workbench/gic_v3_irq_test.c
 T:	workbench/psci_smp_test.c
 T:	workbench/psci_idle_test.c
+T:	workbench/core_lists_test.c
 T:	workbench/a64emu_test.c
 T:	workbench/a64emu_stats_test.c
 T:	workbench/user_exception_trace_test.c
@@ -424,7 +425,7 @@ T:	workbench/cpufreq_driver_test.c
 T:	workbench/scmi_perf_test.c
 T:	workbench/ddr_driver_test.c
 T:	workbench/frames_test.c
-K:	cpufreq-epss, ddr-rpmh; cpufreq=, cpu_nap_dark=, ddr=, membench=, cpuload=, cputop=, cputop_kernel=, frames=
+K:	cpufreq-epss, ddr-rpmh; cpufreq=, cpu_nap_dark=, ddr=, membench=, cpuload=, cputop=, cputop_kernel=, frames=, sched_prime=
 
 MODEM
 F:	drivers/board/mpss.c

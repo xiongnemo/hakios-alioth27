@@ -15,7 +15,7 @@
  * deadline, and how long they took against how long the thread ran in that time: `tl: F`.
  * frames=2: and a line for each that was late, `tl: L`: whose, when it was to begin and did, how long it took, how much
  * of that it ran (the rest it waited), how long it was allowed, how late it was, and the cores it began and ended on.
- * Without it, or 0, they are refused as before, which both take calmly.
+ * Without it, or 0, they are refused as before, which both take calmly (sched_prime=3 is frames=1 at least).
  */
 #include <stddef.h>
 #include <sys/param.h>
@@ -29,6 +29,7 @@
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern uint64_t thread_get_runtime_self(void);
+extern void sched_thread_makes_frames(void);            /* osfmk/kern/sched_prim.c: for sched_prime=3 */
 
 #define FRAME_START     6
 #define FRAME_UPDATE    7
@@ -134,9 +135,12 @@ hakios_frame_call(uint32_t operation, user_addr_t where, size_t length)
 	int error;
 
 	if (frame_mode == UINT32_MAX) {
-		uint32_t mode = 0;
+		uint32_t mode = 0, prime = 0;
 
 		PE_parse_boot_argn("frames", &mode, sizeof(mode));
+		if (PE_parse_boot_argn("sched_prime", &prime, sizeof(prime)) && prime >= 3) {
+			mode = MAX(mode, 1);    /* (it has to hear which threads make frames) */
+		}
 		frame_mode = MIN(mode, 2);
 	}
 	if (frame_mode == 0) {
@@ -158,6 +162,9 @@ hakios_frame_call(uint32_t operation, user_addr_t where, size_t length)
 		f->start = m.start;
 		f->deadline = m.deadline;
 		f->kind = m.flags >> 28;
+		if (f->kind == 2 || f->kind == 3 || f->kind == 7) {
+			sched_thread_makes_frames();
+		}
 		f->core = (uint32_t)cpu_number();
 		f->ran = thread_get_runtime_self();
 		f->began = mach_absolute_time();

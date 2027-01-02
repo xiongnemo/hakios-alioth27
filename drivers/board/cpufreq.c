@@ -462,6 +462,7 @@ llcc_quiesce(void)
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern void sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t pset_id, uint64_t preferred_bitmask,
     uint64_t migration_bitmask);
+extern bool sched_prime_for_frames;                     /* osfmk/kern/sched_prim.c: the two are for them alone */
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/machine_routines.c (patches/0002) */
 
 static struct {
@@ -858,8 +859,9 @@ gov_nap_wait(uint64_t seen)
  * recorder thread ran on the fastest one a quarter of the time (run 0102-140152). Apple's own performance controller
  * has two masks for a cluster, the cores to take first and those to leave as soon as another is idle; nothing set them
  * here. sched_prime=1: the fastest core is taken first by a thread that has no core of its own yet. 2: and a thread that
- * wakes, or has used up its turn, on a slower big core goes over to it when it is idle. Without it, and where the big
- * cores are alike: as before. Needs the governor (it knows the tables).
+ * wakes, or has used up its turn, on a slower big core goes over to it when it is idle. 3: as 2 for the threads that make
+ * frames, and for all others the fastest is the last they take (osfmk/arm64/core_lists.h). Without it, and where the
+ * big cores are alike: as before. Needs the governor (it knows the tables).
  */
 static void
 prefer_fastest(const ml_topology_info_t *topology, uint32_t big)
@@ -888,8 +890,9 @@ prefer_fastest(const ml_topology_info_t *topology, uint32_t big)
 		return;
 	}
 	sched_perfcontrol_edge_cpu_rotation_bitmasks_set(cluster, fast, want >= 2 ? big & ~fast : 0);
+	sched_prime_for_frames = want >= 3;
 	tell("cpufreq: sched_prime=%u: cores %#x (%u MHz) before %#x in cluster %u%s\n", want, fast, top / 1000, big & ~fast, cluster,
-	    want >= 2 ? ", and threads go over to it" : "");
+	    want >= 3 ? ", for the threads that make frames" : want >= 2 ? ", and threads go over to it" : "");
 }
 
 static void

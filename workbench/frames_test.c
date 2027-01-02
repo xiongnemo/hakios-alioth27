@@ -27,6 +27,10 @@ static int t_core = 4;
 #define cpu_number()                            (t_core)
 static uint64_t test_runtime(void) { return t_run; }
 
+static unsigned marked;
+void sched_thread_makes_frames(void);
+void sched_thread_makes_frames(void) { marked++; }
+
 static char said[8192];
 void hakios_tl(const char *format, ...) __printflike(1, 2);
 void
@@ -217,6 +221,26 @@ strange_ids(void)
 	CHECK(strstr(said, "not found again") != NULL, "and said: %s", said);
 }
 
+/* the threads that make frames are told to the scheduler, those of other work are not; sched_prime=3 alone has them heard */
+static void
+told_to_the_scheduler(void)
+{
+	boot_args = "sched_prime=3";
+	struct program p = frame(5, t_now, 1000 * US);
+
+	CHECK(CALL(6, p, 56) == 0 && marked == 0, "media: answered, not marked: %u", marked);
+	p = frame(1, t_now, 1000 * US), CALL(6, p, 56);
+	CHECK(marked == 0, "audio");
+	for (uint32_t kind = 2; kind <= 7; kind += kind == 3 ? 4 : 1) {
+		marked = 0, p = frame(kind, t_now, 1000 * US), CALL(6, p, 56);
+		CHECK(marked == 1, "kind %u marked", kind);
+	}
+	CHECK(frame_mode == 1, "a line every ten seconds, none for each: %u", frame_mode);
+	frame_mode = UINT32_MAX;
+	boot_args = "sched_prime=2";
+	CHECK(CALL(6, p, 56) == ENOTSUP, "2: nobody listens");
+}
+
 static void
 refused(void)
 {
@@ -240,6 +264,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "in_time", in_time }, { "late", late }, { "worst", worst }, { "updated", updated },
 		{ "by_another_thread", by_another_thread }, { "strange_ids", strange_ids }, { "refused", refused },
+		{ "told_to_the_scheduler", told_to_the_scheduler },
 	};
 
 	if (argc < 2) {

@@ -472,6 +472,85 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+@@ -4677,6 +4715,33 @@ choose_next_pset(
+ 	return nset;
+ }
+ 
++/*
++ * (hakios) sched_prime=3: the lists of preferred cores are for the threads that make frames, and turned round for the others
++ * (arm64/core_lists.h). A thread is known by what it tells of its frames (bsd/dev/board/frames.c).
++ */
++#include <arm64/core_lists.h>
++
++#define TH_WORK_INTERVAL_FLAGS_FRAMES   0x80000000u
++
++bool sched_prime_for_frames = false;
++
++void
++sched_thread_makes_frames(void)
++{
++	thread_t self = current_thread();
++
++	if ((os_atomic_load(&self->th_work_interval_flags, relaxed) & TH_WORK_INTERVAL_FLAGS_FRAMES) == 0) {
++		os_atomic_or(&self->th_work_interval_flags, TH_WORK_INTERVAL_FLAGS_FRAMES, relaxed);
++	}
++}
++
++static inline void
++sched_core_lists(processor_set_t pset, thread_t thread, uint64_t *take_first, uint64_t *leave)
++{
++	core_lists(pset->perfcontrol_cpu_preferred_bitmask, pset->perfcontrol_cpu_migration_bitmask, sched_prime_for_frames,
++	    (os_atomic_load(&thread->th_work_interval_flags, relaxed) & TH_WORK_INTERVAL_FLAGS_FRAMES) != 0, take_first, leave);
++}
++
+ #if CONFIG_SCHED_SMT
+ /*
+  *	choose_processor_smt:
+@@ -5106,6 +5171,7 @@ choose_processor(
+ {
+ 	processor_set_t pset = starting_pset;
+ 	processor_set_t nset;
++	uint64_t take_first, leave;     /* (hakios: the cluster's two lists, as they are for this thread) */
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
+@@ -5138,12 +5204,13 @@ choose_processor(
+ 				 */
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
+-					uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++					sched_core_lists(pset, thread, &take_first, &leave);
++					uint64_t non_avoided_idle_map = idle_map & ~leave;
+ 					/*
+ 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+-					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++					if (!(bit_test(leave, processor->cpu_id) && non_avoided_idle_map != 0)) {
+ 						return processor;
+ 					}
+ 				}
+@@ -5211,7 +5278,8 @@ choose_processor(
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+ 		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
+-		uint64_t preferred_idle_map = idle_map & pset->perfcontrol_cpu_preferred_bitmask;
++		sched_core_lists(pset, thread, &take_first, &leave);
++		uint64_t preferred_idle_map = idle_map & take_first;
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+@@ -5232,8 +5300,8 @@ choose_processor(
+ 		/*
+ 		 * Look at the cores that don't need to be avoided next.
+ 		 */
+-		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+-			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++		if (leave != 0) {
++			uint64_t non_avoided_idle_map = idle_map & ~leave;
+ 			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_first(non_avoided_idle_map);
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
