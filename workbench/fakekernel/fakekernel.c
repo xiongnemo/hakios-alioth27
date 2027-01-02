@@ -595,6 +595,23 @@ lck_mtx_sleep_deadline(struct fake_lock *lock, int flags __unused, event_t event
 uint32_t fake_recommended_cores = ~0u;
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) { fake_recommended_cores = recommended_cores; }
 
+/* a cluster's cores to take first and those to leave as soon as another is idle (kern/thread_group.c): as last told */
+unsigned fake_rotations;
+uint32_t fake_rotation_cluster = ~0u;
+uint64_t fake_rotation_preferred, fake_rotation_left;
+void
+sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t pset_id, uint64_t preferred_bitmask, uint64_t migration_bitmask)
+{
+	if (preferred_bitmask & migration_bitmask) {
+		fprintf(stderr, "sched_perfcontrol_edge_cpu_rotation_bitmasks_set: a core in both (the kernel asserts there is none)\n");
+		abort();
+	}
+	fake_rotation_cluster = pset_id;
+	fake_rotation_preferred = preferred_bitmask;
+	fake_rotation_left = migration_bitmask;
+	__atomic_add_fetch(&fake_rotations, 1, __ATOMIC_RELEASE);
+}
+
 /*
  * How long a core has been idle (the kernel's own counter, patches/0002): not kept unless a test says
  * (fake_idle_kept), and then each core is fake_busy_pct[] busy, its idle time growing by the rest of each
@@ -775,6 +792,7 @@ ml_get_topology_info(void)
 	for (unsigned i = 0; i < topology.num_cpus; i++) {
 		topology.cpus[i].phys_id = i << 8;
 		topology.cpus[i].l2_access_penalty = (fake_small_cores >> i) & 1;
+		topology.cpus[i].cluster_id = !((fake_small_cores >> i) & 1);
 	}
 	return &topology;
 }

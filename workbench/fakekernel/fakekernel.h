@@ -345,6 +345,7 @@ int SecureDTGetProperty(const DTEntry entry, const char *name, void const **valu
 typedef struct {
 	uint32_t phys_id;
 	uint32_t l2_access_penalty;     /* 0 on the big cores, as the kernel's own tables say of them */
+	uint32_t cluster_id;            /* 1 with the big cores, 0 without */
 } ml_topology_cpu_t;
 typedef struct {
 	unsigned int num_cpus;
@@ -358,6 +359,9 @@ extern unsigned fake_small_cores;       /* the cores with an L2 access penalty, 
 extern bool fake_idle_kept;             /* ml_cpu_idle_time() answers (false: it does not, as no core is said idle) */
 extern volatile unsigned fake_busy_pct[MAX_CPUS];  /* ... and each core is that busy from the moment it is set */
 extern uint32_t fake_recommended_cores; /* the cores the scheduler was last told to prefer (all) */
+extern unsigned fake_rotations;         /* times it was told which to take first and which to leave, and of which cluster */
+extern uint32_t fake_rotation_cluster;
+extern uint64_t fake_rotation_preferred, fake_rotation_left;
 #define __builtin_arm_rsr64(name)       ((uint64_t)fake_core << 8)
 
 /*

@@ -877,6 +877,107 @@ nothing_to_park(void)
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
 }
 
+static unsigned
+rotations(void)
+{
+	return __atomic_load_n(&fake_rotations, __ATOMIC_ACQUIRE);
+}
+
+/* sched_prime=1: the one core with the highest table is the first the scheduler takes in the big cores' cluster */
+static void
+prime_first(void)
+{
+	parking_phone("cpufreq=1 sched_prime=1", 0x0f);
+	WAIT_FOR(rotations() == 1, 1000);
+	CHECK(rotations() == 1 && fake_rotation_cluster == 1, "told once, of the big cluster: %u, %u", rotations(), fake_rotation_cluster);
+	CHECK(fake_rotation_preferred == 0x80 && fake_rotation_left == 0, "core 7 first, none left: %#llx %#llx",
+	    (unsigned long long)fake_rotation_preferred, (unsigned long long)fake_rotation_left);
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	CHECK(recommended() == 0xf0, "the small ones parked as ever: %#x", recommended());
+}
+
+/* 2: and a thread leaves a slower big core for it */
+static void
+prime_gone_to(void)
+{
+	parking_phone("cpufreq=1 sched_prime=2", 0x0f);
+	WAIT_FOR(rotations() == 1, 1000);
+	CHECK(fake_rotation_preferred == 0x80 && fake_rotation_left == 0x70, "core 7 first, 4 to 6 left: %#llx %#llx",
+	    (unsigned long long)fake_rotation_preferred, (unsigned long long)fake_rotation_left);
+}
+
+/* not asked, no governor (so no tables), or big cores that are alike: the scheduler is told nothing */
+static void
+prime_not_asked(void)
+{
+	parking_phone("cpufreq=1", 0x0f);
+	usleep(200000);
+	CHECK(rotations() == 0, "told %u times", rotations());
+}
+
+static void
+prime_switched_off(void)
+{
+	parking_phone("cpufreq=1 sched_prime=0", 0x0f);
+	usleep(200000);
+	CHECK(rotations() == 0, "told %u times", rotations());
+}
+
+static void
+prime_without_governor(void)
+{
+	parking_phone("cpufreq=1 cpu_gov=0 sched_prime=2", 0x0f);
+	usleep(200000);
+	CHECK(rotations() == 0, "told %u times", rotations());
+}
+
+/* the big cores' clocks are not the hardware's, so their tables are not read: nothing, and not the small cores either */
+static void
+prime_not_known(void)
+{
+	phone("phone-cmd", 8);
+	epss.enable[1] = epss.enable[2] = 0;
+	fake_small_cores = 0x0f;
+	fake_idle_kept = true;
+	big_cores_busy(10);
+	boot_args = "cpufreq=1 sched_prime=2";
+	hakios_cpufreq_init();
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	CHECK(rotations() == 0, "told %u times: %#llx", rotations(), (unsigned long long)fake_rotation_preferred);
+}
+
+/* where the three are the faster ones, they are the ones taken first */
+static void
+prime_slower(void)
+{
+	phone("phone-cmd", 8);
+	memcpy(epss.table[3], epss.table[1], sizeof(epss.table[3]));
+	memcpy(epss.table[1], epss.table[2], sizeof(epss.table[1]));
+	memcpy(epss.table[2], epss.table[3], sizeof(epss.table[2]));
+	fake_small_cores = 0x0f;
+	fake_idle_kept = true;
+	big_cores_busy(10);
+	boot_args = "cpufreq=1 sched_prime=2";
+	hakios_cpufreq_init();
+	WAIT_FOR(rotations() == 1, 1000);
+	CHECK(fake_rotation_preferred == 0x70 && fake_rotation_left == 0x80, "4 to 6 first, 7 left: %#llx %#llx",
+	    (unsigned long long)fake_rotation_preferred, (unsigned long long)fake_rotation_left);
+}
+
+static void
+prime_alike(void)
+{
+	phone("phone-cmd", 8);
+	memcpy(epss.table[2], epss.table[1], sizeof(epss.table[2]));
+	fake_small_cores = 0x0f;
+	fake_idle_kept = true;
+	big_cores_busy(10);
+	boot_args = "cpufreq=1 sched_prime=2";
+	hakios_cpufreq_init();
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	CHECK(rotations() == 0, "told %u times", rotations());
+}
+
 int
 main(int argc, char **argv)
 {
@@ -890,7 +991,10 @@ main(int argc, char **argv)
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nap_dark", nap_dark }, { "nap_invalid", nap_invalid }, { "nap_both", nap_both },
 		{ "nap_eligibility", nap_eligibility }, { "nap_wakeups", nap_wakeups }, { "nap_dark_wakeups", nap_dark_wakeups },
-		{ "nothing_to_park", nothing_to_park }, { "dark_ceiling", dark_ceiling },
+		{ "nothing_to_park", nothing_to_park },
+		{ "prime_first", prime_first }, { "prime_gone_to", prime_gone_to }, { "prime_not_asked", prime_not_asked },
+		{ "prime_without_governor", prime_without_governor }, { "prime_alike", prime_alike }, { "prime_not_known", prime_not_known }, { "prime_slower", prime_slower },
+		{ "prime_switched_off", prime_switched_off }, { "dark_ceiling", dark_ceiling },
 		{ "sparse_frames", sparse_frames }, { "panel_default", panel_default }, { "panel_other_board", panel_other_board },
 	};
 

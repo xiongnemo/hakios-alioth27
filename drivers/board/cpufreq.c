@@ -460,6 +460,8 @@ llcc_quiesce(void)
 #define PARK_CALM               60              /* % busy of the least busy big core under which the small ones go again */
 #define PARK_CALM_TIMES         8               /* ... that many looks in a row (64 ms) */
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+extern void sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t pset_id, uint64_t preferred_bitmask,
+    uint64_t migration_bitmask);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/machine_routines.c (patches/0002) */
 
 static struct {
@@ -847,6 +849,46 @@ gov_nap_wait(uint64_t seen)
 	os_atomic_store(&gov_waiting, 0, seq_cst);
 }
 
+/*
+ * Boot-arg sched_prime=N: the fastest of the big cores first. A Snapdragon 870 has three big cores of 2.42 GHz and one of
+ * 3.19, and XNU is told of one kind, P: of those that are idle it takes the next in turn, so the window server's
+ * recorder thread ran on the fastest one a quarter of the time (run 0102-140152). Apple's own performance controller
+ * has two masks for a cluster, the cores to take first and those to leave as soon as another is idle; nothing set them
+ * here. sched_prime=1: the fastest core is taken first by a thread that has no core of its own yet. 2: and a thread that
+ * wakes, or has used up its turn, on a slower big core goes over to it when it is idle. Without it, and where the big
+ * cores are alike: as before. Needs the governor (it knows the tables).
+ */
+static void
+prefer_fastest(const ml_topology_info_t *topology, uint32_t big)
+{
+	uint32_t want = 0, top = 0, fast = 0, cluster = 0;
+
+	if (!PE_parse_boot_argn("sched_prime", &want, sizeof(want)) || want == 0) {
+		return;
+	}
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
+		int d = domain_of(topology->cpus[i].phys_id);
+		uint32_t khz = d >= 0 && gov[d].rows != 0 ? gov[d].khz[gov[d].rows - 1] : 0;
+
+		if ((big & 1u << i) == 0 || khz < top) {
+			continue;
+		}
+		if (khz > top) {
+			top = khz;
+			fast = 0;
+			cluster = (uint32_t)topology->cpus[i].cluster_id;
+		}
+		fast |= 1u << i;
+	}
+	if (fast == 0 || fast == big) {
+		tell("cpufreq: sched_prime=%u: the big cores (%#x) are alike, or their tables are not known: nothing set\n", want, big);
+		return;
+	}
+	sched_perfcontrol_edge_cpu_rotation_bitmasks_set(cluster, fast, want >= 2 ? big & ~fast : 0);
+	tell("cpufreq: sched_prime=%u: cores %#x (%u MHz) before %#x in cluster %u%s\n", want, fast, top / 1000, big & ~fast, cluster,
+	    want >= 2 ? ", and threads go over to it" : "");
+}
+
 static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -865,6 +907,8 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 	}
 	const bool parking = park_wanted && big != all && big != 0;
+
+	prefer_fastest(topology, big);
 
 	if (!parking && !gov_on) {
 		return;
