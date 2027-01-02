@@ -931,7 +931,7 @@ struct ShotDriver : FakeGpu {
         if (r == kWaitFence && polls) {
             const auto& w = *static_cast<MsmWaitFence*>(data);
             CHECK(w.queueid && w.fence == submitted);
-            CHECK(w.timeout.seconds == 0 && w.timeout.nanoseconds <= clock + 200000000);
+            CHECK(int64_t(w.timeout.seconds) * 1000000000 + int64_t(w.timeout.nanoseconds) <= clock + 2000000000);   // (the loader waits 3 s)
             waits++;
             if (fault == NoWait) return ETIMEDOUT;
             int e = FakeGpu::call(r, data, size);
