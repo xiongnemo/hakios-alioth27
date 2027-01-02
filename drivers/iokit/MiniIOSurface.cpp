@@ -138,6 +138,9 @@ static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
 static TUNABLE(uint32_t, gSurfaceRow, "surf_row", 0);
 /* surface_port_use=1: a surface is in use for as long as a port for it lives, so that a pool does not draw into one that is still on its way to another program (default off). */
 static TUNABLE(uint32_t, gSurfacePortUse, "surface_port_use", 0);
+/* surface_ports=1: whose ports for surfaces live, and for how long, printed at every hundredth surface and where there is no memory for one (default off). */
+static TUNABLE(uint32_t, gSurfacePorts, "surface_ports", 0);
+static void surfacePortsReport(void);
 /* surf_snapshot=1 counts surface paths and client snapshot copies, 2 also preserves the creation seed to skip the first redundant copy. Default off. */
 static TUNABLE(uint32_t, gSurfaceSnapshot, "surf_snapshot", 0);
 /* Boot totals at GPU shutdown. Creation can run on a different CPU from
@@ -1095,6 +1098,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
+		surfacePortsReport();
 		s->release();
 		*error = kIOReturnNoMemory;
 		return NULL;
@@ -1224,6 +1228,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
 	IOLockUnlock(gSurfaceLock);
+	if (gSurfacePorts != 0 && gSurfaceCount % 100 == 0) {
+		surfacePortsReport();
+	}
 
 	MiniIOSurface::snapshotPath(snapshot_path_for(SNAP_PUBLISH, s->client != NULL,
 	    s->scanoutPhys != 0, s->snapshot != NULL, false), alloc);
@@ -1491,6 +1498,101 @@ public:
 
 OSDefineMetaClassAndStructors(IOSurfaceSendRight, OSObject);
 
+/* surface_ports=1: the ports that live, with gSurfaceLock held. A table of its own: the class is as large as its zone takes. */
+static struct surface_port_note {
+	IOSurfaceSendRight *    right;
+	uint64_t                made;
+	int                     pid;
+	char                    maker[20];
+} gPortNotes[1024];
+
+static void
+surfacePortNote(IOSurfaceSendRight * right, bool lives)
+{
+	if (gSurfacePorts == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(gPortNotes) / sizeof(gPortNotes[0]); i++) {
+		struct surface_port_note * n = &gPortNotes[i];
+
+		if (n->right == (lives ? NULL : right)) {
+			n->right = lives ? right : NULL;
+			if (lives) {
+				n->made = mach_absolute_time();
+				n->pid = proc_selfpid();
+				proc_selfname(n->maker, sizeof(n->maker));
+			}
+			return;
+		}
+	}
+}
+
+/* Without the lock. */
+static void
+surfacePortsReport(void)
+{
+	static struct surface_port_group {
+		int                     pid;
+		unsigned                count, old;
+		uint64_t                oldest;
+		uint32_t                sid, bytes, use, uses, holders;
+		char                    maker[20];
+	} groups[8];
+	static uint64_t said;
+	const uint64_t now = mach_absolute_time();
+	uint64_t second, age;
+	unsigned count = 0;
+
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	IOLockLock(gSurfaceLock);
+	if (gSurfacePorts == 0 || (said != 0 && now - said < second)) {
+		IOLockUnlock(gSurfaceLock);
+		return;
+	}
+	said = now;
+	for (unsigned i = 0; i < sizeof(gPortNotes) / sizeof(gPortNotes[0]); i++) {
+		const struct surface_port_note * n = &gPortNotes[i];
+		unsigned g = 0;
+
+		if (n->right == NULL) {
+			continue;
+		}
+		while (g < count && groups[g].pid != n->pid) {
+			g++;
+		}
+		if (g == sizeof(groups) / sizeof(groups[0])) {
+			continue;
+		}
+		if (g == count) {
+			bzero(&groups[g], sizeof(groups[g]));
+			groups[g].pid = n->pid;
+			groups[g].oldest = now;
+			strlcpy(groups[g].maker, n->maker, sizeof(groups[g].maker));
+			count++;
+		}
+		groups[g].count++;
+		groups[g].old += now - n->made > second;
+		if (n->made < groups[g].oldest) {
+			const MiniIOSurface * s = n->right->surface;
+
+			groups[g].oldest = n->made;
+			groups[g].sid = s->sid;
+			groups[g].bytes = s->info.allocSize;
+			groups[g].use = s->useCount[0];
+			groups[g].uses = s->useCount[1];
+			groups[g].holders = s->holders;
+		}
+	}
+	IOLockUnlock(gSurfaceLock);
+	IOLog("MiniIOSurface: ports: %u surfaces, %llu MB\n", gSurfaceCount, gSurfaceBytes >> 20);
+	for (unsigned g = 0; g < count; g++) {
+		absolutetime_to_nanoseconds(now - groups[g].oldest, &age);
+		IOLog("MiniIOSurface: ports: %s[%d] made %u that live, %u for more than a second, the oldest %llu ms: surface %u of %u bytes, "
+		    "use %u and %u, %u holders\n", groups[g].maker, groups[g].pid, groups[g].count, groups[g].old, age / NSEC_PER_MSEC,
+		    groups[g].sid, groups[g].bytes, groups[g].use, groups[g].uses, groups[g].holders);
+	}
+}
+
 void
 IOSurfaceSendRight::free(void)
 {
@@ -1502,6 +1604,7 @@ IOSurfaceSendRight::free(void)
 	if (surface != NULL) {
 		/* (the right's hold, taken by makeSendRight(): not one of the kernel's, which MiniIOSurfaceDrop() would count off) */
 		IOLockLock(gSurfaceLock);
+		surfacePortNote(this, false);
 		surfacePortUse(surface, -1);
 		surfaceUnhold(surface);
 		IOLockUnlock(gSurfaceLock);
@@ -2257,8 +2360,9 @@ IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
 	IOLockLock(gSurfaceLock);
 	surfaceHold(s);                         /* for as long as the send right exists */
 	surfacePortUse(s, 1);
-	IOLockUnlock(gSurfaceLock);
 	right->surface = s;
+	surfacePortNote(right, true);
+	IOLockUnlock(gSurfaceLock);
 	copyPortNameForObjectInTask(task, right, &name);
 	right->release();
 	return name;
