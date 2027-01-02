@@ -211,6 +211,7 @@ static uint32_t         gSurfaceTraced;                         /* (a tunable is
 static char             gSurfaceTraceOf[32];
 
 extern "C" void loader_log_line(const char *line);
+extern "C" void hk_user_stack(const char *what);        /* (arch/arm64/kernel/loader_return.c) */
 
 /* A line about a traced surface: to the loader's log too, where it outlives the kernel's own, short log. */
 static void
@@ -1506,11 +1507,18 @@ static struct surface_port_note {
 	char                    maker[20];
 } gPortNotes[1024];
 
-static void
+/* Returns how many ports its maker has now, of those made by programs; 0 for a port that goes. */
+static unsigned
 surfacePortNote(IOSurfaceSendRight * right, bool lives)
 {
+	const int pid = proc_selfpid();
+	unsigned same = 1;
+
 	if (gSurfacePorts == 0) {
-		return;
+		return 0;
+	}
+	for (unsigned i = 0; lives && i < sizeof(gPortNotes) / sizeof(gPortNotes[0]); i++) {
+		same += gPortNotes[i].right != NULL && gPortNotes[i].pid == pid;
 	}
 	for (unsigned i = 0; i < sizeof(gPortNotes) / sizeof(gPortNotes[0]); i++) {
 		struct surface_port_note * n = &gPortNotes[i];
@@ -1519,12 +1527,13 @@ surfacePortNote(IOSurfaceSendRight * right, bool lives)
 			n->right = lives ? right : NULL;
 			if (lives) {
 				n->made = mach_absolute_time();
-				n->pid = proc_selfpid();
+				n->pid = pid;
 				proc_selfname(n->maker, sizeof(n->maker));
 			}
-			return;
+			return lives ? same : 0;
 		}
 	}
+	return 0;
 }
 
 /* Without the lock. */
@@ -1604,7 +1613,7 @@ IOSurfaceSendRight::free(void)
 	if (surface != NULL) {
 		/* (the right's hold, taken by makeSendRight(): not one of the kernel's, which MiniIOSurfaceDrop() would count off) */
 		IOLockLock(gSurfaceLock);
-		surfacePortNote(this, false);
+		(void)surfacePortNote(this, false);
 		surfacePortUse(surface, -1);
 		surfaceUnhold(surface);
 		IOLockUnlock(gSurfaceLock);
@@ -2351,6 +2360,7 @@ IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
 {
 	IOSurfaceSendRight * right;
 	mach_port_name_t name = 0;
+	unsigned same;
 
 	right = OSTypeAlloc(IOSurfaceSendRight);
 	if (right == NULL || !right->init()) {
@@ -2361,8 +2371,15 @@ IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
 	surfaceHold(s);                         /* for as long as the send right exists */
 	surfacePortUse(s, 1);
 	right->surface = s;
-	surfacePortNote(right, true);
+	same = surfacePortNote(right, true);
 	IOLockUnlock(gSurfaceLock);
+	if (same == 40 || same == 41 || same == 100) {  /* (a program that lets none of them go: where it makes them) */
+		char what[64], who[32] = "?";
+
+		proc_selfname(who, sizeof(who));
+		snprintf(what, sizeof(what), "%s[%d] port %u", who, proc_selfpid(), same);
+		hk_user_stack(what);
+	}
 	copyPortNameForObjectInTask(task, right, &name);
 	right->release();
 	return name;

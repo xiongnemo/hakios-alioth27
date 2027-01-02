@@ -1197,6 +1197,43 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
 #define HK_USER_ADDR(a) ((a) & 0x0000007fffffffffULL)  /* without the pointer's signature */
 
 void hk_crash_report(const char *name, int pid, int sig);
+void hk_user_stack(const char *what);
+
+/* The return addresses of the calling thread's frame chain in its program, a line each. */
+static void
+hk_user_frames(struct arm_saved_state *ss)
+{
+	char line[64];
+	uint64_t fp = get_saved_state_fp(ss), frame[2];
+
+	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
+		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+			break;
+		}
+		snprintf(line, sizeof(line), "hakios:   frame %d: %llx\n", i, HK_USER_ADDR(frame[1]));
+		loader_log_line(line);
+		if (frame[0] <= fp) {
+			break;
+		}
+		fp = frame[0];
+	}
+}
+
+/* Where a program is that has just asked the kernel for something (MiniIOSurface.cpp, surface_ports=1); no lock held. */
+void
+hk_user_stack(const char *what)
+{
+	struct arm_saved_state *ss = find_user_regs(current_thread());
+	char line[200];
+
+	if (ss == NULL || !is_saved_state64(ss)) {
+		return;
+	}
+	snprintf(line, sizeof(line), "hakios: stack %s pc %llx lr %llx slide %llx\n", what, HK_USER_ADDR(get_saved_state_pc(ss)),
+	    HK_USER_ADDR(get_saved_state_lr(ss)), (unsigned long long)current_task()->task_shared_region_slide);
+	loader_log_line(line);
+	hk_user_frames(ss);
+}
 
 void
 hk_crash_report(const char *name, int pid, int sig)
@@ -1205,7 +1242,6 @@ hk_crash_report(const char *name, int pid, int sig)
 	task_t task = current_task();
 	struct arm_saved_state *ss = find_user_regs(thread);
 	char line[200];
-	uint64_t fp, frame[2];
 
 	if (ss == NULL || !is_saved_state64(ss)) {
 		return;
@@ -1219,18 +1255,7 @@ hk_crash_report(const char *name, int pid, int sig)
 	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),
 	    get_saved_state_reg(ss, 3), get_saved_state_reg(ss, 8), get_saved_state_reg(ss, 16));
 	loader_log_line(line);
-	fp = get_saved_state_fp(ss);
-	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
-		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
-			break;
-		}
-		snprintf(line, sizeof(line), "hakios:   frame %d: %llx\n", i, HK_USER_ADDR(frame[1]));
-		loader_log_line(line);
-		if (frame[0] <= fp) {
-			break;
-		}
-		fp = frame[0];
-	}
+	hk_user_frames(ss);
 	/* and where this project's own libraries were loaded in it, for the frames that are in them
 	 * (dyld's all_image_infos: version, count, then the array of { load address, path, date });
 	 * ours are those of the small image, which stage0 mounts at /hakios */
